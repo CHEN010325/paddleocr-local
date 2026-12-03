@@ -8,7 +8,11 @@ const UNLIMITED_OCR_RECOMMENDED_PDF_BATCH_SIZE = 5;
 const UNLIMITED_OCR_MAX_PDF_BATCH_SIZE = 50;
 // PaddleX serves one request at a time, so PaddleOCR-VL only keeps the GPU busy
 // when several pages share a request (18 pages: ~33 s at 1/batch, ~5 s at 16+).
-const PADDLEOCR_VL_RECOMMENDED_PDF_BATCH_SIZE = 16;
+// Bigger requests also avoid an idle tail per batch: on an RTX 5070 Ti a 48-page
+// scan takes 32.4 s at 16/batch, 28.6 s at 24 and 26.7 s at 48.
+const PADDLEOCR_VL_RECOMMENDED_PDF_BATCH_SIZE = 48;
+// Earlier automatic defaults still stored in browsers; they are not user choices.
+const PADDLEOCR_VL_AUTOMATIC_PDF_BATCH_SIZES = new Set([16, PADDLEOCR_VL_RECOMMENDED_PDF_BATCH_SIZE]);
 const UNLIMITED_OCR_BATCH_PROFILE_STORAGE_KEY = 'pandocr.unlimitedOcrContinuousBatches';
 const UNLIMITED_OCR_COORDINATE_SIZE = 1000;
 const HPD_PARSING_COORDINATE_SIZE = 1000;
@@ -5698,7 +5702,7 @@ function applyModelBatchSizeRecommendation() {
     const explicitChoice = Boolean(localStorage.getItem(PDF_BATCH_EXPLICIT_STORAGE_KEY));
     const updateDefault = !explicitChoice && ((!previousProfile && currentBatchSize === 1)
         || (previousProfile && previousProfile !== String(recommendation))
-        || currentBatchSize === PADDLEOCR_VL_RECOMMENDED_PDF_BATCH_SIZE);
+        || PADDLEOCR_VL_AUTOMATIC_PDF_BATCH_SIZES.has(currentBatchSize));
     const batchSize = updateDefault
         ? recommendation
         : Math.min(UNLIMITED_OCR_MAX_PDF_BATCH_SIZE, currentBatchSize);
@@ -5714,7 +5718,7 @@ function applyAutomaticPdfBatchSize() {
     let batchSize = null;
     if (selectedModelId === DEFAULT_MODEL_ID) {
         batchSize = PADDLEOCR_VL_RECOMMENDED_PDF_BATCH_SIZE;
-    } else if (getConfiguredPdfBatchSize() === PADDLEOCR_VL_RECOMMENDED_PDF_BATCH_SIZE) {
+    } else if (PADDLEOCR_VL_AUTOMATIC_PDF_BATCH_SIZES.has(getConfiguredPdfBatchSize())) {
         batchSize = DEFAULT_PDF_BATCH_SIZE;
     }
     if (batchSize === null) return;

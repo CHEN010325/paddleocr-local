@@ -512,12 +512,19 @@ test('PaddleOCR-VL batches PDF pages by default without leaking into other model
     await boot(window);
     const batchFor = (modelId) => window.eval(`selectedModelId='${modelId}';applyModelBatchSizeRecommendation();getPdfBatchSizeForModel()`);
     assert.equal(window.eval('selectedModelId'), 'paddleocr-vl-1.8');
-    assert.equal(window.eval('getPdfBatchSizeForModel()'), 16);
-    assert.equal(window.document.getElementById('pdf-batch-size-input').value, '16');
+    assert.equal(window.eval('getPdfBatchSizeForModel()'), 48);
+    assert.equal(window.document.getElementById('pdf-batch-size-input').value, '48');
     assert.equal(batchFor('unlimited-ocr'), 5);
     assert.equal(batchFor('pp-ocrv6'), 5);
-    assert.equal(batchFor('paddleocr-vl-1.8'), 16);
+    assert.equal(batchFor('paddleocr-vl-1.8'), 48);
     assert.equal(batchFor('pp-ocrv6'), 1);
+    // 16 was the previous automatic default: it upgrades on VL and never leaks elsewhere.
+    window.eval("els.pdfBatchSizeInput.value='16';localStorage.setItem('pandocr.pdfBatchSize','16')");
+    assert.equal(batchFor('pp-ocrv6'), 1);
+    window.eval("els.pdfBatchSizeInput.value='16';localStorage.setItem('pandocr.pdfBatchSize','16')");
+    assert.equal(batchFor('unlimited-ocr'), 5);
+    window.eval("els.pdfBatchSizeInput.value='16';localStorage.setItem('pandocr.pdfBatchSize','16')");
+    assert.equal(batchFor('paddleocr-vl-1.8'), 48);
     window.eval("selectedModelId='paddleocr-vl-1.8';els.pdfBatchSizeInput.value='3';handlePdfBatchSizeInput()");
     assert.equal(batchFor('paddleocr-vl-1.8'), 3);
     assert.equal(batchFor('pp-ocrv6'), 3);
@@ -528,17 +535,17 @@ test('a full reparse of a completed PDF follows the current pages-per-batch sett
     const { dom, window } = createBrowser();
     await boot(window);
     window.eval(`
-      window.donePdf={id:'done-pdf',name:'d.pdf',sourceKind:'pdf',sourceUrl:'/x',pageCount:18,pdfBatchSize:1,
+      window.donePdf={id:'done-pdf',name:'d.pdf',sourceKind:'pdf',sourceUrl:'/x',pageCount:50,pdfBatchSize:1,
         modelId:'paddleocr-vl-1.8',status:'completed',markdown:'old',images:{},ocrResults:[],
-        batches:Array.from({length:18},(_,i)=>({id:'b'+i,fileType:0,startPage:i+1,endPage:i+1,pageCount:1,status:'completed'}))};
+        batches:Array.from({length:50},(_,i)=>({id:'b'+i,fileType:0,startPage:i+1,endPage:i+1,pageCount:1,status:'completed'}))};
       tasks=[window.donePdf];activeTaskId='done-pdf';window.ocrPages=[];
       ensureModelRuntimeReadyForTask=async()=>true;ensureBatchPayload=async()=>{};saveTask=async()=>{};
       callOCR=async(batch)=>{window.ocrPages.push([batch.startPage,batch.endPage]);return {markdown:'p'+batch.startPage,images:{},layoutParsingResults:[]}};
     `);
     await window.eval('processTask(window.donePdf,{confirmCompleted:true})');
-    assert.equal(window.eval('window.donePdf.pdfBatchSize'), 16);
-    assert.equal(window.eval('window.donePdf.benchmark.pdfBatchSize'), 16);
-    assert.deepEqual(JSON.parse(window.eval('JSON.stringify(window.ocrPages)')), [[1, 16], [17, 18]]);
+    assert.equal(window.eval('window.donePdf.pdfBatchSize'), 48);
+    assert.equal(window.eval('window.donePdf.benchmark.pdfBatchSize'), 48);
+    assert.deepEqual(JSON.parse(window.eval('JSON.stringify(window.ocrPages)')), [[1, 48], [49, 50]]);
     assert.equal(window.eval('window.donePdf.status'), 'completed');
     dom.window.close();
 });

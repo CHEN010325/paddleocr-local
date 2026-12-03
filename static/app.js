@@ -6,6 +6,9 @@ const OVIS_OCR_MODEL_ID = 'ovisocr2';
 const HPD_PARSING_MODEL_ID = 'hpd-parsing';
 const UNLIMITED_OCR_RECOMMENDED_PDF_BATCH_SIZE = 5;
 const UNLIMITED_OCR_MAX_PDF_BATCH_SIZE = 50;
+// PaddleX serves one request at a time, so PaddleOCR-VL only keeps the GPU busy
+// when several pages share a request (18 pages: ~33 s at 1/batch, ~5 s at 16+).
+const PADDLEOCR_VL_RECOMMENDED_PDF_BATCH_SIZE = 16;
 const UNLIMITED_OCR_BATCH_PROFILE_STORAGE_KEY = 'pandocr.unlimitedOcrContinuousBatches';
 const UNLIMITED_OCR_COORDINATE_SIZE = 1000;
 const HPD_PARSING_COORDINATE_SIZE = 1000;
@@ -3015,6 +3018,11 @@ async function processTask(task, { confirmCompleted = true } = {}) {
                     batch.status = 'pending';
                     batch.markdown = '';
                 });
+                // A full reparse discards every batch, so it follows the current 每批页数.
+                if (shouldRebuildPdfBatchPlan(task)) {
+                    rebuildPdfBatchPlan(task);
+                    task.benchmark.pdfBatchSize = task.pdfBatchSize;
+                }
             }
             task.status = 'processing';
             task.error = null;
@@ -3297,6 +3305,11 @@ async function callOCR(batch, task, signal = activeOcrAbortController?.signal) {
     formData.append('useLayoutDetection', String(parsingSettings.useLayoutDetection !== false));
     if (model.id === DEFAULT_MODEL_ID && model.managed !== false) {
         formData.append('useLayoutDeform', String(Boolean(parsingSettings.useLayoutDeform)));
+    }
+    if (model.id === DEFAULT_MODEL_ID) {
+        // The pipeline otherwise renders ~1.6 MB of layout/input images per page,
+        // which stripLargeOCRFields() discards; skipping them saves GPU-side time.
+        formData.append('visualize', 'false');
     }
     formData.append('useChartRecognition', String(Boolean(parsingSettings.useChartRecognition)));
     formData.append('useDocUnwarping', String(Boolean(parsingSettings.useDocUnwarping)));
@@ -5671,7 +5684,10 @@ function applyModelBatchSizeRecommendation() {
     if (!els.pdfBatchSizeInput) return;
     els.pdfBatchSizeInput.max = String(selectedModelId === UNLIMITED_OCR_MODEL_ID
         ? UNLIMITED_OCR_MAX_PDF_BATCH_SIZE : MAX_PDF_BATCH_SIZE);
-    if (selectedModelId !== UNLIMITED_OCR_MODEL_ID) return;
+    if (selectedModelId !== UNLIMITED_OCR_MODEL_ID) {
+        applyAutomaticPdfBatchSize();
+        return;
+    }
     const currentBatchSize = clampPdfBatchSize(els.pdfBatchSizeInput.value || localStorage.getItem(PDF_BATCH_SIZE_STORAGE_KEY));
     // Upgrade the old forced single-page profile once. Subsequent explicit
     // single-page choices remain valid, including after a backend switch.
@@ -5681,13 +5697,29 @@ function applyModelBatchSizeRecommendation() {
     const previousProfile = localStorage.getItem(UNLIMITED_OCR_BATCH_PROFILE_STORAGE_KEY);
     const explicitChoice = Boolean(localStorage.getItem(PDF_BATCH_EXPLICIT_STORAGE_KEY));
     const updateDefault = !explicitChoice && ((!previousProfile && currentBatchSize === 1)
-        || (previousProfile && previousProfile !== String(recommendation)));
+        || (previousProfile && previousProfile !== String(recommendation))
+        || currentBatchSize === PADDLEOCR_VL_RECOMMENDED_PDF_BATCH_SIZE);
     const batchSize = updateDefault
         ? recommendation
         : Math.min(UNLIMITED_OCR_MAX_PDF_BATCH_SIZE, currentBatchSize);
     els.pdfBatchSizeInput.value = String(batchSize);
     localStorage.setItem(PDF_BATCH_SIZE_STORAGE_KEY, String(batchSize));
     localStorage.setItem(UNLIMITED_OCR_BATCH_PROFILE_STORAGE_KEY, String(recommendation));
+}
+
+function applyAutomaticPdfBatchSize() {
+    if (localStorage.getItem(PDF_BATCH_EXPLICIT_STORAGE_KEY)) return;
+    // Without an explicit choice, PaddleOCR-VL gets its multi-page default, and
+    // that default never leaks into models that still expect one page per batch.
+    let batchSize = null;
+    if (selectedModelId === DEFAULT_MODEL_ID) {
+        batchSize = PADDLEOCR_VL_RECOMMENDED_PDF_BATCH_SIZE;
+    } else if (getConfiguredPdfBatchSize() === PADDLEOCR_VL_RECOMMENDED_PDF_BATCH_SIZE) {
+        batchSize = DEFAULT_PDF_BATCH_SIZE;
+    }
+    if (batchSize === null) return;
+    els.pdfBatchSizeInput.value = String(batchSize);
+    localStorage.setItem(PDF_BATCH_SIZE_STORAGE_KEY, String(batchSize));
 }
 
 function syncPdfBatchSizeSetting() {

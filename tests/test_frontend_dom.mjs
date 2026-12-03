@@ -507,6 +507,59 @@ test('Unlimited OCR defaults to continuous batches and respects an explicit page
     explicit.dom.window.close();
 });
 
+test('PaddleOCR-VL batches PDF pages by default without leaking into other models', async () => {
+    const { dom, window } = createBrowser();
+    await boot(window);
+    const batchFor = (modelId) => window.eval(`selectedModelId='${modelId}';applyModelBatchSizeRecommendation();getPdfBatchSizeForModel()`);
+    assert.equal(window.eval('selectedModelId'), 'paddleocr-vl-1.8');
+    assert.equal(window.eval('getPdfBatchSizeForModel()'), 16);
+    assert.equal(window.document.getElementById('pdf-batch-size-input').value, '16');
+    assert.equal(batchFor('unlimited-ocr'), 5);
+    assert.equal(batchFor('pp-ocrv6'), 5);
+    assert.equal(batchFor('paddleocr-vl-1.8'), 16);
+    assert.equal(batchFor('pp-ocrv6'), 1);
+    window.eval("selectedModelId='paddleocr-vl-1.8';els.pdfBatchSizeInput.value='3';handlePdfBatchSizeInput()");
+    assert.equal(batchFor('paddleocr-vl-1.8'), 3);
+    assert.equal(batchFor('pp-ocrv6'), 3);
+    dom.window.close();
+});
+
+test('a full reparse of a completed PDF follows the current pages-per-batch setting', async () => {
+    const { dom, window } = createBrowser();
+    await boot(window);
+    window.eval(`
+      window.donePdf={id:'done-pdf',name:'d.pdf',sourceKind:'pdf',sourceUrl:'/x',pageCount:18,pdfBatchSize:1,
+        modelId:'paddleocr-vl-1.8',status:'completed',markdown:'old',images:{},ocrResults:[],
+        batches:Array.from({length:18},(_,i)=>({id:'b'+i,fileType:0,startPage:i+1,endPage:i+1,pageCount:1,status:'completed'}))};
+      tasks=[window.donePdf];activeTaskId='done-pdf';window.ocrPages=[];
+      ensureModelRuntimeReadyForTask=async()=>true;ensureBatchPayload=async()=>{};saveTask=async()=>{};
+      callOCR=async(batch)=>{window.ocrPages.push([batch.startPage,batch.endPage]);return {markdown:'p'+batch.startPage,images:{},layoutParsingResults:[]}};
+    `);
+    await window.eval('processTask(window.donePdf,{confirmCompleted:true})');
+    assert.equal(window.eval('window.donePdf.pdfBatchSize'), 16);
+    assert.equal(window.eval('window.donePdf.benchmark.pdfBatchSize'), 16);
+    assert.deepEqual(JSON.parse(window.eval('JSON.stringify(window.ocrPages)')), [[1, 16], [17, 18]]);
+    assert.equal(window.eval('window.donePdf.status'), 'completed');
+    dom.window.close();
+});
+
+test('PaddleOCR-VL requests skip the visualization images the UI discards', async () => {
+    const { dom, window } = createBrowser();
+    await boot(window);
+    const posts = [];
+    window.fetch = async (url, options = {}) => {
+        if (typeof options.body?.get === 'function') posts.push(options.body);
+        return jsonResponse({ markdown: 'ok', images: {}, layoutParsingResults: [] });
+    };
+    const call = (modelId) => window.eval(`callOCR({id:'b',fileType:0,label:'p1',payloadBlob:new Blob(['%PDF'])},
+        {id:'t',modelId:'${modelId}',benchmark:{parsingSettings:{}}})`);
+    assert.equal((await call('paddleocr-vl-1.8')).markdown, 'ok');
+    assert.equal(posts.at(-1).get('visualize'), 'false');
+    await call('ovisocr2');
+    assert.equal(posts.at(-1).get('visualize'), null);
+    dom.window.close();
+});
+
 test('wide scanned PDFs fit the source pane and zoom-out never enlarges them', async () => {
     for (const paneWidth of [375, 817]) {
         const { dom, window } = createBrowser();

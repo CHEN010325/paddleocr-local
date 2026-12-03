@@ -270,6 +270,8 @@ class ServerDockerRuntimeTests(unittest.IsolatedAsyncioTestCase):
         launcher = (Path(__file__).resolve().parents[1] / "start-vlm.sh").read_text(encoding="utf-8")
         self.assertIn('PANDOCR_VLLM_MIN_TOTAL_MIB:-11264', launcher)
         self.assertIn('PANDOCR_VLLM_MIN_REQUIRED_MIB:-6656', launcher)
+        # paddleocr-vl-api starts after vLLM and needs ~2.6 GiB beside it.
+        self.assertIn('PANDOCR_VLLM_RESERVE_MIB:-6144', launcher)
 
     async def test_gpu_compatibility_separates_total_capacity_from_current_free_memory(self):
         config = {

@@ -5,17 +5,22 @@ GPU_ID="${PANDOCR_GPU_DEVICE_ID:-0}"
 MODEL_NAME="${PADDLEOCR_VL_MODEL_NAME:-PaddleOCR-VL-1.8-0.9B}"
 MIN_TOTAL_MIB="${PANDOCR_VLLM_MIN_TOTAL_MIB:-11264}"
 MIN_REQUIRED_MIB="${PANDOCR_VLLM_MIN_REQUIRED_MIB:-6656}"
-RESERVE_MIB="${PANDOCR_VLLM_RESERVE_MIB:-512}"
+# Free VRAM left outside vLLM's budget. vLLM's two processes use ~2.9 GiB beyond
+# gpu-memory-utilization (CUDA contexts, graphs, workspaces) and paddleocr-vl-api,
+# which starts after vLLM, peaks at ~2.6 GiB. With only 512 MiB the GPU is
+# over-committed: Windows/WDDM spills to system RAM (several times slower), Linux OOMs.
+RESERVE_MIB="${PANDOCR_VLLM_RESERVE_MIB:-6144}"
 MAX_RATIO="${PANDOCR_VLLM_MAX_RATIO:-0.88}"
+PREFERRED_MIB="${PANDOCR_VLLM_PREFERRED_MIB:-8704}"
 CONFIG_PATH="/tmp/vllm_backend_config.yaml"
 
 gpu_memory="$(nvidia-smi --id="$GPU_ID" --query-gpu=memory.total,memory.free --format=csv,noheader,nounits | head -n 1)"
 
-ratio="$(python3 - "$gpu_memory" "$MIN_TOTAL_MIB" "$MIN_REQUIRED_MIB" "$RESERVE_MIB" "$MAX_RATIO" <<'PY'
+ratio="$(python3 - "$gpu_memory" "$MIN_TOTAL_MIB" "$MIN_REQUIRED_MIB" "$RESERVE_MIB" "$MAX_RATIO" "$PREFERRED_MIB" <<'PY'
 import math
 import sys
 
-gpu_memory, min_total_mib, min_required_mib, reserve_mib, max_ratio = sys.argv[1:]
+gpu_memory, min_total_mib, min_required_mib, reserve_mib, max_ratio, preferred_mib = sys.argv[1:]
 total_text, free_text = [part.strip() for part in gpu_memory.split(",", 1)]
 total_mib = float(total_text)
 free_mib = float(free_text)
@@ -23,17 +28,22 @@ min_total_mib = float(min_total_mib)
 min_required_mib = float(min_required_mib)
 reserve_mib = float(reserve_mib)
 max_ratio = float(max_ratio)
+preferred_mib = float(preferred_mib)
 
 if total_mib < min_total_mib:
     raise SystemExit(
         f"GPU total memory {total_mib:.0f} MiB is below the required {min_total_mib:.0f} MiB."
     )
 
-usable_mib = free_mib - reserve_mib
+# Never squeeze vLLM below the budget it runs well with (~7.5 GiB weights plus the
+# activation profile for 32768 batched tokens, plus ~1.2 GiB KV cache). When even
+# that does not fit beside the reserve, fall back to the historical 512 MiB margin.
+floor_reserve_mib = min(reserve_mib, 512.0)
+usable_mib = max(free_mib - reserve_mib, min(free_mib - floor_reserve_mib, preferred_mib))
 if usable_mib < min_required_mib:
     raise SystemExit(
         "Not enough free GPU memory for PaddleOCR-VL: "
-        f"free={free_mib:.0f} MiB reserve={reserve_mib:.0f} MiB "
+        f"free={free_mib:.0f} MiB reserve={floor_reserve_mib:.0f} MiB "
         f"required={min_required_mib:.0f} MiB."
     )
 

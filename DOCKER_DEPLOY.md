@@ -6,7 +6,7 @@
 
 | 服务 | Profile | 作用 | 对外端口 |
 | --- | --- | --- | --- |
-| `paddleocr-vlm-server` | `paddleocr-vl` | VLLM 推理，加载 `PaddleOCR-VL-1.6-0.9B` | 无 |
+| `paddleocr-vlm-server` | `paddleocr-vl` | VLLM 推理，加载 `PaddleOCR-VL-1.8-0.9B` | 无 |
 | `paddleocr-vl-api` | `paddleocr-vl` | PaddleX layout-parsing API | `8081:8080` |
 | `paddleocr-ocr-api` | `pp-ocrv6` | PaddleX OCR API，默认使用 PP-OCRv6 | `8082:8080` |
 | `unlimited-ocr-api` | `unlimited-ocr` | Unlimited-OCR-2 适配服务 | `8083:8080` |
@@ -28,26 +28,26 @@
 
 先按显卡型号选择环境文件：
 
-| 显卡 | 推荐环境文件 | `API_IMAGE_TAG_SUFFIX` / `VLM_IMAGE_TAG_SUFFIX` |
+| 显卡 | 推荐环境文件 | `API_IMAGE_TAG_SUFFIX` |
 | --- | --- | --- |
-| RTX 30 系列 | `env.docker` | `latest-nvidia-gpu-offline` |
-| RTX 40 系列 | `env.docker` | `latest-nvidia-gpu-offline` |
-| RTX 50 系列 / Blackwell | `env.txt` | `latest-nvidia-gpu-sm120-offline` |
+| RTX 30 系列 | `env.docker` | `paddleocr3.8-nvidia-gpu-offline` |
+| RTX 40 系列 | `env.docker` | `paddleocr3.8-nvidia-gpu-offline` |
+| RTX 50 系列 / Blackwell | `env.txt` | `paddleocr3.8-nvidia-gpu-sm120-offline` |
 
 `env.txt` 是 RTX 50 / Blackwell 推荐配置：
 
 ```text
-API_IMAGE_TAG_SUFFIX=latest-nvidia-gpu-sm120-offline
-API_IMAGE_DIGEST=@sha256:0971c409d1cab2b12aa17b76855e36ac8eb9fb1adc97dbeea15e9b09432a4a3b
+API_IMAGE_TAG_SUFFIX=paddleocr3.8-nvidia-gpu-sm120-offline
+API_IMAGE_DIGEST=@sha256:fc45c246118b33f9d3dc3206fef64ef9d2080945a0880150a37065bc962b5ae8
 VLM_BACKEND=vllm
-VLM_IMAGE_TAG_SUFFIX=latest-nvidia-gpu-sm120-offline
-VLM_IMAGE_DIGEST=@sha256:bffd525308facf5dba2f8eca44ab476704a0ae3bfdcba25f77655973e4c0a7ca
+VLM_IMAGE_TAG_SUFFIX=paddleocr3.8-nvidia-gpu-vllm0.19.0-offline
+VLM_IMAGE_DIGEST=@sha256:8a9bbcf82c5b0bff32aa7e79359d4e418638b6f91c7b6468f7a5d833107bedf7
 PANDOCR_GPU_DEVICE_ID=0
-PADDLEOCR_VL_MODEL_NAME=PaddleOCR-VL-1.6-0.9B
+PADDLEOCR_VL_MODEL_NAME=PaddleOCR-VL-1.8-0.9B
 PPOCR_V6_MODEL_NAME=PP-OCRv6_medium
 PANDOCR_MODEL_CONTROL=docker
 PANDOCR_MODEL_CONTROLLER_TOKEN=请替换为随机长值
-PANDOCR_ACTIVE_MODEL_ON_START=paddleocr-vl-1.6
+PANDOCR_ACTIVE_MODEL_ON_START=paddleocr-vl-1.8
 PANDOCR_MODEL_SWITCH_TIMEOUT=1200
 PANDOCR_GPU_RELEASE_TIMEOUT=60
 PANDOCR_GPU_RELEASE_STABLE_SAMPLES=3
@@ -72,11 +72,9 @@ Unlimited-OCR-2 两条后端镜像使用 digest 固定的 CUDA 13.0.2 基础镜�
 
 `PANDOCR_MAX_UPLOAD_MB` 限制解码后的原文件；JSON 中的 base64 会额外膨胀，`PANDOCR_MAX_HTTP_BODY_MB=0` 表示自动计算安全的请求体上限。Unlimited-OCR-2 会在渲染 PDF 前按 `UNLIMITED_OCR_MAX_RENDER_PIXELS` 拒绝像素预算过大的文件，OvisOCR3 则逐页渲染和推理。远程模型 revision 与上游 Paddle/CUDA/Python 镜像均锁定到已核验提交或 digest；升级时应同时更新标签和哈希。
 
-RTX 30/40 系列等非 Blackwell NVIDIA GPU 使用 `env.docker`，或把两个镜像标签改为：
+RTX 30/40 使用 `env.docker`。两种配置共用 vLLM 0.19.0 离线镜像。升级自 1.6 时，如果自定义过环境文件，请从对应模板同步 API/VLM 镜像标签、摘要和识别模型名称，再运行一键启动。VL 容器直接读取镜像内置权重，已有宿主机缓存可以保留。
 
-```text
-latest-nvidia-gpu-offline
-```
+新请求使用 `paddleocr-vl-1.8`。旧模型 ID 和 `/api/paddleocr-vl-1.6` 转到 1.8。可在 WebUI 的解析设置中勾选“版面几何矫正”，或在解析请求中传入 `useLayoutDeform=true`。
 
 下文命令以 `env.txt` 为例；如果你使用 RTX 30/40 系列，请把命令中的 `env.txt` 换成 `env.docker`。
 
@@ -88,7 +86,7 @@ Windows + NVIDIA 用户推荐直接运行一键部署脚本：
 .\windows-one-click.bat
 ```
 
-脚本会自动选择环境文件，只创建选中的模型容器和 WebUI，然后等待所选模型健康。默认产品线包含 PaddleOCR-VL 1.6、PP-OCRv6、OvisOCR3、HPD-Parsing 和 NaviDC-OCR；可使用 `-Model` 直接指定：
+脚本会自动选择环境文件，只创建选中的模型容器和 WebUI，然后等待所选模型健康。默认产品线包含 PaddleOCR-VL 1.8、PP-OCRv6、OvisOCR3、HPD-Parsing 和 NaviDC-OCR；可使用 `-Model` 直接指定：
 
 ```powershell
 .\windows-one-click.bat -Model ovisocr2
@@ -142,7 +140,7 @@ curl http://localhost:8000/api/model-runtime
 curl http://localhost:8081/health
 ```
 
-默认情况下只有 `PaddleOCR-VL 1.6` 会启动，`PP-OCRv6` 的健康检查不通是正常的。切到 `PP-OCRv6` 时，控制器先完整停止 VL 的 API/VLM 容器并释放显存，之后才启动 PP-OCRv6；最终 `8082/health` 可用，而 `8081/health` 不可用。解析正在运行时模型切换会返回 `409`，避免长任务中途被停容器打断。
+默认情况下只有 `PaddleOCR-VL 1.8` 会启动，`PP-OCRv6` 的健康检查不通是正常的。切到 `PP-OCRv6` 时，控制器先完整停止 VL 的 API/VLM 容器并释放显存，之后才启动 PP-OCRv6；最终 `8082/health` 可用，而 `8081/health` 不可用。解析正在运行时模型切换会返回 `409`，避免长任务中途被停容器打断。
 
 其他默认模型启动后的健康检查端口分别是 OvisOCR3 `8084`、HPD-Parsing `8085` 和 NaviDC-OCR `8086`。
 
@@ -151,7 +149,7 @@ curl http://localhost:8081/health
 `/api/models` 应返回：
 
 ```json
-{"default":"paddleocr-vl-1.6","data":[{"id":"paddleocr-vl-1.6","name":"PaddleOCR-VL-1.6-0.9B"},{"id":"pp-ocrv6","name":"PP-OCRv6_medium"},{"id":"ovisocr2","name":"ATH-MaaS/OvisOCR3"},{"id":"hpd-parsing","name":"PaddlePaddle/HPD-Parsing"},{"id":"navidc-ocr","name":"StarDoc-AI/NaviDC-OCR"}],"originProtection":true,"maxConcurrentOcr":1}
+{"default":"paddleocr-vl-1.8","data":[{"id":"paddleocr-vl-1.8","name":"PaddleOCR-VL-1.8-0.9B"},{"id":"pp-ocrv6","name":"PP-OCRv6_medium"},{"id":"ovisocr2","name":"ATH-MaaS/OvisOCR3"},{"id":"hpd-parsing","name":"PaddlePaddle/HPD-Parsing"},{"id":"navidc-ocr","name":"StarDoc-AI/NaviDC-OCR"}],"originProtection":true,"maxConcurrentOcr":1}
 ```
 
 ## 升级或重启 Web 服务
@@ -213,9 +211,9 @@ paddleocr-ocr-api:
 
 模型缓存通过目录挂载保留：
 
-- `./model_cache:/home/paddleocr/.paddlex`：PaddleOCR-VL / PaddleX 缓存
+- PaddleOCR-VL 1.8 和 PP-DocLayoutV4 权重随离线镜像提供。旧版下载的权重保存在原来的 `model_cache/`。
 - `./model_cache_ocr:/home/paddleocr/.paddleocr`：PaddleOCR-VL 相关缓存
-- `./model_cache_ppocrv6:/home/paddleocr/.paddlex`：PP-OCRv6 / PaddleX 3.7 缓存
+- `./model_cache_ppocrv6:/home/paddleocr/.paddlex`：PP-OCRv6 / PaddleX 缓存
 - `./model_cache_ppocrv6_ocr:/home/paddleocr/.paddleocr`：PP-OCRv6 相关缓存
 - `./model_cache_navidc_ocr:/root/.cache/huggingface`：NaviDC-OCR 模型缓存
 

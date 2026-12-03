@@ -6,7 +6,7 @@
 
 | 模型 | 参考下限 | 推荐配置 | CPU / Apple Silicon |
 | --- | ---: | ---: | --- |
-| PaddleOCR-VL 1.6 | NVIDIA 11,264 MiB | 12～16 GB+ | CPU 路径不作为默认推荐 |
+| PaddleOCR-VL 1.8 | NVIDIA 11,264 MiB | 12～16 GB+ | CPU 路径不作为默认推荐 |
 | PP-OCRv6 | GPU 路径 NVIDIA 4,096 MiB | GPU 4 GB+；CPU 按文档测量内存 | 独立 CPU Compose 与 Python 路径，见 [部署说明](cpu.md) |
 | OvisOCR3 | NVIDIA 7,680 MiB | 8～16 GB+ | Apple Silicon 默认 MLX |
 | HPD-Parsing | NVIDIA 7,680 MiB | 12 GB+ | 当前不支持 Apple Silicon 一键部署 |

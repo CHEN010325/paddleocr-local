@@ -226,14 +226,14 @@ class ServerAdditionalCoverageTests(unittest.TestCase):
 
     def test_ocr_json_validation_fails_before_upstream_call(self):
         invalid_json = self.client.post(
-            "/api/paddleocr-vl-1.6",
+            "/api/paddleocr-vl-1.8",
             content=b"{",
             headers={"Content-Type": "application/json"},
         )
-        missing_image = self.client.post("/api/paddleocr-vl-1.6", json={})
+        missing_image = self.client.post("/api/paddleocr-vl-1.8", json={})
         boundary = "pandocr-test-boundary"
         missing_multipart_file = self.client.post(
-            "/api/paddleocr-vl-1.6",
+            "/api/paddleocr-vl-1.8",
             content=(
                 f"--{boundary}\r\n"
                 'Content-Disposition: form-data; name="fileType"\r\n\r\n'

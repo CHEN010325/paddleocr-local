@@ -25,7 +25,10 @@ if [[ -n "${PANDOCR_ACTIVE_MODEL_ON_START+x}" ]]; then
   ACTIVE_MODEL_EXPLICIT=1
 fi
 
-PANDOCR_ACTIVE_MODEL_ON_START="${PANDOCR_ACTIVE_MODEL_ON_START:-paddleocr-vl-1.6}"
+PANDOCR_ACTIVE_MODEL_ON_START="${PANDOCR_ACTIVE_MODEL_ON_START:-paddleocr-vl-1.8}"
+if [[ "$PANDOCR_ACTIVE_MODEL_ON_START" == "paddleocr-vl-1.6" ]]; then
+  PANDOCR_ACTIVE_MODEL_ON_START=paddleocr-vl-1.8
+fi
 PANDOCR_ENABLE_PADDLEOCR_VL="${PANDOCR_ENABLE_PADDLEOCR_VL:-0}"
 PANDOCR_ENABLE_PPOCRV6="${PANDOCR_ENABLE_PPOCRV6:-0}"
 PANDOCR_ENABLE_UNLIMITED_OCR="${PANDOCR_ENABLE_UNLIMITED_OCR:-0}"
@@ -38,14 +41,14 @@ PANDOCR_MODEL_CONTROLLER_TOKEN="${PANDOCR_MODEL_CONTROLLER_TOKEN:-}"
 
 if (( MODEL_ENABLE_FLAGS_EXPLICIT == 0 )); then
   case "$PANDOCR_ACTIVE_MODEL_ON_START" in
-    paddleocr-vl-1.6) PANDOCR_ENABLE_PADDLEOCR_VL=1 ;;
+    paddleocr-vl-1.8) PANDOCR_ENABLE_PADDLEOCR_VL=1 ;;
     pp-ocrv6) PANDOCR_ENABLE_PPOCRV6=1 ;;
     unlimited-ocr) PANDOCR_ENABLE_UNLIMITED_OCR=1 ;;
     hpd-parsing) PANDOCR_ENABLE_HPD_PARSING=1 ;;
     ovisocr2) PANDOCR_ENABLE_OVISOCR2=1 ;;
     *)
       echo "Unsupported macOS model: $PANDOCR_ACTIVE_MODEL_ON_START"
-      echo "Supported values: paddleocr-vl-1.6, pp-ocrv6, unlimited-ocr, ovisocr2, hpd-parsing"
+      echo "Supported values: paddleocr-vl-1.8, pp-ocrv6, unlimited-ocr, ovisocr2, hpd-parsing"
       exit 1
       ;;
   esac
@@ -55,7 +58,7 @@ ENABLED_MODEL_COUNT=0
 ENABLED_MODEL_ID=""
 if truthy "$PANDOCR_ENABLE_PADDLEOCR_VL"; then
   ENABLED_MODEL_COUNT=$((ENABLED_MODEL_COUNT + 1))
-  ENABLED_MODEL_ID="paddleocr-vl-1.6"
+  ENABLED_MODEL_ID="paddleocr-vl-1.8"
 fi
 if truthy "$PANDOCR_ENABLE_PPOCRV6"; then
   ENABLED_MODEL_COUNT=$((ENABLED_MODEL_COUNT + 1))
@@ -131,7 +134,7 @@ PADDLEX_PORT="${PADDLEX_PORT:-8081}"
 PANDOCR_MACOS_BACKEND="${PANDOCR_MACOS_BACKEND:-native}"
 MLX_HOST="${MLX_HOST:-127.0.0.1}"
 MLX_PORT="${MLX_PORT:-8111}"
-MLX_MODEL="${MLX_MODEL:-PaddlePaddle/PaddleOCR-VL-1.6}"
+MLX_MODEL="${MLX_MODEL:-PaddlePaddle/PaddleOCR-VL-1.8}"
 PADDLE_OCR_HOST="${PADDLE_OCR_HOST:-127.0.0.1}"
 PADDLE_OCR_PORT="${PADDLE_OCR_PORT:-8082}"
 UNLIMITED_OCR_HOST="${UNLIMITED_OCR_HOST:-127.0.0.1}"
@@ -182,7 +185,7 @@ PANDOCR_MAX_CONCURRENT_OCR="${PANDOCR_MAX_CONCURRENT_OCR:-1}"
 PANDOCR_ENFORCE_ORIGIN_CHECK="${PANDOCR_ENFORCE_ORIGIN_CHECK:-1}"
 PANDOCR_API_TOKEN="${PANDOCR_API_TOKEN:-}"
 PANDOCR_ENABLE_API_DOCS="${PANDOCR_ENABLE_API_DOCS:-0}"
-PADDLEOCR_VL_MODEL_NAME="${PADDLEOCR_VL_MODEL_NAME:-PaddleOCR-VL-1.6-0.9B}"
+PADDLEOCR_VL_MODEL_NAME="${PADDLEOCR_VL_MODEL_NAME:-PaddleOCR-VL-1.8-0.9B}"
 PPOCR_V6_MODEL_NAME="${PPOCR_V6_MODEL_NAME:-PP-OCRv6_medium}"
 PANDOCR_CORS_ORIGINS="${PANDOCR_CORS_ORIGINS:-http://localhost:${PANDOCR_PORT},http://127.0.0.1:${PANDOCR_PORT}}"
 PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK="${PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK:-True}"
@@ -194,7 +197,7 @@ fi
 
 case "$PANDOCR_MACOS_BACKEND" in
   native)
-    PADDLEX_PIPELINE="${PADDLEX_PIPELINE:-PaddleOCR-VL-1.6}"
+    PADDLEX_PIPELINE="${PADDLEX_PIPELINE:-PaddleOCR-VL-1.8}"
     ;;
   mlx)
     PADDLEX_PIPELINE="${PADDLEX_PIPELINE:-$GENERATED_MLX_PIPELINE}"
@@ -317,7 +320,7 @@ has_running_service() {
 
 has_running_non_target_model() {
   case "$ENABLED_MODEL_ID" in
-    paddleocr-vl-1.6)
+    paddleocr-vl-1.8)
       is_expected_process run/ppocrv6.pid "paddlex --serve" ||
         is_expected_process run/unlimited-ocr.pid "unlimited_ocr_adapter:app" ||
         is_expected_process run/hpd-parsing.pid "hpd_parsing_macos_server:app" ||

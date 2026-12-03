@@ -161,7 +161,7 @@ def assert_persistence_and_rejection(run_helper) -> None:
         runtime_env = work / "pandocr-runtime.env"
         base_env.write_text(
             "PANDOCR_MODEL_CONTROLLER_TOKEN=change-this-to-a-random-long-value\n"
-            "PANDOCR_ACTIVE_MODEL_ON_START=paddleocr-vl-1.6\n",
+            "PANDOCR_ACTIVE_MODEL_ON_START=paddleocr-vl-1.8\n",
             encoding="utf-8",
         )
 

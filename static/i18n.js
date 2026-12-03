@@ -21,6 +21,7 @@ window.PANDOCR_I18N = {
             '解析设置': 'Parsing settings',
             '图表解析': 'Chart recognition',
             '文档矫正': 'Document unwarping',
+            '版面几何矫正': 'Layout geometry correction',
             '方向识别': 'Orientation detection',
             '印章识别': 'Seal recognition',
             '内容格式化': 'Content formatting',

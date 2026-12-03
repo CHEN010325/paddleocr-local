@@ -63,7 +63,7 @@ Windows / RTX 5070 Ti 16GB 已实测两种后端。以下是预热后的单次�
 ## 为什么用它
 
 - **完全本地**：文档、解析结果和历史任务保存在自己的机器上。
-- **六模型统一入口**：PaddleOCR-VL 1.6、PP-OCRv6、Unlimited-OCR-2、OvisOCR3、HPD-Parsing、NaviDC-OCR。按需部署，只运行当前选择的模型；Unlimited-OCR-2 支持 Transformers / SGLang 双后端。
+- **六模型统一入口**：PaddleOCR-VL 1.8、PP-OCRv6、Unlimited-OCR-2、OvisOCR3、HPD-Parsing、NaviDC-OCR。按需部署，只运行当前选择的模型；Unlimited-OCR-2 支持 Transformers / SGLang 双后端。
 - **照顾单卡机器**：只启动当前模型，切换时自动释放其他模型占用的显存。
 - **跨平台部署**：Windows / Linux NVIDIA Docker，macOS Apple Silicon 原生与 MLX 路径。
 - **不只是文本框**：逐页进度、原文对照、表格与公式渲染、任务恢复、可编辑与可搜索导出。
@@ -75,7 +75,7 @@ Windows / RTX 5070 Ti 16GB 已实测两种后端。以下是预热后的单次�
 | --- | --- |
 | 私密文档不想上传云端 | 本地 WebUI，任务和结果保存在本机 |
 | 单卡显存有限 | PP-OCRv6 / OvisOCR3，并按需切换模型 |
-| 论文、表格、公式解析 | PaddleOCR-VL 1.6 或 HPD-Parsing |
+| 论文、表格、公式解析 | PaddleOCR-VL 1.8 或 HPD-Parsing |
 | 批量自动化 | CLI、目录批处理或 Watch Folder |
 | Apple Silicon | macOS 原生路径或 OvisOCR3 MLX |
 
@@ -83,7 +83,7 @@ Windows / RTX 5070 Ti 16GB 已实测两种后端。以下是预热后的单次�
 
 | 模型 | 适合任务 | 推荐硬件 | 特点 |
 | --- | --- | --- | --- |
-| PaddleOCR-VL 1.6 | 复杂版面、表格、公式 | NVIDIA 12 GB+ | PaddleOCR 文档解析主线 |
+| PaddleOCR-VL 1.8 | 复杂版面、表格、公式 | NVIDIA 12 GB+ | PaddleOCR 文档解析主线 |
 | Unlimited-OCR-2 | 多页连续文档、版面与表格 | 推荐 NVIDIA 16 GB | 官方 Transformers / SGLang 双后端，独立一键部署 |
 | PP-OCRv6 | 普通文字识别、低显存场景 | CPU / NVIDIA 4 GB+ | 提供独立无 GPU 部署；见 [CPU 入口](docs/cpu.md) |
 | OvisOCR3 | 文档理解、Apple Silicon | NVIDIA 8 GB+ / Apple Silicon | macOS 默认使用 MLX |

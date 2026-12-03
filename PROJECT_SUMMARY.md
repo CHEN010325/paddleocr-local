@@ -19,7 +19,7 @@ Browser
 - `pandocr-controller`：内部 token 鉴权的模型生命周期控制器，唯一挂载 Docker socket。
 - `pandocr-office-converter`：非 root、只读运行的 LibreOffice 转换器。
 - `paddleocr-vl-api`：官方 PaddleX layout-parsing 服务。
-- `paddleocr-vlm-server`：官方 VLLM 推理服务，模型为 `PaddleOCR-VL-1.6-0.9B`。
+- `paddleocr-vlm-server`：官方 VLLM 推理服务，模型为 `PaddleOCR-VL-1.8-0.9B`。
 - `paddleocr-ocr-api`：PP-OCRv6 OCR 服务，默认模型为 `PP-OCRv6_medium`。
 
 ## 核心接口
@@ -37,7 +37,7 @@ Browser
 | `/api/tasks/{task_id}/clone-source/{target_task_id}` | POST | 在服务端本地复制源文件，供任务复用 |
 | `/api/tasks` | DELETE | 清空本地任务历史 |
 | `/api/convert/to-pdf` | POST | Office 文件转 PDF |
-| `/api/paddleocr-vl-1.6` | POST | PaddleOCR-VL 文档解析代理接口 |
+| `/api/paddleocr-vl-1.8` | POST | PaddleOCR-VL 文档解析代理接口 |
 | `/api/pp-ocrv6` | POST | PP-OCRv6 OCR 代理接口 |
 
 ## 前端处理流程
@@ -45,7 +45,7 @@ Browser
 1. 上传图片、PDF 或 Office 文件。
 2. Office 文件先请求 `/api/convert/to-pdf` 转成 PDF。
 3. PDF 使用 PDF.js 生成预览，使用 PDF-lib 按页切分请求体。
-4. 根据当前选择的模型请求 `/api/paddleocr-vl-1.6` 或 `/api/pp-ocrv6`。
+4. 根据当前选择的模型请求 `/api/paddleocr-vl-1.8` 或 `/api/pp-ocrv6`。
 5. 原始 JSON 会保留到任务数据中；PaddleOCR-VL 展示 Markdown，PP-OCRv6 展示可视化 OCR 层和 JSON。
 6. 使用 KaTeX 渲染数学公式。
 7. 将 OCR 结果中的字面量 `\n`、`\r\n` 规范化为真实换行。
@@ -56,13 +56,13 @@ Browser
 `env.txt` 用于 RTX 50 / Blackwell：
 
 ```text
-API_IMAGE_TAG_SUFFIX=latest-nvidia-gpu-sm120-offline
+API_IMAGE_TAG_SUFFIX=paddleocr3.8-nvidia-gpu-sm120-offline
 VLM_BACKEND=vllm
-VLM_IMAGE_TAG_SUFFIX=latest-nvidia-gpu-sm120-offline
-PADDLEOCR_VL_MODEL_NAME=PaddleOCR-VL-1.6-0.9B
+VLM_IMAGE_TAG_SUFFIX=paddleocr3.8-nvidia-gpu-vllm0.19.0-offline
+PADDLEOCR_VL_MODEL_NAME=PaddleOCR-VL-1.8-0.9B
 PPOCR_V6_MODEL_NAME=PP-OCRv6_medium
 PANDOCR_MODEL_CONTROL=docker
-PANDOCR_ACTIVE_MODEL_ON_START=paddleocr-vl-1.6
+PANDOCR_ACTIVE_MODEL_ON_START=paddleocr-vl-1.8
 PADDLE_REQUEST_TIMEOUT=3600
 PANDOCR_MAX_CONCURRENT_OCR=1
 PANDOCR_ENFORCE_ORIGIN_CHECK=1

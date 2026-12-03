@@ -1,9 +1,9 @@
-ARG API_IMAGE_TAG_SUFFIX=latest-nvidia-gpu-offline
+ARG API_IMAGE_TAG_SUFFIX=paddleocr3.8-nvidia-gpu-offline
 ARG API_IMAGE_DIGEST=
 FROM ccr-2vdh3abv-pub.cnc.bj.baidubce.com/paddlepaddle/paddleocr-vl:${API_IMAGE_TAG_SUFFIX}${API_IMAGE_DIGEST}
 
 USER root
 
 RUN python -m pip install --no-cache-dir -U \
-    paddleocr==3.7.0 \
-    paddlex==3.7.1
+    paddleocr==3.8.0 \
+    paddlex==3.8.0

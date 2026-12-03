@@ -1007,6 +1007,20 @@ svg {
     background: rgba(49, 91, 255, 0.1);
 }
 
+.source-highlight-quad {
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+}
+
+.source-highlight-quad::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: rgba(49, 91, 255, 0.18);
+    clip-path: var(--source-quad);
+}
+
 .source-highlight-box-streaming {
     border-color: #315bff;
     background: rgba(49, 91, 255, 0.18);

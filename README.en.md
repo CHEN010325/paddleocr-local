@@ -78,7 +78,7 @@ and open http://127.0.0.1:8000. See [CPU deployment and validation scope](docs/c
 Footnotes and sidebar text are retained by default; explicit ignore switches are available.
 
 - **Local-first**: documents, results, and task history stay on your machine.
-- **Six models, one UI**: PaddleOCR-VL 1.6, PP-OCRv6, Unlimited-OCR-2, OvisOCR3, HPD-Parsing, and NaviDC-OCR. Unlimited-OCR-2 replaces the first generation and supports both Transformers and SGLang. Only the selected model runs.
+- **Six models, one UI**: PaddleOCR-VL 1.8, PP-OCRv6, Unlimited-OCR-2, OvisOCR3, HPD-Parsing, and NaviDC-OCR. Unlimited-OCR-2 replaces the first generation and supports both Transformers and SGLang. Only the selected model runs.
 - **Single-GPU friendly**: only the active model runs; switching releases the others' VRAM.
 - **Cross-platform**: Windows/Linux NVIDIA Docker plus native and MLX paths for Apple Silicon.
 - **Built for documents**: page progress, recovery, source/result comparison, tables, formulas, and editable/searchable exports.
@@ -90,7 +90,7 @@ Footnotes and sidebar text are retained by default; explicit ignore switches are
 | --- | --- |
 | Keep private documents offline | Local WebUI and on-machine task history |
 | Work with limited VRAM | PP-OCRv6 / OvisOCR3 with on-demand switching |
-| Parse papers, tables, and formulas | PaddleOCR-VL 1.6 or HPD-Parsing |
+| Parse papers, tables, and formulas | PaddleOCR-VL 1.8 or HPD-Parsing |
 | Automate batches | CLI, folder batching, or Watch Folder |
 | Use Apple Silicon | Native macOS path or OvisOCR3 MLX |
 
@@ -98,7 +98,7 @@ Footnotes and sidebar text are retained by default; explicit ignore switches are
 
 | Model | Best for | Suggested hardware | Notes |
 | --- | --- | --- | --- |
-| PaddleOCR-VL 1.6 | Complex layouts, tables, formulas | NVIDIA 12 GB+ | Main PaddleOCR document pipeline |
+| PaddleOCR-VL 1.8 | Complex layouts, tables, formulas | NVIDIA 12 GB+ | Main PaddleOCR document pipeline |
 | Unlimited-OCR-2 | Continuous multipage documents, layout and tables | NVIDIA 16 GB recommended | Transformers / SGLang backends, dedicated one-command deployment |
 | PP-OCRv6 | Text OCR and lower-memory systems | CPU / NVIDIA 4 GB+ | Independent CPU deployment; see [CPU setup](docs/cpu.md) |
 | OvisOCR3 | Document understanding, Apple Silicon | NVIDIA 8 GB+ / Apple Silicon | Uses MLX by default on macOS |

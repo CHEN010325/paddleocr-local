@@ -57,7 +57,7 @@ services:
       - PANDOCR_CONTROLLER_OCR_LEASE_STORE_ENABLED=1
       - PANDOCR_CONTROLLER_OCR_LEASE_STORE_FILE=/app/data/controller-ocr-leases.json
       - PANDOCR_CONTROLLER_OCR_LEASE_TTL_SECONDS=${PANDOCR_CONTROLLER_OCR_LEASE_TTL_SECONDS:-0}
-      - PANDOCR_ACTIVE_MODEL_ON_START=${PANDOCR_ACTIVE_MODEL_ON_START:-paddleocr-vl-1.6}
+      - PANDOCR_ACTIVE_MODEL_ON_START=${PANDOCR_ACTIVE_MODEL_ON_START:-paddleocr-vl-1.8}
       - PANDOCR_MODEL_SWITCH_TIMEOUT=${PANDOCR_MODEL_SWITCH_TIMEOUT:-1200}
       - PANDOCR_GPU_RELEASE_TIMEOUT=${PANDOCR_GPU_RELEASE_TIMEOUT:-60}
       - PANDOCR_GPU_RELEASE_STABLE_SAMPLES=${PANDOCR_GPU_RELEASE_STABLE_SAMPLES:-3}
@@ -71,8 +71,8 @@ services:
       - HPD_PARSING_SERVICE_URL=http://hpd-parsing-api:8080/ocr
       - NAVIDC_OCR_SERVICE_URL=http://navidc-ocr-api:8080/ocr
       - VLM_BACKEND=${VLM_BACKEND:-vllm}
-      - VLM_IMAGE_TAG_SUFFIX=${VLM_IMAGE_TAG_SUFFIX:-latest-nvidia-gpu-offline}
-      - API_IMAGE_TAG_SUFFIX=${API_IMAGE_TAG_SUFFIX:-latest-nvidia-gpu-offline}
+      - VLM_IMAGE_TAG_SUFFIX=${VLM_IMAGE_TAG_SUFFIX:-paddleocr3.8-nvidia-gpu-vllm0.19.0-offline}
+      - API_IMAGE_TAG_SUFFIX=${API_IMAGE_TAG_SUFFIX:-paddleocr3.8-nvidia-gpu-offline}
       - VLM_IMAGE_DIGEST=${VLM_IMAGE_DIGEST:-}
       - API_IMAGE_DIGEST=${API_IMAGE_DIGEST:-}
       - PANDOCR_ENABLE_UNLIMITED_OCR=${PANDOCR_ENABLE_UNLIMITED_OCR:-1}
@@ -81,7 +81,7 @@ services:
       - PANDOCR_ENABLE_NAVIDC_OCR=${PANDOCR_ENABLE_NAVIDC_OCR:-1}
       # Keep the WebUI catalog in sync with the controller catalog. Without
       # these values the dropdown silently falls back to two default models.
-      - PANDOCR_MODEL_CATALOG=${PANDOCR_MODEL_CATALOG:-paddleocr-vl-1.6,pp-ocrv6,unlimited-ocr,ovisocr2,hpd-parsing,navidc-ocr}
+      - PANDOCR_MODEL_CATALOG=${PANDOCR_MODEL_CATALOG:-paddleocr-vl-1.8,pp-ocrv6,unlimited-ocr,ovisocr2,hpd-parsing,navidc-ocr}
       - UNLIMITED_OCR_BACKEND=${UNLIMITED_OCR_BACKEND:-transformers}
       - UNLIMITED_OCR_PRELOAD=${UNLIMITED_OCR_PRELOAD:-1}
       - UNLIMITED_OCR_API_PORT=${UNLIMITED_OCR_API_PORT:-8083}
@@ -193,12 +193,13 @@ services:
 
   paddleocr-vlm-server:
     profiles: ["paddleocr-vl"]
-    image: ccr-2vdh3abv-pub.cnc.bj.baidubce.com/paddlepaddle/paddleocr-genai-${VLM_BACKEND:-vllm}-server:${VLM_IMAGE_TAG_SUFFIX:-latest-nvidia-gpu-offline}${VLM_IMAGE_DIGEST:-}
+    image: ccr-2vdh3abv-pub.cnc.bj.baidubce.com/paddlepaddle/paddleocr-genai-${VLM_BACKEND:-vllm}-server:${VLM_IMAGE_TAG_SUFFIX:-paddleocr3.8-nvidia-gpu-vllm0.19.0-offline}${VLM_IMAGE_DIGEST:-}
     container_name: paddleocr-vlm-server
+    shm_size: 64g
     command: /bin/bash /home/paddleocr/start-vlm.sh
     environment:
       - PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True
-      - PADDLEOCR_VL_MODEL_NAME=${PADDLEOCR_VL_MODEL_NAME:-PaddleOCR-VL-1.6-0.9B}
+      - PADDLEOCR_VL_MODEL_NAME=${PADDLEOCR_VL_MODEL_NAME:-PaddleOCR-VL-1.8-0.9B}
       - PANDOCR_VLLM_MIN_TOTAL_MIB=${PANDOCR_VLLM_MIN_TOTAL_MIB:-11264}
       - PANDOCR_VLLM_MIN_REQUIRED_MIB=${PANDOCR_VLLM_MIN_REQUIRED_MIB:-6656}
       - PANDOCR_VLLM_RESERVE_MIB=${PANDOCR_VLLM_RESERVE_MIB:-512}
@@ -213,7 +214,6 @@ services:
     user: root
     restart: unless-stopped
     volumes:
-      - ./model_cache:/home/paddleocr/.paddlex
       - ./model_cache_ocr:/home/paddleocr/.paddleocr
       - ./start-vlm.sh:/home/paddleocr/start-vlm.sh:ro
     healthcheck:
@@ -227,8 +227,9 @@ services:
 
   paddleocr-vl-api:
     profiles: ["paddleocr-vl"]
-    image: ccr-2vdh3abv-pub.cnc.bj.baidubce.com/paddlepaddle/paddleocr-vl:${API_IMAGE_TAG_SUFFIX:-latest-nvidia-gpu-offline}${API_IMAGE_DIGEST:-}
+    image: ccr-2vdh3abv-pub.cnc.bj.baidubce.com/paddlepaddle/paddleocr-vl:${API_IMAGE_TAG_SUFFIX:-paddleocr3.8-nvidia-gpu-offline}${API_IMAGE_DIGEST:-}
     container_name: paddleocr-vl-api
+    shm_size: 64g
     ports:
       - "127.0.0.1:8081:8080"
     depends_on:
@@ -247,7 +248,6 @@ services:
     user: root
     restart: unless-stopped
     volumes:
-      - ./model_cache:/home/paddleocr/.paddlex
       - ./model_cache_ocr:/home/paddleocr/.paddleocr
       - ./pipeline_config_vllm.yaml:/home/paddleocr/pipeline_config_vllm.yaml
     command: /bin/bash -c "paddlex --serve --pipeline /home/paddleocr/pipeline_config_${VLM_BACKEND:-vllm}.yaml"
@@ -267,7 +267,7 @@ services:
       context: .
       dockerfile: Dockerfile.ocr
       args:
-        API_IMAGE_TAG_SUFFIX: ${API_IMAGE_TAG_SUFFIX:-latest-nvidia-gpu-offline}
+        API_IMAGE_TAG_SUFFIX: ${API_IMAGE_TAG_SUFFIX:-paddleocr3.8-nvidia-gpu-offline}
         API_IMAGE_DIGEST: ${API_IMAGE_DIGEST:-}
     image: pandocr-ocr-api:latest
     container_name: paddleocr-ocr-api
@@ -609,8 +609,8 @@ services:
       - HPD_PARSING_SERVICE_URL=http://hpd-parsing-api:8080/ocr
       - NAVIDC_OCR_SERVICE_URL=http://navidc-ocr-api:8080/ocr
       - VLM_BACKEND=${VLM_BACKEND:-vllm}
-      - VLM_IMAGE_TAG_SUFFIX=${VLM_IMAGE_TAG_SUFFIX:-latest-nvidia-gpu-offline}
-      - API_IMAGE_TAG_SUFFIX=${API_IMAGE_TAG_SUFFIX:-latest-nvidia-gpu-offline}
+      - VLM_IMAGE_TAG_SUFFIX=${VLM_IMAGE_TAG_SUFFIX:-paddleocr3.8-nvidia-gpu-vllm0.19.0-offline}
+      - API_IMAGE_TAG_SUFFIX=${API_IMAGE_TAG_SUFFIX:-paddleocr3.8-nvidia-gpu-offline}
       - VLM_IMAGE_DIGEST=${VLM_IMAGE_DIGEST:-}
       - API_IMAGE_DIGEST=${API_IMAGE_DIGEST:-}
       - PANDOCR_GPU_DEVICE_ID=${PANDOCR_GPU_DEVICE_ID:-0}
@@ -627,7 +627,7 @@ services:
       - UNLIMITED_OCR_RECOMMENDED_PDF_BATCH_SIZE=${UNLIMITED_OCR_RECOMMENDED_PDF_BATCH_SIZE:-5}
       - UNLIMITED_OCR_MINIMUM_FREE_MIB=${UNLIMITED_OCR_MINIMUM_FREE_MIB:-6656}
       - UNLIMITED_OCR_SGLANG_WHEEL_URL=${UNLIMITED_OCR_SGLANG_WHEEL_URL:-https://huggingface.co/baidu/Unlimited-OCR-2/resolve/9cf077c4b206e0e2a31879df937b0b0bcba3661c/wheel/sglang-0.5.20.dev10%2Bg8d62f5fb9c-py3-none-any.whl?download=true#sha256=a3f3e2c94e09de90b61b43d01475fd5d1aa818d16eec05204b8079c09c2ba70d}
-      - PADDLEOCR_VL_MODEL_NAME=${PADDLEOCR_VL_MODEL_NAME:-PaddleOCR-VL-1.6-0.9B}
+      - PADDLEOCR_VL_MODEL_NAME=${PADDLEOCR_VL_MODEL_NAME:-PaddleOCR-VL-1.8-0.9B}
       - PANDOCR_VLLM_MIN_TOTAL_MIB=${PANDOCR_VLLM_MIN_TOTAL_MIB:-11264}
       - PANDOCR_VLLM_MIN_REQUIRED_MIB=${PANDOCR_VLLM_MIN_REQUIRED_MIB:-6656}
       - PANDOCR_VLLM_RESERVE_MIB=${PANDOCR_VLLM_RESERVE_MIB:-512}
@@ -674,13 +674,13 @@ services:
       - PANDOCR_ENABLE_OVISOCR2=${PANDOCR_ENABLE_OVISOCR2:-1}
       - PANDOCR_ENABLE_HPD_PARSING=${PANDOCR_ENABLE_HPD_PARSING:-1}
       - PANDOCR_ENABLE_NAVIDC_OCR=${PANDOCR_ENABLE_NAVIDC_OCR:-1}
-      - PANDOCR_MODEL_CATALOG=${PANDOCR_MODEL_CATALOG:-paddleocr-vl-1.6,pp-ocrv6,unlimited-ocr,ovisocr2,hpd-parsing,navidc-ocr}
+      - PANDOCR_MODEL_CATALOG=${PANDOCR_MODEL_CATALOG:-paddleocr-vl-1.8,pp-ocrv6,unlimited-ocr,ovisocr2,hpd-parsing,navidc-ocr}
       - PADDLE_REQUEST_TIMEOUT=${PADDLE_REQUEST_TIMEOUT:-3600}
       - PANDOCR_MODEL_CONTROL=remote
       - PANDOCR_MODEL_CONTROLLER_URL=http://pandocr-controller:8001
       - PANDOCR_MODEL_CONTROLLER_TOKEN=${PANDOCR_MODEL_CONTROLLER_TOKEN:-local-dev-controller-token}
       - PANDOCR_OFFICE_CONVERTER_URL=http://pandocr-office-converter:8080/convert
-      - PANDOCR_ACTIVE_MODEL_ON_START=${PANDOCR_ACTIVE_MODEL_ON_START:-paddleocr-vl-1.6}
+      - PANDOCR_ACTIVE_MODEL_ON_START=${PANDOCR_ACTIVE_MODEL_ON_START:-paddleocr-vl-1.8}
       - PANDOCR_MODEL_SWITCH_TIMEOUT=${PANDOCR_MODEL_SWITCH_TIMEOUT:-1200}
       - PANDOCR_TASK_DATA_DIR=/app/data/tasks
       - PANDOCR_CORS_ORIGINS=${PANDOCR_CORS_ORIGINS:-http://localhost:8000,http://127.0.0.1:8000}

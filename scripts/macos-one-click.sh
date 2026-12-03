@@ -30,7 +30,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --help|-h)
       echo "Usage: ./macos-one-click.command [--model MODEL] [--no-open] [--force-setup] [--dry-run]"
-      echo "Models: paddleocr-vl-1.6, pp-ocrv6, unlimited-ocr, ovisocr2, hpd-parsing"
+      echo "Models: paddleocr-vl-1.8, pp-ocrv6, unlimited-ocr, ovisocr2, hpd-parsing"
       exit 0
       ;;
     *)
@@ -42,14 +42,14 @@ done
 
 resolve_model_id() {
   case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
-    1|vl|paddleocr-vl|paddleocr-vl-1.6|paddleocrvl) echo "paddleocr-vl-1.6" ;;
+    1|vl|paddleocr-vl|paddleocr-vl-1.6|paddleocr-vl-1.8|paddleocrvl) echo "paddleocr-vl-1.8" ;;
     2|ppocr|ppocrv6|pp-ocrv6|ocr) echo "pp-ocrv6" ;;
     3|unlimited|unlimited-ocr|uow) echo "unlimited-ocr" ;;
     4|ovis|ovisocr|ovisocr2|ovis-ocr2|ovisocr3|ovis-ocr3) echo "ovisocr2" ;;
     5|hpd|hpd-parsing|hpdocr) echo "hpd-parsing" ;;
     *)
       echo "Unsupported model: $1" >&2
-      echo "Use paddleocr-vl-1.6, pp-ocrv6, unlimited-ocr, ovisocr2, or hpd-parsing." >&2
+      echo "Use paddleocr-vl-1.8, pp-ocrv6, unlimited-ocr, ovisocr2, or hpd-parsing." >&2
       return 1
       ;;
   esac
@@ -58,7 +58,7 @@ resolve_model_id() {
 if [[ -z "$REQUESTED_MODEL" ]]; then
   if [[ -t 0 ]]; then
     printf "\nChoose one model to install and start:\n"
-    printf "  1) PaddleOCR-VL 1.6  Document parsing (MLX)\n"
+    printf "  1) PaddleOCR-VL 1.8  Document parsing (MLX)\n"
     printf "  2) PP-OCRv6          Text recognition\n"
     printf "  3) Unlimited-OCR-2     Long-document parsing (Transformers/MPS)\n"
     printf "  4) OvisOCR3          Document parsing (MLX, Transformers fallback)\n"
@@ -69,14 +69,14 @@ if [[ -z "$REQUESTED_MODEL" ]]; then
 fi
 
 ACTIVE_MODEL="$(resolve_model_id "$REQUESTED_MODEL")"
-PANDOCR_MODEL_CATALOG="paddleocr-vl-1.6,pp-ocrv6,unlimited-ocr,ovisocr2,hpd-parsing"
+PANDOCR_MODEL_CATALOG="paddleocr-vl-1.8,pp-ocrv6,unlimited-ocr,ovisocr2,hpd-parsing"
 PANDOCR_ENABLE_PADDLEOCR_VL=0
 PANDOCR_ENABLE_PPOCRV6=0
 PANDOCR_ENABLE_UNLIMITED_OCR=0
 PANDOCR_ENABLE_HPD_PARSING=0
 PANDOCR_ENABLE_OVISOCR2=0
 case "$ACTIVE_MODEL" in
-  paddleocr-vl-1.6) PANDOCR_ENABLE_PADDLEOCR_VL=1 ;;
+  paddleocr-vl-1.8) PANDOCR_ENABLE_PADDLEOCR_VL=1 ;;
   pp-ocrv6) PANDOCR_ENABLE_PPOCRV6=1 ;;
   unlimited-ocr) PANDOCR_ENABLE_UNLIMITED_OCR=1 ;;
   ovisocr2) PANDOCR_ENABLE_OVISOCR2=1 ;;
@@ -229,8 +229,9 @@ macos_env_ready() {
   # shellcheck disable=SC1090
   source "$VENV_DIR/bin/activate"
 
-  python - <<'PY' >/dev/null 2>&1
+  python - <<'PY' >/dev/null 2>&1 || return 1
 import importlib.util
+from importlib.metadata import version
 import sys
 
 required = [
@@ -246,6 +247,8 @@ required = [
     "paddlex",
 ]
 missing = [name for name in required if importlib.util.find_spec(name) is None]
+if not missing and any(version(name) != "3.8.0" for name in ("paddlex", "paddleocr")):
+    sys.exit(1)
 sys.exit(1 if missing or sys.version_info[:2] not in {(3, 12), (3, 13)} else 0)
 PY
 
@@ -356,6 +359,9 @@ start_services() {
   step "Starting PaddleOCR Local services"
   mkdir -p run
   printf '%s' "$PANDOCR_MODEL_CONTROLLER_TOKEN" > "$CONTROLLER_TOKEN_FILE"
+  if [[ -f run/macos-controller.pid && macos_controller.py -nt run/macos-controller.pid ]]; then
+    bash scripts/stop-macos.sh --controller-only
+  fi
   if ! kill -0 "$(cat run/macos-controller.pid 2>/dev/null)" >/dev/null 2>&1; then
     echo "Starting macOS model controller on 127.0.0.1:${PANDOCR_MACOS_CONTROLLER_PORT}"
     : > logs/macos-controller.log
@@ -380,11 +386,11 @@ start_services() {
     PADDLEX_PIPELINE="${PADDLEX_PIPELINE:-}" \
     PADDLE_OCR_HOST="${PADDLE_OCR_HOST:-127.0.0.1}" \
     PADDLE_OCR_PORT="${PADDLE_OCR_PORT:-8082}" \
-    PADDLEOCR_VL_MODEL_NAME="${PADDLEOCR_VL_MODEL_NAME:-PaddleOCR-VL-1.6-0.9B}" \
+    PADDLEOCR_VL_MODEL_NAME="${PADDLEOCR_VL_MODEL_NAME:-PaddleOCR-VL-1.8-0.9B}" \
     PPOCR_V6_MODEL_NAME="${PPOCR_V6_MODEL_NAME:-PP-OCRv6_medium}" \
     MLX_HOST="$MLX_HOST" \
     MLX_PORT="$MLX_PORT" \
-    MLX_MODEL="${MLX_MODEL:-PaddlePaddle/PaddleOCR-VL-1.6}" \
+    MLX_MODEL="${MLX_MODEL:-PaddlePaddle/PaddleOCR-VL-1.8}" \
     UNLIMITED_OCR_MACOS_VENV="$UNLIMITED_OCR_MACOS_VENV" \
     UNLIMITED_OCR_HOST="$UNLIMITED_OCR_HOST" \
     UNLIMITED_OCR_API_PORT="$UNLIMITED_OCR_API_PORT" \

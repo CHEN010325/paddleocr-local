@@ -22,7 +22,7 @@ def run(awaitable):
 
 def remote_payload():
     return {
-        "models": {"paddleocr-vl-1.6": {"id": "paddleocr-vl-1.6", "ready": True, "running": True}},
+        "models": {"paddleocr-vl-1.8": {"id": "paddleocr-vl-1.8", "ready": True, "running": True}},
         "operation": {"state": "ready"},
     }
 
@@ -32,12 +32,12 @@ def test_remote_controller_runtime_and_mutations():
     with patch.object(server, "MODEL_CONTROL_MODE", "remote"), patch.object(
         server, "controller_api_request", api
     ), patch.object(server, "ocr_active_count", 0):
-        status = run(server.model_runtime_status("paddleocr-vl-1.6"))
+        status = run(server.model_runtime_status("paddleocr-vl-1.8"))
         assert status["ready"] is True
         payload = run(server.build_model_runtime_payload())
         assert payload["controlMode"] == "remote"
-        run(server.switch_model_runtime(server.ModelSwitchRequest(modelId="paddleocr-vl-1.6")))
-        run(server.deploy_model_runtime(server.ModelDeployRequest(modelId="paddleocr-vl-1.6")))
+        run(server.switch_model_runtime(server.ModelSwitchRequest(modelId="paddleocr-vl-1.8")))
+        run(server.deploy_model_runtime(server.ModelDeployRequest(modelId="paddleocr-vl-1.8")))
         with patch.object(server, "ENABLE_UNLIMITED_OCR", True):
             run(server.get_unlimited_ocr_backend())
             run(server.switch_unlimited_ocr_backend(server.UnlimitedOcrBackendRequest(backend="transformers")))
@@ -58,14 +58,14 @@ def test_remote_controller_rejects_switch_while_ocr_runs():
 def test_remote_ocr_slot_uses_controller_lease_for_full_request_lifetime():
     api = AsyncMock(
         side_effect=[
-            {"leaseId": "lease-123", "modelId": "paddleocr-vl-1.6"},
+            {"leaseId": "lease-123", "modelId": "paddleocr-vl-1.8"},
             {"ok": True, "released": True},
         ]
     )
 
     async def scenario():
         lease_id = await server.acquire_ocr_slot(
-            "paddleocr-vl-1.6",
+            "paddleocr-vl-1.8",
             "not ready",
         )
         assert lease_id == "lease-123"
@@ -83,7 +83,7 @@ def test_remote_ocr_slot_uses_controller_lease_for_full_request_lifetime():
         run(scenario())
 
     assert api.await_args_list[0].args == ("POST", "/ocr-leases/acquire")
-    assert api.await_args_list[0].kwargs == {"json": {"modelId": "paddleocr-vl-1.6"}}
+    assert api.await_args_list[0].kwargs == {"json": {"modelId": "paddleocr-vl-1.8"}}
     assert api.await_args_list[1].args == ("DELETE", "/ocr-leases/lease-123")
 
 
@@ -98,7 +98,7 @@ def test_remote_ocr_slot_lease_error_and_fail_closed_release_branches():
         patch.object(server, "ocr_active_count", 0),
     ):
         with pytest.raises(HTTPException) as omitted:
-            run(server.acquire_ocr_slot("paddleocr-vl-1.6", "not ready"))
+            run(server.acquire_ocr_slot("paddleocr-vl-1.8", "not ready"))
         assert omitted.value.status_code == 502
         assert semaphore._value == 1
 
@@ -122,7 +122,7 @@ def test_remote_ocr_slot_lease_error_and_fail_closed_release_branches():
         patch.object(server, "ocr_active_count", ExplodingCount()),
     ):
         with pytest.raises(RuntimeError, match="counter update failed"):
-            run(server.acquire_ocr_slot("paddleocr-vl-1.6", "not ready"))
+            run(server.acquire_ocr_slot("paddleocr-vl-1.8", "not ready"))
         assert semaphore._value == 1
     assert api.await_args_list[1].args == ("DELETE", "/ocr-leases/lease-cleanup")
 

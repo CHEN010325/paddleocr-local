@@ -51,18 +51,36 @@ test('all 24 Ovis layout categories have Chinese and English display labels with
     dom.window.close();
 });
 
+test('VL 1.8 uses four-point source hotspots and preserves the model name on historical results', async () => {
+    const { dom, window } = createBrowser();
+    await boot(window);
+    const clip = window.eval(`(() => {
+        const task = {ocrResults: [{width: 100, height: 100, parsing_res_list: [
+            {block_label: 'text', block_content: 'example', block_quad: [[0,10],[80,0],[100,40],[20,50]]}
+        ]}]};
+        const [block] = collectLayoutBlocks(task);
+        const button = document.createElement('button');
+        positionSourceOverlayBox(button, block, {width: 100, height: 100});
+        return button.style.clipPath;
+    })()`);
+    assert.equal(clip, 'polygon(0% 20%, 80% 0%, 100% 80%, 20% 100%)');
+    assert.equal(window.eval("getTaskModel({modelId:'paddleocr-vl-1.6'}).id"), 'paddleocr-vl-1.6');
+    assert.equal(window.eval("getTaskExecutionModel({modelId:'paddleocr-vl-1.6'}).id"), 'paddleocr-vl-1.8');
+    dom.window.close();
+});
+
 test('layout display names follow native parser taxonomy rather than the selected model', async () => {
     const { dom, window } = createBrowser();
     await boot(window);
     window.eval("selectedModelId='ovisocr2'");
     for (const [model, label, expected] of [
         ['unlimited-ocr', 'image_caption', '图片说明'], ['unlimited-ocr', 'table_caption', '表格说明'],
-        ['paddleocr-vl-1.6', 'image_caption', '图片标题'], ['paddleocr-vl-1.6', 'table_caption', '表格标题'],
+        ['paddleocr-vl-1.8', 'image_caption', '图片标题'], ['paddleocr-vl-1.8', 'table_caption', '表格标题'],
         ['hpd-parsing', 'figure', '图片'], ['hpd-parsing', 'figure_title', '图注'],
         ['ovisocr2', 'table_caption', 'table_caption'], ['unlimited-ocr', 'vertical_text', 'vertical_text'],
         ['hpd-parsing', 'content', 'content'], ['unknown-engine', 'text', 'text'],
         ['unknown-engine', 'Future-Type', 'Future-Type'],
-        ['paddleocr-vl-1.6', 'inline_formula', '行内公式'],
+        ['paddleocr-vl-1.8', 'inline_formula', '行内公式'],
         ['navidc-ocr', 'char', '科学图示'], ['navidc-ocr', 'phonetic', '注音/拼音'], ['navidc-ocr', 'unknown', '未分类'],
         ['unlimited-ocr', 'cross_image', '图片'], ['unlimited-ocr', 'append_ref_text', '参考文献'],
         ['unlimited-ocr', 'figure', '图片'], ['unlimited-ocr', 'picture', '图片'], ['unlimited-ocr', 'img', '图片'],
@@ -126,7 +144,7 @@ test('non-Unlimited model rendering copying and batch preparation preserve liter
     const { dom, window } = createBrowser();
     await boot(window);
     window.literalDet = '```text\n<|det|>text [0,0,100,100]<|/det|>    literal\n```';
-    for (const modelId of ['ovisocr2', 'hpd-parsing', 'navidc-ocr', 'paddleocr-vl-1.6']) {
+    for (const modelId of ['ovisocr2', 'hpd-parsing', 'navidc-ocr', 'paddleocr-vl-1.8']) {
         window.nativeOwner = { modelId, markdown: window.literalDet, images: {}, ocrResults: [] };
         for (const expression of [
             'normalizeOCRMarkdown(window.literalDet,window.nativeOwner)',
@@ -397,10 +415,10 @@ function createBrowser(fetchOverride = null, withI18n = true) {
 
     const runtime = {
         controlAvailable: true,
-        activeModelId: 'paddleocr-vl-1.6',
+        activeModelId: 'paddleocr-vl-1.8',
         unlimitedOcrBackend: 'transformers',
         models: {
-            'paddleocr-vl-1.6': { ready: true, state: 'running' },
+            'paddleocr-vl-1.8': { ready: true, state: 'running' },
             'unlimited-ocr': {
                 ready: false,
                 state: 'stopped',
@@ -417,9 +435,9 @@ function createBrowser(fetchOverride = null, withI18n = true) {
         sourceUrl: '/api/tasks/task-1/source',
         size: 100,
         pageCount: 1,
-        modelId: 'paddleocr-vl-1.6',
+        modelId: 'paddleocr-vl-1.8',
         modelName: 'PaddleOCR-VL',
-        modelEndpoint: '/api/paddleocr-vl-1.6',
+        modelEndpoint: '/api/paddleocr-vl-1.8',
         status: 'completed',
         updatedAt: 2,
         markdown: '# Result',
@@ -431,10 +449,10 @@ function createBrowser(fetchOverride = null, withI18n = true) {
         const pathname = new URL(String(url), window.location.href).pathname;
         if (pathname === '/api/models') {
             return jsonResponse({
-                default: 'paddleocr-vl-1.6',
+                default: 'paddleocr-vl-1.8',
                 maxUploadBytes: 1024,
                 data: [
-                    { id: 'paddleocr-vl-1.6', label: 'PaddleOCR', endpoint: '/api/paddleocr-vl-1.6' },
+                    { id: 'paddleocr-vl-1.8', label: 'PaddleOCR', endpoint: '/api/paddleocr-vl-1.8' },
                     { id: 'unlimited-ocr', label: 'Unlimited OCR', endpoint: '/api/unlimited-ocr' },
                     { id: 'ovisocr2', label: 'OvisOCR3', endpoint: '/api/ovisocr2' }
                 ]
@@ -580,7 +598,7 @@ test('Ovis document parsing has one automatic workflow without task-specific con
     assert.equal(snapshot.task,'document_auto');
     assert.equal(snapshot.crossPageTables,true);
     assert.deepEqual(Object.keys(snapshot.taskOptions),[]);
-    window.eval("selectedModelId='paddleocr-vl-1.6';updateActiveModelDisplay()");
+    window.eval("selectedModelId='paddleocr-vl-1.8';updateActiveModelDisplay()");
     assert.equal(window.document.getElementById('ovis-document-hint').hidden,true);
     dom.window.close();
 });
@@ -661,7 +679,7 @@ test('changing a failed task to Ovis starts with the newly selected task paramet
     const {dom,window}=createBrowser();await boot(window);
     window.eval(`
       selectedModelId='ovisocr2';
-      window.changedModelTask={id:'changed-model',name:'image.png',sourceKind:'image',pageCount:1,status:'error',modelId:'paddleocr-vl-1.6',
+      window.changedModelTask={id:'changed-model',name:'image.png',sourceKind:'image',pageCount:1,status:'error',modelId:'paddleocr-vl-1.8',
         benchmark:{parsingSettings:{useChartRecognition:false}},images:{},ocrResults:[],batches:[{id:'first',fileType:1,status:'error'}]};
       ensureModelRuntimeReadyForTask=async()=>true;ensureBatchPayload=async()=>{};saveTask=async()=>{};refreshTaskUi=()=>{};
       callOCR=async(batch,task)=>{window.newModelOptions=task.ovisOptions;return {markdown:'done',images:{},layoutParsingResults:[]}};
@@ -688,9 +706,9 @@ test('GPU preflight panel shows runnable models, low-VRAM settings, and startup 
     window.eval(`
       availableModels=[
         {id:'pp-ocrv6',label:'PP-OCRv6'},
-        {id:'paddleocr-vl-1.6',label:'PaddleOCR-VL 1.6'}
+        {id:'paddleocr-vl-1.8',label:'PaddleOCR-VL 1.8'}
       ];
-      selectedModelId='paddleocr-vl-1.6';
+      selectedModelId='paddleocr-vl-1.8';
       modelRuntime={
         gpuPreflight:{
           status:'ready',
@@ -698,9 +716,9 @@ test('GPU preflight panel shows runnable models, low-VRAM settings, and startup 
           runnableModelIds:['pp-ocrv6'],
           recommendedModelId:'pp-ocrv6',
           recommendedModelLevel:'recommended',
-          models:{'paddleocr-vl-1.6':{supported:false,level:'unsupported',minimumMiB:11264,lowMemoryEnv:['PANDOCR_MAX_CONCURRENT_OCR=1']}}
+          models:{'paddleocr-vl-1.8':{supported:false,level:'unsupported',minimumMiB:11264,lowMemoryEnv:['PANDOCR_MAX_CONCURRENT_OCR=1']}}
         },
-        models:{'paddleocr-vl-1.6':{ready:false,state:'stopped'}}
+        models:{'paddleocr-vl-1.8':{ready:false,state:'stopped'}}
       };
       renderModelSelect();
       renderGpuPreflightPanel();
@@ -727,9 +745,9 @@ test('GPU preflight panel shows runnable models, low-VRAM settings, and startup 
     assert.match(panel.textContent, /HPD_PARSING_MAX_MODEL_LEN=8192/);
 
     window.eval(`
-      selectedModelId='paddleocr-vl-1.6';
+      selectedModelId='paddleocr-vl-1.8';
       modelRuntime.operation={
-        state:'error',targetModelId:'paddleocr-vl-1.6',message:'GPU preflight rejected paddleocr-vl-1.6',
+        state:'error',targetModelId:'paddleocr-vl-1.8',message:'GPU preflight rejected paddleocr-vl-1.8',
         diagnostics:{
           logCommands:['docker logs --tail 200 paddleocr-vlm-server'],
           logs:[{container:'paddleocr-vlm-server',tail:'GPU total memory is below the supported 12 GB class'}]
@@ -737,7 +755,7 @@ test('GPU preflight panel shows runnable models, low-VRAM settings, and startup 
       };
       renderGpuPreflightPanel();
     `);
-    assert.match(panel.textContent, /GPU preflight rejected paddleocr-vl-1.6/);
+    assert.match(panel.textContent, /GPU preflight rejected paddleocr-vl-1.8/);
     assert.match(panel.textContent, /docker logs --tail 200 paddleocr-vlm-server/);
     assert.match(panel.textContent, /below the supported 12 GB class/);
     assert.ok(panel.classList.contains('error'));
@@ -751,8 +769,8 @@ test('processing orchestration, OCR streaming, PDF rendering, and edit actions e
     evaluate(`
         window.batchTask = {
             id:'batch-task', name:'doc.png', sourceKind:'image', sourceUrl:'/api/tasks/task-1/source',
-            size:10, pageCount:1, modelId:'paddleocr-vl-1.6', modelName:'PaddleOCR',
-            modelEndpoint:'/api/paddleocr-vl-1.6', status:'pending', markdown:'', images:{}, ocrResults:[],
+            size:10, pageCount:1, modelId:'paddleocr-vl-1.8', modelName:'PaddleOCR',
+            modelEndpoint:'/api/paddleocr-vl-1.8', status:'pending', markdown:'', images:{}, ocrResults:[],
             batches:[{id:'b1',label:'page',fileType:1,status:'pending',payloadBlob:new Blob(['x'])}]
         };
         tasks=[window.batchTask]; activeTaskId='batch-task';
@@ -798,7 +816,7 @@ test('processing orchestration, OCR streaming, PDF rendering, and edit actions e
     const viaCall = await evaluate(`
         callOCR(
           {id:'x',label:'x',fileType:1,payloadBlob:new Blob(['x'])},
-          {...window.batchTask,modelEndpoint:'/api/paddleocr-vl-1.6'}
+          {...window.batchTask,modelEndpoint:'/api/paddleocr-vl-1.8'}
         )
     `);
     assert.equal(viaCall.markdown, 'plain');
@@ -991,8 +1009,8 @@ test('task, PDF, OCR, visual editor, and official-layout workflows execute', { t
         };
         window.visualTask = {
             id: 'visual', name: 'visual.png', sourceKind: 'image', sourceUrl: '/api/tasks/task-1/source',
-            size: 10, pageCount: 1, modelId: 'paddleocr-vl-1.6', modelName: 'PaddleOCR',
-            modelEndpoint: '/api/paddleocr-vl-1.6', status: 'completed', updatedAt: 10,
+            size: 10, pageCount: 1, modelId: 'paddleocr-vl-1.8', modelName: 'PaddleOCR',
+            modelEndpoint: '/api/paddleocr-vl-1.8', status: 'completed', updatedAt: 10,
             markdown: '# Title', images: {}, ocrResults: [window.testResult],
             batches: [{id:'vb',status:'completed',startPage:1,endPage:1,pageCount:1,markdown:'# Title'}]
         };
@@ -1120,7 +1138,7 @@ test('remaining event callbacks, linked overlays, batching, and error paths exec
     evaluate(`
         window.overlayTask={
           id:'overlay',name:'overlay.pdf',sourceKind:'pdf',sourceUrl:'/api/tasks/task-1/source',
-          size:1,pageCount:1,modelId:'paddleocr-vl-1.6',status:'completed',markdown:'Title',images:{},
+          size:1,pageCount:1,modelId:'paddleocr-vl-1.8',status:'completed',markdown:'Title',images:{},
           batches:[{id:'b',status:'completed',startPage:1,endPage:1,pageCount:1}],
           ocrResults:[{sourcePage:1,width:1000,height:1000,ocrLines:[{text:'Title',box:[10,10,200,50]}],
             parsing_res_list:[{block_label:'title',block_bbox:[10,10,200,50],block_content:'Title'}]}]
@@ -1356,7 +1374,7 @@ test('public helper defensive-input matrix does not leave untested guards', asyn
             document.body.append(element);
             const task = {
                 id:'matrix',name:'m.pdf',sourceKind:'pdf',sourceUrl:'/api/tasks/task-1/source',
-                size:1,pageCount:2,status:'pending',modelId:'paddleocr-vl-1.6',
+                size:1,pageCount:2,status:'pending',modelId:'paddleocr-vl-1.8',
                 batches:[],images:{},ocrResults:[],markdown:''
             };
             const block = {label:'text',bbox:[1,2,3,4],page:1,pageWidth:1000,pageHeight:1000,content:'text'};
@@ -1429,7 +1447,7 @@ test('runtime-selection, polling, task-loading, and response parsing alternative
       selectedModelId='missing';
     `);
     await evaluate("checkBackendConnection()");
-    assert.equal(evaluate("selectedModelId"), 'paddleocr-vl-1.6');
+    assert.equal(evaluate("selectedModelId"), 'paddleocr-vl-1.8');
     if (poll) await poll();
     evaluate(`
       modelRuntime={
@@ -1464,7 +1482,7 @@ test('download, JSON normalization, result labels, image readiness, and PDF navi
     const evaluate = (source) => window.eval(source);
     evaluate(`
       window.resultTask={id:'r',name:'r.pdf',sourceKind:'office',originalName:'r.docx',size:2000000,pageCount:2,
-       status:'completed',modelId:'paddleocr-vl-1.6',markdown:'# Result\\n![x](x.jpg)',
+       status:'completed',modelId:'paddleocr-vl-1.8',markdown:'# Result\\n![x](x.jpg)',
        images:{'x.jpg':'SGk='},ocrResults:[{parser:'pp-ocrv6',text:'x'}],
        batches:[{status:'completed',pageCount:2}]};
       tasks=[window.resultTask];activeTaskId='r';
@@ -1621,7 +1639,7 @@ test('PPOCR toolbar, correction, sizing, activation, and scroll synchronization 
     await boot(window);
     const evaluate = (source) => window.eval(source);
     evaluate(`
-      window.vtask={id:'v',name:'v',status:'completed',modelId:'paddleocr-vl-1.6',
+      window.vtask={id:'v',name:'v',status:'completed',modelId:'paddleocr-vl-1.8',
        ocrResults:[{ocrLines:[{text:'before'}],rec_texts:['before']}],batches:[]};
       tasks=[window.vtask];activeTaskId='v';saveTask=async()=>{};
       els.sourceViewer.innerHTML='<div class="pdf-page-wrap" data-page="1"><div class="pdf-canvas-box"><canvas width="1000" height="1000"></canvas><div class="pdf-highlight-layer"></div></div></div>';
@@ -1742,7 +1760,7 @@ test('batch payload reconstruction, source caching, markdown math, and result re
     await new Promise((resolve) => globalThis.setTimeout(resolve, 170));
 
     evaluate(`
-      window.renderTask={id:'render',name:'r',status:'completed',modelId:'paddleocr-vl-1.6',
+      window.renderTask={id:'render',name:'r',status:'completed',modelId:'paddleocr-vl-1.8',
        markdown:'![x](path.jpg)',images:{'path.jpg':'SGk='},
        ocrResults:[{ocrLines:[{text:'x',box:[1,2,3,4]}]}],batches:[]};
       tasks=[window.renderTask];activeTaskId='render';activeResultView='markdown';
@@ -1867,7 +1885,7 @@ test('resume processing, payload-data OCR, streaming tail/fallback, and copy-err
 
     window.fetch = async () => jsonResponse({ markdown: 'data-url', images: {} });
     evaluate("callOCR=window.originalResumeCallOCR");
-    await evaluate("callOCR({id:'d',label:'d',fileType:1,payloadDataUrl:'data:image/png;base64,SGk='},{modelId:'paddleocr-vl-1.6',modelEndpoint:'/x'})");
+    await evaluate("callOCR({id:'d',label:'d',fileType:1,payloadDataUrl:'data:image/png;base64,SGk='},{modelId:'paddleocr-vl-1.8',modelEndpoint:'/x'})");
     evaluate("window.originalStreamingCall=callStreamingUnlimitedOCR;callStreamingUnlimitedOCR=async()=>({markdown:'streamed'})");
     await evaluate("callOCR({id:'u',label:'u',fileType:1,payloadBlob:new Blob(['x'])},{modelId:'unlimited-ocr',modelEndpoint:'/u'})");
     evaluate("callStreamingUnlimitedOCR=window.originalStreamingCall");
@@ -1995,7 +2013,7 @@ test('remaining concrete line paths for task recovery, rendering races, and sour
 
     evaluate(`
       window.pp={id:'pp',name:'pp.pdf',sourceKind:'pdf',sourceUrl:'/x',pageCount:1,status:'completed',
-       modelId:'paddleocr-vl-1.6',markdown:'',batches:[],ocrResults:[{ocrLines:[{text:'x',box:[1,2,3,4]}]}]};
+       modelId:'paddleocr-vl-1.8',markdown:'',batches:[],ocrResults:[{ocrLines:[{text:'x',box:[1,2,3,4]}]}]};
       tasks=[window.pp];activeTaskId='pp';
       ensureTaskLoaded=async()=>window.pp;
       renderSource=async()=>{};
@@ -2038,7 +2056,7 @@ test('remaining concrete line paths for task recovery, rendering races, and sour
     `);
 
     evaluate(`
-      window.zoomTask={id:'z',modelId:'paddleocr-vl-1.6',ocrResults:[{ocrLines:[{text:'x',box:[1,2,3,4]}]}],batches:[]};
+      window.zoomTask={id:'z',modelId:'paddleocr-vl-1.8',ocrResults:[{ocrLines:[{text:'x',box:[1,2,3,4]}]}],batches:[]};
       tasks=[window.zoomTask];activeTaskId='z';activeResultView='markdown';
       currentPdf={numPages:1,getPage:async()=>({getViewport:()=>({width:10,height:10}),render:()=>({promise:Promise.resolve()})})};
       renderPdfDocument=async()=>{};
@@ -2149,7 +2167,7 @@ test('last executable lines cover listener completion, render races, visual inva
 
     ev(`
       window.plan={id:'plan',name:'p',sourceKind:'pdf',sourceUrl:'/x',pageCount:2,pdfBatchSize:1,
-       modelId:'paddleocr-vl-1.6',status:'pending',markdown:'',images:{},ocrResults:[],batches:[]};
+       modelId:'paddleocr-vl-1.8',status:'pending',markdown:'',images:{},ocrResults:[],batches:[]};
       tasks=[window.plan];activeTaskId='plan';ensureModelRuntimeReadyForTask=async()=>true;
       ensureBatchPayload=async()=>{};callOCR=async()=>({markdown:'ok',images:{},layoutParsingResults:[]});saveTask=async()=>{};
     `);
@@ -2476,9 +2494,9 @@ test('remaining stateful branch matrix covers races, failures, and rendering fal
     await settle("toUploadFile(new Blob(['x'],{type:''}),'x','')");
 
     ev(`
-      renderResultPane({id:'cache',modelId:'paddleocr-vl-1.6',markdown:'',images:null,ocrResults:[],batches:[],status:'pending'});
-      renderedMarkdownKey=markdownRenderKey({id:'cache',modelId:'paddleocr-vl-1.6',markdown:'',images:{},ocrResults:[],batches:[],status:'pending'});
-      renderResultPane({id:'cache',modelId:'paddleocr-vl-1.6',markdown:'',images:{},ocrResults:[],batches:[],status:'pending'});
+      renderResultPane({id:'cache',modelId:'paddleocr-vl-1.8',markdown:'',images:null,ocrResults:[],batches:[],status:'pending'});
+      renderedMarkdownKey=markdownRenderKey({id:'cache',modelId:'paddleocr-vl-1.8',markdown:'',images:{},ocrResults:[],batches:[],status:'pending'});
+      renderResultPane({id:'cache',modelId:'paddleocr-vl-1.8',markdown:'',images:{},ocrResults:[],batches:[],status:'pending'});
       const savedTab=document.querySelector('.view-tab[data-view="markdown"]');savedTab.remove();updateResultViewLabels({});
     `);
     ev(`
@@ -2619,7 +2637,7 @@ test('precision branch cases cover streaming, PP-OCR sizing, and scroll synchron
     await settle("renderPdfDocument(11)");
 
     ev(`
-      const task={id:'cached',modelId:'paddleocr-vl-1.6',markdown:'m',images:{a:'x'},ocrResults:[],batches:[],status:'completed'};
+      const task={id:'cached',modelId:'paddleocr-vl-1.8',markdown:'m',images:{a:'x'},ocrResults:[],batches:[],status:'completed'};
       tasks=[task];activeTaskId='cached';activeResultView='markdown';
       renderedMarkdownKey=markdownRenderKey(task);renderResultPane(task);
       const visual={id:'visual',modelId:'pp-ocrv6',markdown:'',images:{},ocrResults:[{ocrLines:[{text:'x',box:[1,2,3,4]}]}],batches:[]};
@@ -2715,9 +2733,9 @@ test('precision branch cases cover streaming, PP-OCR sizing, and scroll synchron
     await streamCall('', {id:'s',label:'',startPage:1,pageCount:1}, {images:{},batches:[],markdown:''});
 
     window.fetch = async () => new Response('', { status:200 });
-    await settle("callOCR({id:'b',label:'',fileType:0,payloadBlob:new Blob(['x'])},{modelId:'paddleocr-vl-1.6'})");
+    await settle("callOCR({id:'b',label:'',fileType:0,payloadBlob:new Blob(['x'])},{modelId:'paddleocr-vl-1.8'})");
     window.fetch = async () => new Response('bad-json', { status:200 });
-    await settle("callOCR({id:'b',label:'',fileType:1,payloadDataUrl:'data:text/plain;base64,WA=='},{modelId:'paddleocr-vl-1.6'})");
+    await settle("callOCR({id:'b',label:'',fileType:1,payloadDataUrl:'data:text/plain;base64,WA=='},{modelId:'paddleocr-vl-1.8'})");
 
     ev(`
       const blockTask={ocrResults:[{sourcePage:0,width:100,height:100,parsing_res_list:[{block_bbox:[1,2,3,4],block_label:'',block_content:'x'}]}]};
@@ -2932,7 +2950,7 @@ test('coverage gate edge cases exercise every reachable alternate outcome', asyn
       tasks=[visual];activeTaskId='v';activeResultView='markdown';
       resetResultRenderCache();renderResultPane(visual);
       renderedMarkdownKey=markdownRenderKey(visual);renderedPPOCRVisualContext=ppocrVisualRenderContext(visual);renderResultPane(visual);
-      const markdownTask={id:'m',modelId:'paddleocr-vl-1.6',markdown:'![a](a)',images:null,ocrResults:[],batches:[]};
+      const markdownTask={id:'m',modelId:'paddleocr-vl-1.8',markdown:'![a](a)',images:null,ocrResults:[],batches:[]};
       tasks=[markdownTask];activeTaskId='m';resetResultRenderCache();renderResultPane(markdownTask);
       tasks=[{id:'jr',ocrResults:[1]}];activeTaskId='other';activeResultView='json';
       requestAnimationFrame=(fn)=>{fn();return 1};renderJsonResult(tasks[0],{defer:true});
@@ -3119,7 +3137,7 @@ test('completed result keeps its task model label after the runtime switches', a
         runningModelIds:['hpd-parsing'],
         readyModelIds:['hpd-parsing'],
         models:{
-          'paddleocr-vl-1.6':{ready:false,state:'stopped'},
+          'paddleocr-vl-1.8':{ready:false,state:'stopped'},
           'hpd-parsing':{ready:true,state:'running'}
         }
       };
@@ -3145,7 +3163,7 @@ test('OCR batches use the task parsing snapshot instead of mutable live controls
     const result = await window.eval(`callOCR(
       {id:'snapshot-batch',fileType:1,payloadBlob:new Blob(['x'])},
       {
-        modelId:'paddleocr-vl-1.6',modelEndpoint:'/api/paddleocr-vl-1.6',
+        modelId:'paddleocr-vl-1.8',modelEndpoint:'/api/paddleocr-vl-1.8',
         benchmark:{parsingSettings:{
           useLayoutDetection:true,useChartRecognition:true,useDocUnwarping:true,
           useDocOrientationClassify:true,useSealRecognition:false,formatBlockContent:true,
@@ -3260,7 +3278,7 @@ test('manual Markdown edits bypass PP-OCR and official-layout renderers', async 
 
     ev(`
       const editedLayout={
-        id:'edited-layout',modelId:'paddleocr-vl-1.6',status:'completed',manualEditedAt:2,
+        id:'edited-layout',modelId:'paddleocr-vl-1.8',status:'completed',manualEditedAt:2,
         markdown:'# Human layout edit',images:{},
         ocrResults:[{width:100,height:100,parsing_res_list:[
           {block_bbox:[1,2,90,20],block_label:'text',block_content:'machine layout text'}
@@ -3280,7 +3298,7 @@ test('manual Markdown edits bypass PP-OCR and official-layout renderers', async 
 test('reparsing an enhanced Ovis document with another model removes stale Ovis views and exports', async () => {
     const {dom,window}=createBrowser();await boot(window);
     window.eval(`
-      selectedModelId='paddleocr-vl-1.6';
+      selectedModelId='paddleocr-vl-1.8';
       window.previousOvis={id:'switch-away',name:'image.png',sourceKind:'image',pageCount:1,status:'completed',modelId:'ovisocr2',
         ovisOptions:{task:'document_auto',taskOptions:{},crossPageTables:true},ovisEnhancementStatus:'complete',
         ovisResult:{originalMarkdown:'OLD OVIS BODY',view:'original',enhancement:{status:'complete'}},
@@ -3289,7 +3307,7 @@ test('reparsing an enhanced Ovis document with another model removes stale Ovis 
       callOCR=async()=>({markdown:'NEW PADDLE BODY',images:{},layoutParsingResults:[{parser:'paddle',pageIndex:0}]});
     `);
     await window.eval('processTask(window.previousOvis,{confirmCompleted:true})');
-    assert.equal(window.previousOvis.modelId,'paddleocr-vl-1.6');
+    assert.equal(window.previousOvis.modelId,'paddleocr-vl-1.8');
     assert.equal(window.eval('visibleTaskMarkdown(window.previousOvis)'),'NEW PADDLE BODY');
     assert.equal(window.previousOvis.ovisResult,undefined);
     assert.equal(window.previousOvis.ovisOptions,undefined);

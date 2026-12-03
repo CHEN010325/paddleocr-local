@@ -58,7 +58,7 @@ Apple M1/M2/M3/M4 一键部署：
 脚本会像 Windows 版本一样提示选择一个模型，只安装并启动所选模型：
 
 ```bash
-./macos-one-click.command --model paddleocr-vl-1.6
+./macos-one-click.command --model paddleocr-vl-1.8
 ./macos-one-click.command --model pp-ocrv6
 ./macos-one-click.command --model ovisocr2
 ```
@@ -106,7 +106,7 @@ NVIDIA 用户继续使用下面的 Docker 流程。
 .\windows-one-click.bat
 ```
 
-默认产品线和 WebUI 模型目录包含 `PaddleOCR-VL 1.6`、`PP-OCRv6`、`Unlimited-OCR-2`、`OvisOCR3`、`HPD-Parsing` 和 `NaviDC-OCR` 六个模型。脚本只拉取或构建选中模型的对应服务、WebUI 及两个隔离支持服务。Unlimited-OCR-2 已替换第一代并进入默认目录，支持 Transformers / SGLang 双后端；详见[部署说明](docs/unlimited-ocr.md)。随后由 `pandocr-controller` 只启动选择的模型，并通过 `/api/model-runtime` 等待它进入 ready。用户切换模型时，控制器先完整停止旧模型并确认显存释放，再启动新模型，保证任意时刻显存只驻留当前选择的一个逻辑模型。
+默认产品线和 WebUI 模型目录包含 `PaddleOCR-VL 1.8`、`PP-OCRv6`、`Unlimited-OCR-2`、`OvisOCR3`、`HPD-Parsing` 和 `NaviDC-OCR` 六个模型。脚本只拉取或构建选中模型的对应服务、WebUI 及两个隔离支持服务。Unlimited-OCR-2 已替换第一代并进入默认目录，支持 Transformers / SGLang 双后端；详见[部署说明](docs/unlimited-ocr.md)。随后由 `pandocr-controller` 只启动选择的模型，并通过 `/api/model-runtime` 等待它进入 ready。用户切换模型时，控制器先完整停止旧模型并确认显存释放，再启动新模型，保证任意时刻显存只驻留当前选择的一个逻辑模型。
 
 只做预检、不启动服务：
 
@@ -152,7 +152,7 @@ WebUI 会在模型启动前通过一个短生命周期的 `nvidia-smi` 容器读
 
 | 模型 | 项目预检下限 | 低显存建议 |
 | --- | ---: | --- |
-| PaddleOCR-VL 1.6 | 11264 MiB（12 GB 级别） | `PANDOCR_VLLM_MIN_REQUIRED_MIB=6656`、`PANDOCR_VLLM_RESERVE_MIB=512`、并发 1 |
+| PaddleOCR-VL 1.8 | 11264 MiB（12 GB 级别） | `PANDOCR_VLLM_MIN_REQUIRED_MIB=6656`、`PANDOCR_VLLM_RESERVE_MIB=512`、并发 1 |
 | PP-OCRv6 | 4096 MiB | `PANDOCR_MAX_CONCURRENT_OCR=1` |
 | OvisOCR3 | 7680 MiB | `OVISOCR2_KV_CACHE_MEMORY_MB=256`、`OVISOCR2_MAX_TOKENS=4096` |
 | HPD-Parsing | 7680 MiB | `HPD_PARSING_GPU_MEMORY_TARGET_MIB=6144`、`HPD_PARSING_MAX_MODEL_LEN=8192`、`HPD_PARSING_MAX_TOKENS=4096` |
@@ -205,7 +205,7 @@ curl http://localhost:8081/health
 - `navidc-ocr-api`
 - `pandocr-web`
 
-`/api/models` 应返回 `paddleocr-vl-1.6`、`pp-ocrv6`、`ovisocr2`、`hpd-parsing` 和 `navidc-ocr`；未部署模型会显示为待部署。`/api/model-runtime` 应返回当前活跃模型和每个模型的真实运行状态。
+`/api/models` 应返回 `paddleocr-vl-1.8`、`pp-ocrv6`、`ovisocr2`、`hpd-parsing` 和 `navidc-ocr`；未部署模型会显示为待部署。`/api/model-runtime` 应返回当前活跃模型和每个模型的真实运行状态。
 
 模型健康检查端口：
 

@@ -17,7 +17,7 @@ const PDF_BATCH_EXPLICIT_STORAGE_KEY = 'pandocr.pdfBatchSizeExplicit';
 const MODEL_STORAGE_KEY = 'pandocr.selectedModelId';
 const API_TOKEN_STORAGE_KEY = 'pandocr.apiToken';
 const LANGUAGE_STORAGE_KEY = 'pandocr.language';
-const DEFAULT_MODEL_ID = 'paddleocr-vl-1.6';
+const DEFAULT_MODEL_ID = 'paddleocr-vl-1.8';
 const DEFAULT_APP_VERSION = '0.2.0';
 const DEFAULT_PDF_ZOOM = 1;
 const PDF_DEFAULT_PAGE_WIDTH = 595;
@@ -35,9 +35,9 @@ const I18N_CONFIG = window.PANDOCR_I18N || {
 
 let availableModels = [{
     id: DEFAULT_MODEL_ID,
-    name: 'PaddleOCR-VL-1.6-0.9B',
-    label: 'PaddleOCR-VL 1.6',
-    endpoint: '/api/paddleocr-vl-1.6'
+    name: 'PaddleOCR-VL-1.8-0.9B',
+    label: 'PaddleOCR-VL 1.8',
+    endpoint: '/api/paddleocr-vl-1.8'
 }];
 let selectedModelId = localStorage.getItem(MODEL_STORAGE_KEY) || DEFAULT_MODEL_ID;
 let tasks = [];
@@ -136,6 +136,7 @@ const els = {
     jsonView: document.getElementById('json-view'),
     chartRecognitionSwitch: document.getElementById('chart-recognition-switch'),
     docUnwarpingSwitch: document.getElementById('doc-unwarping-switch'),
+    layoutDeformSwitch: document.getElementById('layout-deform-switch'),
     docOrientationSwitch: document.getElementById('doc-orientation-switch'),
     sealRecognitionSwitch: document.getElementById('seal-recognition-switch'),
     formulaNumberSwitch: document.getElementById('formula-number-switch'),
@@ -549,7 +550,8 @@ async function checkBackendConnection() {
             maxUploadBytes = Number(data.maxUploadBytes);
         }
         if (!availableModels.some((model) => model.id === selectedModelId)) {
-            selectedModelId = data.default || availableModels[0]?.id || DEFAULT_MODEL_ID;
+            selectedModelId = selectedModelId === 'paddleocr-vl-1.6' && availableModels.some(model => model.id === DEFAULT_MODEL_ID)
+                ? DEFAULT_MODEL_ID : data.default || availableModels[0]?.id || DEFAULT_MODEL_ID;
         }
         localStorage.setItem(MODEL_STORAGE_KEY, selectedModelId);
         renderModelSelect();
@@ -604,14 +606,14 @@ function normalizeModelList(data) {
                 id: model,
                 name: model,
                 label: model,
-                endpoint: '/api/paddleocr-vl-1.6'
+                endpoint: '/api/paddleocr-vl-1.8'
             };
         }
         return {
             id: model.id || model.name || DEFAULT_MODEL_ID,
             name: model.name || model.id || DEFAULT_MODEL_ID,
             label: model.label || model.name || model.id || DEFAULT_MODEL_ID,
-            endpoint: model.endpoint || '/api/paddleocr-vl-1.6',
+            endpoint: model.endpoint || '/api/paddleocr-vl-1.8',
             kind: model.kind || 'document_parsing',
             managed: model.managed !== false,
             capabilities: model.capabilities || null
@@ -774,9 +776,9 @@ function getSelectedModel() {
         || availableModels[0]
         || {
             id: DEFAULT_MODEL_ID,
-            name: 'PaddleOCR-VL-1.6-0.9B',
-            label: 'PaddleOCR-VL 1.6',
-            endpoint: '/api/paddleocr-vl-1.6'
+            name: 'PaddleOCR-VL-1.8-0.9B',
+            label: 'PaddleOCR-VL 1.8',
+            endpoint: '/api/paddleocr-vl-1.8'
         };
 }
 
@@ -788,7 +790,7 @@ function getTaskModel(task) {
             id: task.modelId,
             name: task.modelName || task.modelId,
             label: task.modelName || task.modelId,
-            endpoint: task.modelEndpoint || '/api/paddleocr-vl-1.6'
+            endpoint: task.modelEndpoint || '/api/paddleocr-vl-1.8'
         };
     }
     return getSelectedModel();
@@ -797,9 +799,17 @@ function getTaskModel(task) {
 function getTaskActionModel(task) {
     if (!task) return getSelectedModel();
     if (isTaskActivelyProcessing(task) || shouldResumeTask(task)) {
-        return getTaskModel(task);
+        return getTaskExecutionModel(task);
     }
     return getSelectedModel();
+}
+
+function getTaskExecutionModel(task) {
+    const model = getTaskModel(task);
+    if (model.id === 'paddleocr-vl-1.6' && !availableModels.some(entry => entry.id === model.id)) {
+        return availableModels.find(entry => entry.id === DEFAULT_MODEL_ID && entry.managed !== false) || model;
+    }
+    return model;
 }
 
 function modelDisplayName(model) {
@@ -811,7 +821,7 @@ function modelShortName(model) {
 }
 
 function modelApiUrl(model) {
-    const endpoint = model?.endpoint || '/api/paddleocr-vl-1.6';
+    const endpoint = model?.endpoint || '/api/paddleocr-vl-1.8';
     if (/^https?:\/\//i.test(endpoint)) return endpoint;
     if (endpoint.startsWith('/api/')) return endpoint;
     return `${API_BASE}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`;
@@ -1209,8 +1219,7 @@ function updateActiveModelDisplay(task = null) {
     els.sidebar?.classList.toggle('ovis-document-mode', selectedModel.id === OVIS_OCR_MODEL_ID && selectedModel.managed !== false);
 }
 
-function applySelectedModelToTask(task) {
-    const model = getSelectedModel();
+function applySelectedModelToTask(task, model = getSelectedModel()) {
     task.modelId = model.id;
     task.modelName = modelDisplayName(model);
     task.modelEndpoint = model.endpoint;
@@ -2897,6 +2906,7 @@ function currentParsingSettingsSnapshot() {
         useLayoutDetection: true,
         useChartRecognition: Boolean(els.chartRecognitionSwitch?.checked),
         useDocUnwarping: Boolean(els.docUnwarpingSwitch?.checked),
+        useLayoutDeform: Boolean(els.layoutDeformSwitch?.checked),
         useDocOrientationClassify: Boolean(els.docOrientationSwitch?.checked),
         useSealRecognition: Boolean(els.sealRecognitionSwitch?.checked),
         formatBlockContent: true,
@@ -2940,10 +2950,10 @@ async function processTask(task, { confirmCompleted = true } = {}) {
 
     const abortController = new AbortController();
     activeOcrAbortController = abortController;
-    const resumeExistingResults = shouldResumeTask(task);
-    const targetModel = resumeExistingResults
-        ? getTaskModel(task)
-        : ((confirmCompleted || !task.modelId) ? getSelectedModel() : getTaskModel(task));
+    const hasPartialResult = shouldResumeTask(task);
+    const targetModel = !hasPartialResult && (confirmCompleted || !task.modelId)
+        ? getSelectedModel() : getTaskExecutionModel(task);
+    const resumeExistingResults = hasPartialResult && targetModel.id === task.modelId;
     const preserveAttemptSnapshot = resumeExistingResults || Boolean(
         targetModel.id === task.modelId && (task.ovisOptions || task.benchmark)
         && ['pending', 'error'].includes(task.status)
@@ -2996,9 +3006,7 @@ async function processTask(task, { confirmCompleted = true } = {}) {
                 });
                 rebuildTaskResultFromCompletedBatches(task);
             } else {
-                if (confirmCompleted || !task.modelId) {
-                    applySelectedModelToTask(task);
-                }
+                applySelectedModelToTask(task, targetModel);
                 delete task.manualEditedAt;
                 task.markdown = '';
                 task.images = {};
@@ -3267,7 +3275,7 @@ function scrollSourceToStreamingPosition(position) {
 }
 
 async function callOCR(batch, task, signal = activeOcrAbortController?.signal) {
-    const model = getTaskModel(task);
+    const model = getTaskExecutionModel(task);
     const parsingSettings = {
         ...currentParsingSettingsSnapshot(),
         ...(task?.benchmark?.parsingSettings || {})
@@ -3287,6 +3295,9 @@ async function callOCR(batch, task, signal = activeOcrAbortController?.signal) {
     }
     formData.append('fileType', String(batch.fileType));
     formData.append('useLayoutDetection', String(parsingSettings.useLayoutDetection !== false));
+    if (model.id === DEFAULT_MODEL_ID && model.managed !== false) {
+        formData.append('useLayoutDeform', String(Boolean(parsingSettings.useLayoutDeform)));
+    }
     formData.append('useChartRecognition', String(Boolean(parsingSettings.useChartRecognition)));
     formData.append('useDocUnwarping', String(Boolean(parsingSettings.useDocUnwarping)));
     formData.append('useDocOrientationClassify', String(Boolean(parsingSettings.useDocOrientationClassify)));
@@ -3561,6 +3572,10 @@ function updateActionState(task) {
     const canDeployMissingModel = task && !modelReady && isModelRuntimeMissing(taskModel.id);
     const modelStarting = task && !modelReady && isModelRuntimeSwitching(taskModel.id);
     const parsingSettingsLocked = isProcessing || Boolean(processingTaskId);
+    if (els.layoutDeformSwitch) {
+        const selected = getSelectedModel();
+        els.layoutDeformSwitch.disabled = parsingSettingsLocked || selected.id !== DEFAULT_MODEL_ID || selected.managed === false;
+    }
     if (els.fileInput) els.fileInput.disabled = false;
     [els.browseBtn, els.newTaskBtn].forEach((button) => {
         if (button) button.disabled = false;
@@ -4631,7 +4646,7 @@ function collectOfficialRenderBlocks(task) {
             : (Array.isArray(pruned?.parsing_res_list) ? pruned.parsing_res_list : []);
 
         parsingBlocks.forEach((sourceBlock, blockIndex) => {
-            const bbox = sourceBlock.block_bbox || sourceBlock.coordinate || sourceBlock.bbox;
+            const bbox = sourceBlock.block_bbox || sourceBlock.coordinate || sourceBlock.bbox || boxFromPoly(sourceBlock.block_quad);
             const label = sourceBlock.block_label || sourceBlock.label || sourceBlock.category || '';
             const content = sourceBlock.block_content ?? sourceBlock.text ?? sourceBlock.content ?? '';
             if (!Array.isArray(bbox) || bbox.length < 4) return;
@@ -4646,6 +4661,7 @@ function collectOfficialRenderBlocks(task) {
                 label,
                 parser: pageResult?.parser || pruned?.parser || task?.modelId || '',
                 bbox,
+                quad: sourceBlock.block_quad,
                 pageWidth: bounds.pageWidth,
                 pageHeight: bounds.pageHeight,
                 content: String(content || ''),
@@ -4852,7 +4868,7 @@ function collectLayoutBlocks(task) {
         const pageNumber = Number(pageResult?.sourcePage || pruned?.sourcePage || pageResult?.page_index || pageIndex + 1);
 
         parsingBlocks.forEach((block, blockIndex) => {
-            const bbox = block.block_bbox || block.coordinate || block.bbox;
+            const bbox = block.block_bbox || block.coordinate || block.bbox || boxFromPoly(block.block_quad);
             const content = block.block_content ?? block.text ?? block.content ?? '';
             const label = block.block_label || block.label || block.category || '';
             if (!Array.isArray(bbox) || bbox.length < 4) return;
@@ -4869,6 +4885,7 @@ function collectLayoutBlocks(task) {
                 imageRefs: layoutImageReferences(content, pageResult, task),
                 sourceOrderVerified: Boolean(sourceOrdered),
                 bbox,
+                quad: block.block_quad,
                 pageWidth: bounds.pageWidth,
                 pageHeight: bounds.pageHeight,
                 text: normalizeMatchText(content || label)
@@ -5277,6 +5294,18 @@ function positionSourceOverlayBox(element, block, sourceElement) {
     element.style.top = `${(y1 / block.pageHeight) * sourceHeight}px`;
     element.style.width = `${((x2 - x1) / block.pageWidth) * sourceWidth}px`;
     element.style.height = `${((y2 - y1) / block.pageHeight) * sourceHeight}px`;
+    const quad = block.quad;
+    if (x2 > x1 && y2 > y1 && Array.isArray(quad) && quad.length === 4
+        && quad.every(point => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite))) {
+        const points = quad.map(([x, y]) => `${100 * (x - x1) / (x2 - x1)}% ${100 * (y - y1) / (y2 - y1)}%`);
+        const polygon = `polygon(${points.join(', ')})`;
+        if (element.classList.contains('source-highlight-box')) {
+            element.classList.add('source-highlight-quad');
+            element.style.setProperty('--source-quad', polygon);
+        } else {
+            element.style.clipPath = polygon;
+        }
+    }
 }
 
 function activateLinkedBlock(markdownElement, block, { scrollMarkdown = false, scrollSource = false } = {}) {
@@ -5395,7 +5424,7 @@ function layoutLabelText(label, context = null) {
     };
     const common = { ...unlimitedLabels, ...labels };
     let display;
-    if (!parser || parser === DEFAULT_MODEL_ID) {
+    if (!parser || parser === DEFAULT_MODEL_ID || parser === 'paddleocr-vl-1.6') {
         display = common[normalized];
     } else if (nativeKeys[parser]?.split(' ').includes(normalized)) {
         const overrides = parser === UNLIMITED_OCR_MODEL_ID ? unlimitedLabels

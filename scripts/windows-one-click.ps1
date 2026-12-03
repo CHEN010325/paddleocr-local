@@ -26,7 +26,7 @@ $script:RequestedActiveModel = $ActiveModel
 $script:RequestedUnlimitedOcrBackend = $UnlimitedOcrBackend
 $script:RuntimeEnv = ""
 $script:DiagnosticsShown = $false
-$script:ActiveModel = "paddleocr-vl-1.6"
+$script:ActiveModel = "paddleocr-vl-1.8"
 $script:EnableUnlimitedOcr = $false
 $script:EnableOvisOcr2 = $false
 $script:EnableHpdParsing = $false
@@ -35,8 +35,8 @@ $script:UnlimitedOcrBackend = "transformers"
 $script:UnlimitedOcrBackendExplicit = $false
 $script:UnlimitedOcrHardwareProfile = $null
 $script:OvisApiPort = '8084'
-$script:DeployModelIds = @("paddleocr-vl-1.6")
-$script:ModelCatalogIds = @("paddleocr-vl-1.6", "pp-ocrv6", "unlimited-ocr", "ovisocr2", "hpd-parsing", "navidc-ocr")
+$script:DeployModelIds = @("paddleocr-vl-1.8")
+$script:ModelCatalogIds = @("paddleocr-vl-1.8", "pp-ocrv6", "unlimited-ocr", "ovisocr2", "hpd-parsing", "navidc-ocr")
 $script:RuntimeModelCatalogIds = @($script:ModelCatalogIds)
 Set-Location $script:RepoRoot
 
@@ -375,20 +375,20 @@ function Resolve-ModelId {
 
     $normalized = $Value.Trim().ToLowerInvariant()
     switch ($normalized) {
-        { $_ -in @("1", "vl", "paddleocr-vl", "paddleocr-vl-1.6", "paddleocrvl") } { return "paddleocr-vl-1.6" }
+        { $_ -in @("1", "vl", "paddleocr-vl", "paddleocr-vl-1.6", "paddleocr-vl-1.8", "paddleocrvl") } { return "paddleocr-vl-1.8" }
         { $_ -in @("2", "ppocr", "ppocrv6", "pp-ocrv6", "ocr") } { return "pp-ocrv6" }
         { $_ -in @("3", "unlimited", "unlimited-ocr", "unlimited-ocr-2", "uocr2", "uow") } { return "unlimited-ocr" }
         { $_ -in @("4", "ovis", "ovisocr", "ovisocr2", "ovis-ocr2", "ovisocr3", "ovis-ocr3") } { return "ovisocr2" }
         { $_ -in @("5", "hpd", "hpd-parsing", "hpdparsing") } { return "hpd-parsing" }
         { $_ -in @("6", "navi", "navidc", "navidc-ocr") } { return "navidc-ocr" }
-        default { throw "Unknown model '$Value'. Use paddleocr-vl-1.6, pp-ocrv6, unlimited-ocr, ovisocr2, hpd-parsing, or navidc-ocr." }
+        default { throw "Unknown model '$Value'. Use paddleocr-vl-1.8, pp-ocrv6, unlimited-ocr, ovisocr2, hpd-parsing, or navidc-ocr." }
     }
 }
 
 function Get-ModelDisplayName {
     param([string]$ModelId)
     switch ($ModelId) {
-        "paddleocr-vl-1.6" { return "PaddleOCR-VL 1.6" }
+        "paddleocr-vl-1.8" { return "PaddleOCR-VL 1.8" }
         "pp-ocrv6" { return "PP-OCRv6" }
         "unlimited-ocr" { return "Unlimited-OCR-2" }
         "ovisocr2" { return "OvisOCR3" }
@@ -402,7 +402,7 @@ function Get-ModelGpuRequirement {
     param([string]$ModelId)
 
     switch ($ModelId) {
-        "paddleocr-vl-1.6" { return [pscustomobject]@{ TotalMiB = 11264; FreeMiB = 6656 } }
+        "paddleocr-vl-1.8" { return [pscustomobject]@{ TotalMiB = 11264; FreeMiB = 6656 } }
         "pp-ocrv6" { return [pscustomobject]@{ TotalMiB = 4096; FreeMiB = 4096 } }
         "unlimited-ocr" {
             if ($script:UnlimitedOcrHardwareProfile) { return $script:UnlimitedOcrHardwareProfile }
@@ -433,7 +433,7 @@ function Read-FriendlyDeploymentSelection {
     Write-Section "Choose the model to start first"
     Write-Host "Only this model is downloaded and started by default."
     Write-Host ""
-    Write-Host "  1) PaddleOCR-VL 1.6   Full document parsing (recommended default)"
+    Write-Host "  1) PaddleOCR-VL 1.8   Full document parsing (recommended default)"
     Write-Host "  2) PP-OCRv6           Fast text OCR"
     Write-Host "  3) Unlimited-OCR-2      Long-document parsing with SR-SWA"
     Write-Host "  4) OvisOCR3           Document parsing with vLLM"
@@ -494,8 +494,8 @@ function Resolve-DeploymentSelection {
     foreach ($token in $tokens) {
         $normalized = $token.Trim().ToLowerInvariant()
         switch ($normalized) {
-            { $_ -in @("1", "vl", "paddleocr-vl", "paddleocr-vl-1.6", "paddleocrvl") } {
-                Add-DeploymentModel -Models $selected -ModelId "paddleocr-vl-1.6"
+            { $_ -in @("1", "vl", "paddleocr-vl", "paddleocr-vl-1.6", "paddleocr-vl-1.8", "paddleocrvl") } {
+                Add-DeploymentModel -Models $selected -ModelId "paddleocr-vl-1.8"
                 continue
             }
             { $_ -in @("2", "ppocr", "ppocrv6", "pp-ocrv6", "ocr") } {
@@ -515,12 +515,12 @@ function Resolve-DeploymentSelection {
                 continue
             }
             { $_ -in @("5", "core", "paddleocr", "paddleocr-core") } {
-                Add-DeploymentModel -Models $selected -ModelId "paddleocr-vl-1.6"
+                Add-DeploymentModel -Models $selected -ModelId "paddleocr-vl-1.8"
                 Add-DeploymentModel -Models $selected -ModelId "pp-ocrv6"
                 continue
             }
             { $_ -in @("6", "three", "first-three") } {
-                Add-DeploymentModel -Models $selected -ModelId "paddleocr-vl-1.6"
+                Add-DeploymentModel -Models $selected -ModelId "paddleocr-vl-1.8"
                 Add-DeploymentModel -Models $selected -ModelId "pp-ocrv6"
                 Add-DeploymentModel -Models $selected -ModelId "unlimited-ocr"
                 if (-not $backendExplicit) {
@@ -533,7 +533,7 @@ function Resolve-DeploymentSelection {
                 continue
             }
             { $_ -in @("8", "four", "legacy-four") } {
-                Add-DeploymentModel -Models $selected -ModelId "paddleocr-vl-1.6"
+                Add-DeploymentModel -Models $selected -ModelId "paddleocr-vl-1.8"
                 Add-DeploymentModel -Models $selected -ModelId "pp-ocrv6"
                 Add-DeploymentModel -Models $selected -ModelId "unlimited-ocr"
                 Add-DeploymentModel -Models $selected -ModelId "ovisocr2"
@@ -543,7 +543,7 @@ function Resolve-DeploymentSelection {
                 continue
             }
             { $_ -in @("9", "all-sglang", "full-sglang") } {
-                Add-DeploymentModel -Models $selected -ModelId "paddleocr-vl-1.6"
+                Add-DeploymentModel -Models $selected -ModelId "paddleocr-vl-1.8"
                 Add-DeploymentModel -Models $selected -ModelId "pp-ocrv6"
                 Add-DeploymentModel -Models $selected -ModelId "unlimited-ocr"
                 Add-DeploymentModel -Models $selected -ModelId "ovisocr2"
@@ -568,13 +568,13 @@ function Resolve-DeploymentSelection {
                 continue
             }
             default {
-                throw "Unknown model selection '$token'. Use 1-11 or model ids such as paddleocr-vl-1.6, pp-ocrv6, unlimited-ocr, ovisocr2, hpd-parsing, navidc-ocr."
+                throw "Unknown model selection '$token'. Use 1-11 or model ids such as paddleocr-vl-1.8, pp-ocrv6, unlimited-ocr, ovisocr2, hpd-parsing, navidc-ocr."
             }
         }
     }
 
     if ($selected.Count -eq 0) {
-        Add-DeploymentModel -Models $selected -ModelId "paddleocr-vl-1.6"
+        Add-DeploymentModel -Models $selected -ModelId "paddleocr-vl-1.8"
     }
 
     return [pscustomobject]@{
@@ -681,7 +681,7 @@ function Apply-GpuSpecificBackendDefaults {
 
 function Get-DeployedModelServices {
     $services = New-Object System.Collections.Generic.List[string]
-    if ($script:DeployModelIds -contains "paddleocr-vl-1.6") {
+    if ($script:DeployModelIds -contains "paddleocr-vl-1.8") {
         $services.Add("paddleocr-vlm-server")
         $services.Add("paddleocr-vl-api")
     }
@@ -720,7 +720,7 @@ function Get-DeploymentServiceList {
 }
 
 function Get-GpuCheckService {
-    if ($script:DeployModelIds -contains "paddleocr-vl-1.6") {
+    if ($script:DeployModelIds -contains "paddleocr-vl-1.8") {
         return "paddleocr-vlm-server"
     }
     if ($script:DeployModelIds -contains "pp-ocrv6") {
@@ -886,7 +886,7 @@ function Get-ComposeArgs {
         [switch]$IncludeOptionalProfiles
     )
     $args = @("compose", "--env-file", $script:RuntimeEnv)
-    if ($script:DeployModelIds -contains "paddleocr-vl-1.6" -or $IncludeOptionalProfiles) {
+    if ($script:DeployModelIds -contains "paddleocr-vl-1.8" -or $IncludeOptionalProfiles) {
         $args += @("--profile", "paddleocr-vl")
     }
     if ($script:DeployModelIds -contains "pp-ocrv6" -or $IncludeOptionalProfiles) {
@@ -981,7 +981,7 @@ function Get-RunningLogicalModels {
 
     $running = New-Object System.Collections.Generic.List[string]
     if ((Test-ContainerStatusRunning $VlmStatus) -or (Test-ContainerStatusRunning $VlApiStatus)) {
-        $running.Add("paddleocr-vl-1.6")
+        $running.Add("paddleocr-vl-1.8")
     }
     if (Test-ContainerStatusRunning $PpOcrStatus) {
         $running.Add("pp-ocrv6")
@@ -1257,7 +1257,7 @@ try {
 
     if (-not $SkipPull) {
         $pullServices = @()
-        if ($script:DeployModelIds -contains "paddleocr-vl-1.6") {
+        if ($script:DeployModelIds -contains "paddleocr-vl-1.8") {
             $pullServices += @("paddleocr-vlm-server", "paddleocr-vl-api")
         }
         if ($script:EnableHpdParsing) {
@@ -1327,7 +1327,7 @@ try {
 
     Write-Section "Deployment complete"
     Write-Host "WebUI: http://localhost:8000"
-    if ($script:DeployModelIds -contains "paddleocr-vl-1.6") {
+    if ($script:DeployModelIds -contains "paddleocr-vl-1.8") {
         Write-Host "VL API health: http://localhost:8081/health"
     }
     if ($script:DeployModelIds -contains "pp-ocrv6") {

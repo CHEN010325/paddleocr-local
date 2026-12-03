@@ -55,6 +55,11 @@ stop_pid_file() {
   rm -f "$pid_file"
 }
 
+if [[ "${1:-}" == "--controller-only" ]]; then
+  stop_pid_file run/macos-controller.pid "macOS model controller" "macos_controller:app"
+  exit 0
+fi
+
 stop_pid_file run/pandocr-web.pid "PaddleOCR Local Web service" "server.py"
 stop_pid_file run/ovisocr2.pid "OvisOCR3 adapter" "ovisocr2_adapter:app"
 stop_pid_file run/unlimited-ocr.pid "Unlimited-OCR-2 adapter" "unlimited_ocr_adapter:app"

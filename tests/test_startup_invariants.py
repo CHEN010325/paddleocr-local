@@ -79,7 +79,7 @@ def test_windows_one_click_profiles_and_wait_guard_cover_all_models():
         assert f'@("--profile", "{profile}")' in script
     assert '@("run", "--pull", "never", "--rm", "--no-deps", $gpuCheckService, "nvidia-smi")' in script
     assert '$createArguments += @("--pull", "never")' in script
-    for model_id in ("paddleocr-vl-1.6", "pp-ocrv6", "unlimited-ocr", "ovisocr2", "hpd-parsing", "navidc-ocr"):
+    for model_id in ("paddleocr-vl-1.8", "pp-ocrv6", "unlimited-ocr", "ovisocr2", "hpd-parsing", "navidc-ocr"):
         assert f'$running.Add("{model_id}")' in script
     assert "$runningLogicalModels.Count -gt 1" in script
     assert "$runningLogicalModels.Count -ne 1" in script
@@ -91,7 +91,7 @@ def test_windows_one_click_profiles_and_wait_guard_cover_all_models():
 def test_windows_one_click_uses_per_model_gpu_requirements():
     script = read("scripts/windows-one-click.ps1")
     expected = {
-        "paddleocr-vl-1.6": (11264, 6656),
+        "paddleocr-vl-1.8": (11264, 6656),
         "pp-ocrv6": (4096, 4096),
         "unlimited-ocr": (7680, 6656),
         "ovisocr2": (7680, 6656),

@@ -16,19 +16,19 @@ if errorlevel 1 (
 if not exist "env.txt" (
     echo env.txt does not exist. Creating RTX 50 / Blackwell defaults...
     (
-        echo API_IMAGE_TAG_SUFFIX=latest-nvidia-gpu-sm120-offline
-        echo API_IMAGE_DIGEST=@sha256:0971c409d1cab2b12aa17b76855e36ac8eb9fb1adc97dbeea15e9b09432a4a3b
+        echo API_IMAGE_TAG_SUFFIX=paddleocr3.8-nvidia-gpu-sm120-offline
+        echo API_IMAGE_DIGEST=@sha256:fc45c246118b33f9d3dc3206fef64ef9d2080945a0880150a37065bc962b5ae8
         echo VLM_BACKEND=vllm
-        echo VLM_IMAGE_TAG_SUFFIX=latest-nvidia-gpu-sm120-offline
-        echo VLM_IMAGE_DIGEST=@sha256:bffd525308facf5dba2f8eca44ab476704a0ae3bfdcba25f77655973e4c0a7ca
+        echo VLM_IMAGE_TAG_SUFFIX=paddleocr3.8-nvidia-gpu-vllm0.19.0-offline
+        echo VLM_IMAGE_DIGEST=@sha256:8a9bbcf82c5b0bff32aa7e79359d4e418638b6f91c7b6468f7a5d833107bedf7
         echo PANDOCR_GPU_DEVICE_ID=0
         echo PANDOCR_APP_VERSION=0.2.0
         echo PANDOCR_GIT_COMMIT=
-        echo PADDLEOCR_VL_MODEL_NAME=PaddleOCR-VL-1.6-0.9B
+        echo PADDLEOCR_VL_MODEL_NAME=PaddleOCR-VL-1.8-0.9B
         echo PPOCR_V6_MODEL_NAME=PP-OCRv6_medium
         echo PANDOCR_MODEL_CONTROL=docker
         echo PANDOCR_MODEL_CONTROLLER_TOKEN=change-this-to-a-random-long-value
-        echo PANDOCR_ACTIVE_MODEL_ON_START=paddleocr-vl-1.6
+        echo PANDOCR_ACTIVE_MODEL_ON_START=paddleocr-vl-1.8
         echo PANDOCR_MODEL_SWITCH_TIMEOUT=1200
         echo PANDOCR_GPU_RELEASE_TIMEOUT=60
         echo PANDOCR_GPU_RELEASE_STABLE_SAMPLES=3

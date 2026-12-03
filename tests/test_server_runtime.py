@@ -71,6 +71,9 @@ class ServerDockerRuntimeTests(unittest.IsolatedAsyncioTestCase):
         ovis_migration = patch.object(self.server, 'ovisocr_generation_upgrade_needed', new=AsyncMock(return_value=False))
         ovis_migration.start()
         self.addCleanup(ovis_migration.stop)
+        vl_migration = patch.object(self.server, "model_images_need_upgrade", new=AsyncMock(return_value=False))
+        vl_migration.start()
+        self.addCleanup(vl_migration.stop)
         self.server.model_runtime_lock = asyncio.Lock()
         self.server.model_runtime_task = None
         self.server.unlimited_ocr_backend_task = None
@@ -241,7 +244,7 @@ class ServerDockerRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             self.server.MODEL_MINIMUM_FREE_MIB,
             {
-                "paddleocr-vl-1.6": 6656,
+                "paddleocr-vl-1.8": 6656,
                 "pp-ocrv6": 4096,
                 "unlimited-ocr": 6656,
                 "ovisocr2": 6656,
@@ -253,16 +256,16 @@ class ServerDockerRuntimeTests(unittest.IsolatedAsyncioTestCase):
             [{"name": "RTX 4070 Laptop GPU", "totalMiB": 8188, "freeMiB": 7800}]
         )
         self.assertIn("pp-ocrv6", result["hardwareCompatibleModelIds"])
-        self.assertNotIn("paddleocr-vl-1.6", result["hardwareCompatibleModelIds"])
+        self.assertNotIn("paddleocr-vl-1.8", result["hardwareCompatibleModelIds"])
         self.assertIn("pp-ocrv6", result["runnableModelIds"])
-        self.assertNotIn("paddleocr-vl-1.6", result["runnableModelIds"])
+        self.assertNotIn("paddleocr-vl-1.8", result["runnableModelIds"])
         self.assertEqual(result["recommendedModelId"], "pp-ocrv6")
         self.assertEqual(result["recommendedModelLevel"], "recommended")
-        self.assertEqual(result["models"]["paddleocr-vl-1.6"]["level"], "unsupported")
+        self.assertEqual(result["models"]["paddleocr-vl-1.8"]["level"], "unsupported")
         self.assertTrue(result["models"]["pp-ocrv6"]["availableNow"])
         self.assertIn(
             "PANDOCR_VLLM_MIN_REQUIRED_MIB=6656",
-            result["models"]["paddleocr-vl-1.6"]["lowMemoryEnv"],
+            result["models"]["paddleocr-vl-1.8"]["lowMemoryEnv"],
         )
         launcher = (Path(__file__).resolve().parents[1] / "start-vlm.sh").read_text(encoding="utf-8")
         self.assertIn('PANDOCR_VLLM_MIN_TOTAL_MIB:-11264', launcher)
@@ -270,7 +273,7 @@ class ServerDockerRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_gpu_compatibility_separates_total_capacity_from_current_free_memory(self):
         config = {
-            "paddleocr-vl-1.6": {
+            "paddleocr-vl-1.8": {
                 "gpu_memory": {
                     "minimum_mib": 11264,
                     "minimum_free_mib": 6656,
@@ -338,11 +341,11 @@ class ServerDockerRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 new=AsyncMock(return_value="0, NVIDIA GeForce RTX 3060, 12288, 11000"),
             ),
         ):
-            result = await self.server.probe_gpu_preflight("paddleocr-vl-1.6", refresh=True)
+            result = await self.server.probe_gpu_preflight("paddleocr-vl-1.8", refresh=True)
         self.assertEqual(result["status"], "ready")
         self.assertEqual(result["gpus"][0]["totalMiB"], 12288)
-        self.assertTrue(result["models"]["paddleocr-vl-1.6"]["supported"])
-        self.assertEqual(result["models"]["paddleocr-vl-1.6"]["minimumFreeMiB"], 6656)
+        self.assertTrue(result["models"]["paddleocr-vl-1.8"]["supported"])
+        self.assertEqual(result["models"]["paddleocr-vl-1.8"]["minimumFreeMiB"], 6656)
         self.assertEqual(api.await_args_list[-1].args[0], "DELETE")
 
     async def test_gpu_probe_reports_unavailable_control_without_selecting_image(self):
@@ -421,8 +424,8 @@ class ServerDockerRuntimeTests(unittest.IsolatedAsyncioTestCase):
             patch.object(self.server, "model_control_available", return_value=True),
             patch.object(self.server, "gpu_probe_image", new=image),
         ):
-            first = await self.server.probe_gpu_preflight("paddleocr-vl-1.6")
-            second = await self.server.probe_gpu_preflight("paddleocr-vl-1.6")
+            first = await self.server.probe_gpu_preflight("paddleocr-vl-1.8")
+            second = await self.server.probe_gpu_preflight("paddleocr-vl-1.8")
         self.assertEqual(first["status"], "unavailable")
         self.assertIs(first, second)
         image.assert_awaited_once()
@@ -1640,7 +1643,7 @@ class ServerDockerRuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_static_container_groups_stop_and_detect_disabled_residual_models(self):
         self.assertEqual(
             set(self.server.MODEL_RUNTIME_CONTAINER_GROUPS),
-            {"paddleocr-vl-1.6", "pp-ocrv6", "unlimited-ocr", "ovisocr2", "hpd-parsing", "navidc-ocr"},
+            {"paddleocr-vl-1.8", "pp-ocrv6", "unlimited-ocr", "ovisocr2", "hpd-parsing", "navidc-ocr"},
         )
         config = {
             "target": {"containers": ["target-api"], "stop_order": ["target-api"]},

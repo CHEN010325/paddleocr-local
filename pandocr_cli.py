@@ -104,7 +104,12 @@ class PandOCRClient:
         return f"{path.stem}.pdf", response.content, "application/pdf"
 
     def parse(self, path: Path, model_id: str, *, deploy: bool = False) -> dict[str, Any]:
-        model = self.model_map().get(model_id)
+        models = self.model_map()
+        if model_id == "paddleocr-vl-1.6" and model_id not in models:
+            replacement = models.get("paddleocr-vl-1.8")
+            if replacement and replacement.get("managed", True):
+                model_id = replacement["id"]
+        model = models.get(model_id)
         if not model:
             raise ValueError(f"Unknown model: {model_id}")
         self.ensure_model(model_id, deploy=deploy)
@@ -397,7 +402,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     parse_parser = subparsers.add_parser("parse", help="Parse one or more files")
     parse_parser.add_argument("paths", nargs="+", type=Path)
-    parse_parser.add_argument("--model", default="paddleocr-vl-1.6")
+    parse_parser.add_argument("--model", default="paddleocr-vl-1.8")
     parse_parser.add_argument("--output", type=Path, default=Path("output/cli"))
     parse_parser.add_argument("--deploy", action="store_true")
 

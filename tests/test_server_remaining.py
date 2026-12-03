@@ -130,13 +130,13 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertEqual(
                 self.server.parse_model_catalog(),
-                ["paddleocr-vl-1.6", "pp-ocrv6", "unlimited-ocr", "ovisocr2", "hpd-parsing"],
+                ["paddleocr-vl-1.8", "pp-ocrv6", "unlimited-ocr", "ovisocr2", "hpd-parsing"],
             )
         with (
             patch.object(self.server, "MODEL_CATALOG_ENV", "invalid"),
             patch.dict(os.environ, {"PANDOCR_MODEL_CATALOG": "invalid"}),
         ):
-            self.assertEqual(self.server.parse_model_catalog(), ["paddleocr-vl-1.6"])
+            self.assertEqual(self.server.parse_model_catalog(), ["paddleocr-vl-1.8"])
 
     async def test_remaining_runtime_branches(self):
         with patch.object(self.server, "docker_image_name_for", return_value="image"):
@@ -272,7 +272,7 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
             "no-cache, must-revalidate",
         )
         invalid_length = self.client.post(
-            "/api/paddleocr-vl-1.6",
+            "/api/paddleocr-vl-1.8",
             content=b"{}",
             headers={
                 "Content-Type": "application/json",
@@ -1002,7 +1002,7 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
                 self.server.validate_proxy_input_size("x" * 2000)
 
         endpoints = (
-            ("/api/paddleocr-vl-1.6", "run_ocr_request"),
+            ("/api/paddleocr-vl-1.8", "run_ocr_request"),
             ("/api/pp-ocrv6", "run_ppocrv6_request"),
             ("/api/unlimited-ocr", "run_unlimited_ocr_request"),
             ("/api/ovisocr2", "run_ovisocr2_request"),
@@ -1127,7 +1127,7 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
             new=AsyncMock(return_value=multipart_result),
         ):
             result = self.client.post(
-                "/api/paddleocr-vl-1.6",
+                "/api/paddleocr-vl-1.8",
                 files={"file": ("image.png", b"image", "image/png")},
                 data={
                     "fileType": "1",
@@ -1241,7 +1241,7 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
             "PANDOCR_MODEL_CONTROL": "none",
             "PANDOCR_API_TOKEN": "",
             "PANDOCR_MODEL_CATALOG": (
-                "paddleocr-vl-1.6,pp-ocrv6,unlimited-ocr,ovisocr2,"
+                "paddleocr-vl-1.8,pp-ocrv6,unlimited-ocr,ovisocr2,"
                 "unlimited-ocr"
             ),
         }

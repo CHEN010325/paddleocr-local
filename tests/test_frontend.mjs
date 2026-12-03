@@ -329,7 +329,7 @@ test('stream events and normalized coordinates are validated defensively', () =>
 test('HPD-Parsing layout boxes use the official normalized coordinate space', () => {
     assert.equal(evaluate("isHPDParsingResult({parser:'hpd-parsing'})"), true);
     assert.equal(evaluate("isHPDParsingResult({}, {parser:'hpd-parsing'})"), true);
-    assert.equal(evaluate("isHPDParsingResult({parser:'paddleocr-vl-1.6'})"), false);
+    assert.equal(evaluate("isHPDParsingResult({parser:'paddleocr-vl-1.8'})"), false);
     assert.equal(evaluate("looksLikeHPDParsingNormalizedBox([110,64,892,133])"), true);
     assert.equal(evaluate("looksLikeHPDParsingNormalizedBox([110,64,1701,133])"), false);
     assert.equal(evaluate("looksLikeHPDParsingNormalizedBox([110,64,'bad',133])"), false);
@@ -343,7 +343,7 @@ test('HPD-Parsing layout boxes use the official normalized coordinate space', ()
     );
     assert.deepEqual(
         plain(evaluate(`layoutCoordinateBoundsForBlock(
-            {parser:'paddleocr-vl-1.6'},
+            {parser:'paddleocr-vl-1.8'},
             {width:1700,height:2200},
             [110,64,892,133]
         )`)),
@@ -369,7 +369,7 @@ test('HPD-Parsing page batches merge only genuine paragraph continuations', () =
     );
     assert.equal(
         evaluate(`joinTaskBatchMarkdown(
-            {modelId:'paddleocr-vl-1.6'},
+            {modelId:'paddleocr-vl-1.8'},
             ['first', 'second']
         )`),
         'first\n\nsecond'

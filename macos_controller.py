@@ -19,8 +19,8 @@ from fastapi.responses import JSONResponse
 ROOT_DIR = Path(__file__).resolve().parent
 PORT = int(os.getenv("PANDOCR_MACOS_CONTROLLER_PORT", "8001"))
 TOKEN = os.getenv("PANDOCR_MODEL_CONTROLLER_TOKEN", "").strip()
-MODEL_IDS = ("paddleocr-vl-1.6", "pp-ocrv6", "unlimited-ocr", "ovisocr2", "hpd-parsing")
-ACTIVE_MODEL = os.getenv("PANDOCR_ACTIVE_MODEL_ON_START", "paddleocr-vl-1.6")
+MODEL_IDS = ("paddleocr-vl-1.8", "pp-ocrv6", "unlimited-ocr", "ovisocr2", "hpd-parsing")
+ACTIVE_MODEL = os.getenv("PANDOCR_ACTIVE_MODEL_ON_START", "paddleocr-vl-1.8")
 switch_lock = asyncio.Lock()
 operation = {"targetModelId": ACTIVE_MODEL, "state": "idle", "message": ""}
 
@@ -45,7 +45,7 @@ def auth_error(request: Request) -> JSONResponse | None:
 
 def model_env(model_id: str) -> dict[str, str]:
     flags = {
-        "PANDOCR_ENABLE_PADDLEOCR_VL": "1" if model_id == "paddleocr-vl-1.6" else "0",
+        "PANDOCR_ENABLE_PADDLEOCR_VL": "1" if model_id == "paddleocr-vl-1.8" else "0",
         "PANDOCR_ENABLE_PPOCRV6": "1" if model_id == "pp-ocrv6" else "0",
         "PANDOCR_ENABLE_UNLIMITED_OCR": "1" if model_id == "unlimited-ocr" else "0",
         "PANDOCR_ENABLE_HPD_PARSING": "1" if model_id == "hpd-parsing" else "0",
@@ -129,7 +129,7 @@ async def switch(request: Request):
     if error:
         return error
     body = await request.json()
-    model_id = str(body.get("modelId", "")).strip()
+    model_id = server.ModelSwitchRequest(modelId=str(body.get("modelId", "")).strip()).modelId
     try:
         await switch_model(model_id)
     except Exception as exc:
@@ -143,7 +143,8 @@ async def acquire_lease(request: Request):
     if error:
         return error
     body = await request.json()
-    return await server.acquire_controller_ocr_lease(str(body.get("modelId", "")))
+    model_id = server.OCRLeaseRequest(modelId=str(body.get("modelId", ""))).modelId
+    return await server.acquire_controller_ocr_lease(model_id)
 
 
 @app.delete("/ocr-leases/{lease_id}")

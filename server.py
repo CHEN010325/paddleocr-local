@@ -94,12 +94,12 @@ def parse_nonnegative_float_env(name: str, default: str) -> float:
 
 PADDLE_SERVICE_URL = os.getenv("PADDLE_SERVICE_URL", "http://localhost:8081/layout-parsing")
 VLM_BACKEND = os.getenv("VLM_BACKEND", "vllm")
-VLM_IMAGE_TAG_SUFFIX = os.getenv("VLM_IMAGE_TAG_SUFFIX", "latest-nvidia-gpu-offline")
-API_IMAGE_TAG_SUFFIX = os.getenv("API_IMAGE_TAG_SUFFIX", "latest-nvidia-gpu-offline")
+VLM_IMAGE_TAG_SUFFIX = os.getenv("VLM_IMAGE_TAG_SUFFIX", "paddleocr3.8-nvidia-gpu-vllm0.19.0-offline")
+API_IMAGE_TAG_SUFFIX = os.getenv("API_IMAGE_TAG_SUFFIX", "paddleocr3.8-nvidia-gpu-offline")
 VLM_IMAGE_DIGEST = os.getenv("VLM_IMAGE_DIGEST", "").strip()
 API_IMAGE_DIGEST = os.getenv("API_IMAGE_DIGEST", "").strip()
 PANDOCR_GPU_DEVICE_ID = os.getenv("PANDOCR_GPU_DEVICE_ID", "0")
-PADDLEOCR_VL_MODEL_NAME = os.getenv("PADDLEOCR_VL_MODEL_NAME", "PaddleOCR-VL-1.6-0.9B")
+PADDLEOCR_VL_MODEL_NAME = os.getenv("PADDLEOCR_VL_MODEL_NAME", "PaddleOCR-VL-1.8-0.9B")
 PANDOCR_VLLM_MIN_TOTAL_MIB = os.getenv("PANDOCR_VLLM_MIN_TOTAL_MIB", "11264")
 PANDOCR_VLLM_MIN_REQUIRED_MIB = os.getenv("PANDOCR_VLLM_MIN_REQUIRED_MIB", "6656")
 PANDOCR_VLLM_RESERVE_MIB = os.getenv("PANDOCR_VLLM_RESERVE_MIB", "512")
@@ -212,7 +212,9 @@ if ENGINE_SETTINGS:
 MODEL_CONTROLLER_URL = os.getenv("PANDOCR_MODEL_CONTROLLER_URL", "").rstrip("/")
 MODEL_CONTROLLER_TOKEN = os.getenv("PANDOCR_MODEL_CONTROLLER_TOKEN", "").strip()
 OFFICE_CONVERTER_URL = os.getenv("PANDOCR_OFFICE_CONVERTER_URL", "").strip()
-MODEL_RUNTIME_STARTUP = os.getenv("PANDOCR_ACTIVE_MODEL_ON_START", "paddleocr-vl-1.6").strip()
+MANAGED_MODEL_ALIASES = {"paddleocr-vl-1.6": "paddleocr-vl-1.8", "ovisocr3": "ovisocr2"}
+MODEL_RUNTIME_STARTUP = os.getenv("PANDOCR_ACTIVE_MODEL_ON_START", "paddleocr-vl-1.8").strip()
+MODEL_RUNTIME_STARTUP = MANAGED_MODEL_ALIASES.get(MODEL_RUNTIME_STARTUP, MODEL_RUNTIME_STARTUP)
 DOCKER_SOCKET_PATH = os.getenv("PANDOCR_DOCKER_SOCKET", "/var/run/docker.sock")
 MODEL_SWITCH_TIMEOUT = float(os.getenv("PANDOCR_MODEL_SWITCH_TIMEOUT", "1200"))
 GPU_PREFLIGHT_CACHE_SECONDS = float(os.getenv("PANDOCR_GPU_PREFLIGHT_CACHE_SECONDS", "300"))
@@ -274,12 +276,12 @@ def initial_unlimited_ocr_backend() -> str:
 
 
 def parse_model_catalog() -> list[str]:
-    supported = {"paddleocr-vl-1.6", "pp-ocrv6", "unlimited-ocr", "ovisocr2", "hpd-parsing", "navidc-ocr"}
+    supported = {"paddleocr-vl-1.8", "pp-ocrv6", "unlimited-ocr", "ovisocr2", "hpd-parsing", "navidc-ocr"}
     if MODEL_CATALOG_ENV:
-        ids = [model_id.replace('ovisocr3','ovisocr2') for model_id in parse_csv_env("PANDOCR_MODEL_CATALOG", "")]
+        ids = [MANAGED_MODEL_ALIASES.get(model_id, model_id) for model_id in parse_csv_env("PANDOCR_MODEL_CATALOG", "")]
         ids = [model_id for model_id in ids if model_id in supported]
     else:
-        ids = ["paddleocr-vl-1.6", "pp-ocrv6"]
+        ids = ["paddleocr-vl-1.8", "pp-ocrv6"]
         if ENABLE_UNLIMITED_OCR:
             ids.append("unlimited-ocr")
         if ENABLE_OVISOCR2:
@@ -293,7 +295,7 @@ def parse_model_catalog() -> list[str]:
     for model_id in ids:
         if model_id not in unique_ids:
             unique_ids.append(model_id)
-    return unique_ids or ["paddleocr-vl-1.6"]
+    return unique_ids or ["paddleocr-vl-1.8"]
 
 
 MODEL_CATALOG_IDS = parse_model_catalog()
@@ -307,7 +309,7 @@ ENABLE_NAVIDC_OCR = ENABLE_NAVIDC_OCR or "navidc-ocr" in MODEL_CATALOG_IDS
 # deployment still consumes the same GPU and must participate in exclusivity
 # checks and switch cleanup.
 MODEL_RUNTIME_CONTAINER_GROUPS = {
-    "paddleocr-vl-1.6": {
+    "paddleocr-vl-1.8": {
         "containers": ["paddleocr-vlm-server", "paddleocr-vl-api"],
         "start_order": ["paddleocr-vlm-server", "paddleocr-vl-api"],
         "stop_order": ["paddleocr-vl-api", "paddleocr-vlm-server"],
@@ -340,7 +342,7 @@ MODEL_RUNTIME_CONTAINER_GROUPS = {
 }
 
 MODEL_MINIMUM_FREE_MIB = {
-    "paddleocr-vl-1.6": 6656,
+    "paddleocr-vl-1.8": 6656,
     "pp-ocrv6": 4096,
     "unlimited-ocr": parse_positive_int_env("UNLIMITED_OCR_MINIMUM_FREE_MIB", "6656"),
     "ovisocr2": 6656,
@@ -349,14 +351,14 @@ MODEL_MINIMUM_FREE_MIB = {
 }
 
 MODEL_RUNTIME_CONFIG = {
-    "paddleocr-vl-1.6": {
+    "paddleocr-vl-1.8": {
         "containers": ["paddleocr-vlm-server", "paddleocr-vl-api"],
         "start_order": ["paddleocr-vlm-server", "paddleocr-vl-api"],
         "stop_order": ["paddleocr-vl-api", "paddleocr-vlm-server"],
         "health_url": PADDLE_SERVICE_URL.rsplit("/", 1)[0] + "/health",
         "gpu_memory": {
             "minimum_mib": 11264,
-            "minimum_free_mib": MODEL_MINIMUM_FREE_MIB["paddleocr-vl-1.6"],
+            "minimum_free_mib": MODEL_MINIMUM_FREE_MIB["paddleocr-vl-1.8"],
             "recommended_mib": 15360,
             "low_memory_env": [
                 "PANDOCR_VLLM_MIN_REQUIRED_MIB=6656",
@@ -486,8 +488,10 @@ gpu_preflight_cache: dict = {"updated_at": 0.0, "data": None}
 class CompatibleModelRequest(BaseModel):
     @field_validator('modelId', mode='before', check_fields=False)
     @classmethod
-    def normalize_ovis_model_id(cls, value):
-        return 'ovisocr2' if value == 'ovisocr3' and not ENGINE_SETTINGS else value
+    def normalize_managed_model_id(cls, value):
+        if isinstance(value, str) and not ENGINE_SETTINGS:
+            return MANAGED_MODEL_ALIASES.get(value, value)
+        return value
 
 
 class ModelSwitchRequest(CompatibleModelRequest):
@@ -511,12 +515,12 @@ def model_catalog() -> list[dict]:
     if ENGINE_SETTINGS:
         return [engine.public() for engine in ENGINE_SETTINGS.engines]
     models_by_id = {
-        "paddleocr-vl-1.6": {
-            "id": "paddleocr-vl-1.6",
+        "paddleocr-vl-1.8": {
+            "id": "paddleocr-vl-1.8",
             "name": PADDLEOCR_VL_MODEL_NAME,
-            "label": "PaddleOCR-VL 1.6",
+            "label": "PaddleOCR-VL 1.8",
             "kind": "document_parsing",
-            "endpoint": "/api/paddleocr-vl-1.6",
+            "endpoint": "/api/paddleocr-vl-1.8",
         },
         "pp-ocrv6": {
             "id": "pp-ocrv6",
@@ -671,7 +675,7 @@ def gpu_compatibility(gpus: list[dict]) -> dict:
             "lowMemoryEnv": list(requirement.get("low_memory_env") or []),
         }
     capability_scores = {
-        "paddleocr-vl-1.6": 100,
+        "paddleocr-vl-1.8": 100,
         "hpd-parsing": 96,
         "navidc-ocr": 94,
         "unlimited-ocr": 92,
@@ -1219,17 +1223,16 @@ def host_config(
 async def docker_create_container(name: str, payload: dict) -> None:
     existing = await inspect_container(name)
     if existing["exists"]:
-        if (name not in {"unlimited-ocr-api", "unlimited-ocr-sglang", "ovisocr2-api"}
-                or not existing.get("image") or existing["image"] == payload.get("Image")):
+        if (name not in {"paddleocr-vlm-server", "paddleocr-vl-api", "unlimited-ocr-api", "unlimited-ocr-sglang", "ovisocr2-api"}
+                or not container_image_changed(existing, payload.get("Image"))):
             return
-        # The logical service IDs stay compatible with saved tasks, but an
-        # Earlier generations must never serve a new model through old dependencies.
+        # Replace the previous generation's container while preserving its volumes.
         if existing.get("running"):
             await docker_container_action(name, "stop")
-        await assert_containers_stopped_twice([(name, name)], context="OCR-2 container upgrade")
+        await assert_containers_stopped_twice([(name, name)], context="OCR container upgrade")
         removed = await docker_api_request("DELETE", f"/containers/{quote(name, safe='')}?v=0", timeout=120)
         if removed.status_code not in {204, 404}:
-            raise RuntimeError(f"Docker OCR-2 container upgrade failed for {name}: {removed.text}")
+            raise RuntimeError(f"Docker OCR container upgrade failed for {name}: {removed.text}")
         # No force removal and v=0: mounted model/task data and volumes stay.
     response = await docker_api_request(
         "POST",
@@ -1260,10 +1263,10 @@ def container_payload_for(service_name: str, *, host_root: str, network_name: st
             "HostConfig": host_config(
                 network_name=network_name,
                 binds=[
-                    bind_path(host_root, "model_cache", "/home/paddleocr/.paddlex"),
                     bind_path(host_root, "model_cache_ocr", "/home/paddleocr/.paddleocr"),
                     bind_path(host_root, "start-vlm.sh", "/home/paddleocr/start-vlm.sh", readonly=True),
                 ],
+                shm_size=64 * 1024**3,
             ),
             "Healthcheck": healthcheck("curl -f http://localhost:8080/health || exit 1", 900),
         }
@@ -1280,11 +1283,11 @@ def container_payload_for(service_name: str, *, host_root: str, network_name: st
             "HostConfig": host_config(
                 network_name=network_name,
                 binds=[
-                    bind_path(host_root, "model_cache", "/home/paddleocr/.paddlex"),
                     bind_path(host_root, "model_cache_ocr", "/home/paddleocr/.paddleocr"),
                     bind_path(host_root, "pipeline_config_vllm.yaml", "/home/paddleocr/pipeline_config_vllm.yaml", readonly=True),
                 ],
                 port_bindings={"8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8081"}]},
+                shm_size=64 * 1024**3,
             ),
             "Healthcheck": healthcheck("curl -f http://localhost:8080/health || exit 1", 300),
         }
@@ -1549,7 +1552,7 @@ async def ensure_runtime_service_created(service_name: str) -> None:
 
 
 def services_for_model_deploy(model_id: str, backend: str | None = None) -> list[str]:
-    if model_id == "paddleocr-vl-1.6":
+    if model_id == "paddleocr-vl-1.8":
         return ["paddleocr-vlm-server", "paddleocr-vl-api"]
     if model_id == "pp-ocrv6":
         return ["paddleocr-ocr-api"]
@@ -1573,9 +1576,21 @@ async def ensure_model_runtime_created(model_id: str, backend: str | None = None
 
 
 async def unlimited_ocr_generation_upgrade_needed() -> bool:
-    for name in services_for_model_deploy("unlimited-ocr", unlimited_ocr_runtime_backend):
+    return await model_images_need_upgrade("unlimited-ocr", unlimited_ocr_runtime_backend)
+
+
+def container_image_changed(container: dict, expected: str | None) -> bool:
+    current = container.get("image")
+    if not current or not expected:
+        return False
+    # Docker may drop the tag from a reference pinned by digest.
+    return current.rsplit("@", 1)[-1] != expected.rsplit("@", 1)[-1]
+
+
+async def model_images_need_upgrade(model_id: str, backend: str | None = None) -> bool:
+    for name in services_for_model_deploy(model_id, backend):
         existing = await inspect_container(name)
-        if existing.get("exists") and existing.get("image") and existing["image"] != docker_image_name_for(name):
+        if existing.get("exists") and container_image_changed(existing, docker_image_name_for(name)):
             return True
     return False
 
@@ -1678,6 +1693,11 @@ async def model_runtime_status(model_id: str) -> dict:
     any_missing = any(not container["exists"] for container in containers)
     health_ok, health_data = await fetch_http_health(config["health_url"]) if all_running else (False, {})
     ready, health_state = model_health_ready_state(model_id, health_ok, health_data)
+    if model_id == "paddleocr-vl-1.8" and any(
+        container_image_changed(container, docker_image_name_for(name))
+        for name, container in zip(config["containers"], containers)
+    ):
+        ready, health_state = False, "generation-mismatch"
 
     if any_missing:
         state = "missing"
@@ -2379,6 +2399,8 @@ async def activate_model_runtime(model_id: str) -> bool:
             await stop_non_target_model_containers(model_id)
             await assert_non_target_model_containers_stopped(model_id)
             non_target_exclusivity_confirmed = True
+            if model_id == "paddleocr-vl-1.8" and await model_images_need_upgrade(model_id):
+                await ensure_model_runtime_created(model_id)
             if model_id == "unlimited-ocr" and await unlimited_ocr_generation_upgrade_needed():
                 await ensure_model_runtime_created(model_id, unlimited_ocr_runtime_backend)
             if model_id == 'ovisocr2' and await ovisocr_generation_upgrade_needed():
@@ -3450,6 +3472,7 @@ class OCRRequest(CompatibleModelRequest):
     modelId: Optional[str] = None
     fileType: Optional[int] = None
     useLayoutDetection: bool = True
+    useLayoutDeform: Optional[bool] = None
     useDocUnwarping: bool = False
     useDocOrientationClassify: bool = False
     useTextlineOrientation: bool = False
@@ -3478,7 +3501,7 @@ class OCRRequest(CompatibleModelRequest):
 RawOCRInput = Union[bytes, str]
 
 UNIFIED_PARSE_MODEL_IDS = [
-    "paddleocr-vl-1.6",
+    "paddleocr-vl-1.8",
     "pp-ocrv6",
     "unlimited-ocr",
     "ovisocr2",
@@ -3648,6 +3671,7 @@ async def parse_ocr_input(request: Request) -> tuple[OCRRequest, RawOCRInput]:
             modelId=parse_optional_string(form.get("modelId")),
             fileType=parse_optional_int(form.get("fileType")),
             useLayoutDetection=parse_bool(form.get("useLayoutDetection"), True),
+            useLayoutDeform=parse_bool(form["useLayoutDeform"]) if "useLayoutDeform" in form else None,
             useDocUnwarping=parse_bool(form.get("useDocUnwarping"), False),
             useDocOrientationClassify=parse_bool(form.get("useDocOrientationClassify"), False),
             useTextlineOrientation=parse_bool(form.get("useTextlineOrientation"), False),
@@ -3755,6 +3779,7 @@ def build_pipeline_payload(request: OCRRequest, base64_data: str, file_type: int
         "prettifyMarkdown": True,
     }
     optional_params = [
+        "useLayoutDeform",
         "markdownIgnoreLabels",
         "layoutThreshold",
         "layoutNms",
@@ -4160,7 +4185,7 @@ class OCRSlotStreamingResponse(StreamingResponse):
 
 async def run_ocr_request(ocr_request: OCRRequest, raw_input: RawOCRInput) -> dict:
     controller_lease_id = await acquire_ocr_slot(
-        "paddleocr-vl-1.6",
+        "paddleocr-vl-1.8",
         "PaddleOCR-VL service is not ready. Switch to this model and wait for it to become ready.",
     )
     try:
@@ -4398,7 +4423,7 @@ async def parse_with_selected_model(request: Request):
                 finally:
                     ocr_active_count -= 1
         runners = {
-            "paddleocr-vl-1.6": run_ocr_request,
+            "paddleocr-vl-1.8": run_ocr_request,
             "pp-ocrv6": run_ppocrv6_request,
             "unlimited-ocr": run_unlimited_ocr_request,
             "ovisocr2": run_ovisocr2_request,
@@ -4417,7 +4442,8 @@ async def parse_with_selected_model(request: Request):
         raise HTTPException(status_code=500, detail=str(err)) from err
 
 
-@app.post("/api/paddleocr-vl-1.6")
+@app.post("/api/paddleocr-vl-1.6", deprecated=True)
+@app.post("/api/paddleocr-vl-1.8")
 async def proxy_paddleocr_vl(request: Request):
     """Proxy request to PaddleOCR-VL Pipeline Service."""
     try:

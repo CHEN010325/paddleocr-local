@@ -4,7 +4,7 @@
 
 | 模型族 | 原生输出 | 适配边界 |
 |---|---|---|
-| PaddleOCR-VL | PaddleX 文档流水线的 `layoutParsingResults`、`parsing_res_list` 与 Markdown；本地配置为 PP-DocLayoutV3 | 保留上游标签、顺序和 Markdown；不按 Ovis 类别白名单过滤。用户显式设置的上游识别／忽略参数与本地后处理分开 |
+| PaddleOCR-VL | PaddleX 文档流水线的 `layoutParsingResults`、`parsing_res_list` 与 Markdown；本地配置为 PP-DocLayoutV4 | 保留上游标签、顺序和 Markdown；不按 Ovis 类别白名单过滤。用户显式设置的上游识别／忽略参数与本地后处理分开 |
 | PP-OCRv6 | 文字行、置信度、四边形／矩形框 | 保留 `ocrLines` 和逐行定位，不虚构标题、图片、公式等版面分类 |
 | OvisOCR3 | 官方 24 类结构化 JSON；四类视觉区块、LaTeX 公式、HTML 表格与 Markdown | 使用专门的内容约定；源 PDF 校正必须逐块验证，无法绑定则保留模型结构；详见 [24 类约定](../OVISOCR3_CAPABILITIES.md) |
 | HPD-Parsing | `<BLOCK>`、类型、坐标和 `<CHILD>` 内容 | 按其原生类型处理标题、正文、公式与图像；保留段落、表格 HTML 和边缘文字，空内容的印章等视觉区域保留源图 |

@@ -38,7 +38,7 @@ python pandocr_cli.py parse invoice.pdf --model ovisocr2 --deploy
 
 ```bash
 python pandocr_cli.py compare paper.pdf \
-  --models paddleocr-vl-1.6,ovisocr2,hpd-parsing \
+  --models paddleocr-vl-1.8,ovisocr2,hpd-parsing \
   --output output/compare
 ```
 

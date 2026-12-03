@@ -1,4 +1,4 @@
-pipeline_name: PaddleOCR-VL
+pipeline_name: PaddleOCR-VL-1.8
 
 batch_size: 64
 
@@ -6,6 +6,7 @@ use_queues: True
 
 use_doc_preprocessor: True
 use_layout_detection: True
+use_layout_deform: False
 use_chart_recognition: True
 use_seal_recognition: True
 format_block_content: False
@@ -20,7 +21,7 @@ markdown_ignore_labels:
 SubModules:
   LayoutDetection:
     module_name: layout_detection
-    model_name: PP-DocLayoutV3
+    model_name: PP-DocLayoutV4
     model_dir: null
     batch_size: 8
     threshold: 0.3
@@ -54,7 +55,7 @@ SubModules:
       24: "union" # vision_footnote
   VLRecognition:
     module_name: vl_recognition
-    model_name: PaddleOCR-VL-1.6-0.9B
+    model_name: PaddleOCR-VL-1.8-0.9B
     model_dir: null
     batch_size: 4096
     genai_config:

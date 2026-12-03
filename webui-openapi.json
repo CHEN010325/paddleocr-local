@@ -660,7 +660,7 @@
                   "modelId": {
                     "type": "string",
                     "enum": [
-                      "paddleocr-vl-1.6",
+                      "paddleocr-vl-1.8",
                       "pp-ocrv6",
                       "unlimited-ocr",
                       "ovisocr2",
@@ -684,6 +684,17 @@
                     "type": "boolean",
                     "title": "Uselayoutdetection",
                     "default": true
+                  },
+                  "useLayoutDeform": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Uselayoutdeform"
                   },
                   "useDocUnwarping": {
                     "type": "boolean",
@@ -885,7 +896,7 @@
                   "modelId": {
                     "type": "string",
                     "enum": [
-                      "paddleocr-vl-1.6",
+                      "paddleocr-vl-1.8",
                       "pp-ocrv6",
                       "unlimited-ocr",
                       "ovisocr2",
@@ -909,6 +920,17 @@
                     "type": "boolean",
                     "title": "Uselayoutdetection",
                     "default": true
+                  },
+                  "useLayoutDeform": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Uselayoutdeform"
                   },
                   "useDocUnwarping": {
                     "type": "boolean",
@@ -1128,6 +1150,23 @@
         }
       }
     },
+    "/api/paddleocr-vl-1.8": {
+      "post": {
+        "summary": "Proxy Paddleocr Vl",
+        "description": "Proxy request to PaddleOCR-VL Pipeline Service.",
+        "operationId": "proxy_paddleocr_vl_api_paddleocr_vl_1_8_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/paddleocr-vl-1.6": {
       "post": {
         "summary": "Proxy Paddleocr Vl",
@@ -1142,7 +1181,8 @@
               }
             }
           }
-        }
+        },
+        "deprecated": true
       }
     },
     "/api/pp-ocrv6": {

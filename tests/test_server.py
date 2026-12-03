@@ -122,7 +122,7 @@ class ServerTaskApiTests(unittest.TestCase):
 
     def test_unified_parse_endpoint_dispatches_by_model_id(self):
         runner_names = {
-            "paddleocr-vl-1.6": "run_ocr_request",
+            "paddleocr-vl-1.8": "run_ocr_request",
             "pp-ocrv6": "run_ppocrv6_request",
             "unlimited-ocr": "run_unlimited_ocr_request",
             "ovisocr2": "run_ovisocr2_request",
@@ -238,7 +238,7 @@ class ServerTaskApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         payload = response.json()
         model_ids = [model["id"] for model in payload["data"]]
-        self.assertIn("paddleocr-vl-1.6", model_ids)
+        self.assertIn("paddleocr-vl-1.8", model_ids)
         self.assertIn("pp-ocrv6", model_ids)
         self.assertNotIn("unlimited-ocr", model_ids)
         self.assertEqual(payload["version"], self.server.APP_VERSION)
@@ -260,7 +260,7 @@ class ServerTaskApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         payload = response.json()
         self.assertIn("models", payload)
-        self.assertIn("paddleocr-vl-1.6", payload["models"])
+        self.assertIn("paddleocr-vl-1.8", payload["models"])
         self.assertIn("pp-ocrv6", payload["models"])
         self.assertIn("controlAvailable", payload)
         self.assertIn("ocrActiveCount", payload)
@@ -271,13 +271,13 @@ class ServerTaskApiTests(unittest.TestCase):
             patch.object(
                 self.server,
                 "MODEL_CATALOG_ENV",
-                "paddleocr-vl-1.6,pp-ocrv6,unlimited-ocr,ovisocr2,hpd-parsing,navidc-ocr",
+                "paddleocr-vl-1.8,pp-ocrv6,unlimited-ocr,ovisocr2,hpd-parsing,navidc-ocr",
             ),
             patch.dict(
                 os.environ,
                 {
                     "PANDOCR_MODEL_CATALOG": (
-                        "paddleocr-vl-1.6,pp-ocrv6,unlimited-ocr,ovisocr2,"
+                        "paddleocr-vl-1.8,pp-ocrv6,unlimited-ocr,ovisocr2,"
                         "hpd-parsing,navidc-ocr"
                     )
                 },
@@ -286,7 +286,7 @@ class ServerTaskApiTests(unittest.TestCase):
             self.assertEqual(
                 self.server.parse_model_catalog(),
                 [
-                    "paddleocr-vl-1.6",
+                    "paddleocr-vl-1.8",
                     "pp-ocrv6",
                     "unlimited-ocr",
                     "ovisocr2",
@@ -296,7 +296,7 @@ class ServerTaskApiTests(unittest.TestCase):
             )
         self.assertEqual(
             {
-                "paddleocr-vl-1.6": self.server.services_for_model_deploy("paddleocr-vl-1.6"),
+                "paddleocr-vl-1.8": self.server.services_for_model_deploy("paddleocr-vl-1.8"),
                 "pp-ocrv6": self.server.services_for_model_deploy("pp-ocrv6"),
                 "unlimited-ocr": self.server.services_for_model_deploy("unlimited-ocr", "transformers"),
                 "ovisocr2": self.server.services_for_model_deploy("ovisocr2"),
@@ -304,7 +304,7 @@ class ServerTaskApiTests(unittest.TestCase):
                 "navidc-ocr": self.server.services_for_model_deploy("navidc-ocr"),
             },
             {
-                "paddleocr-vl-1.6": ["paddleocr-vlm-server", "paddleocr-vl-api"],
+                "paddleocr-vl-1.8": ["paddleocr-vlm-server", "paddleocr-vl-api"],
                 "pp-ocrv6": ["paddleocr-ocr-api"],
                 "unlimited-ocr": ["unlimited-ocr-api"],
                 "ovisocr2": ["ovisocr2-api"],
@@ -405,7 +405,7 @@ class ServerTaskApiTests(unittest.TestCase):
         finally:
             self.server.unlimited_ocr_runtime_backend = previous_backend
             self.server.model_runtime_lock = previous_lock
-            self.server.set_model_runtime_operation("idle", "", "paddleocr-vl-1.6")
+            self.server.set_model_runtime_operation("idle", "", "paddleocr-vl-1.8")
 
     def test_cross_origin_mutation_is_rejected_without_allowlisted_origin(self):
         response = self.client.post(
@@ -430,7 +430,7 @@ class ServerTaskApiTests(unittest.TestCase):
 
     def test_oversized_request_is_rejected_before_proxying(self):
         large_payload = {"image": "x" * (2 * 1024 * 1024), "fileType": 1}
-        response = self.client.post("/api/paddleocr-vl-1.6", json=large_payload)
+        response = self.client.post("/api/paddleocr-vl-1.8", json=large_payload)
         self.assertEqual(response.status_code, 413)
 
     def test_ppocr_response_is_normalized_for_existing_frontend(self):
@@ -893,12 +893,12 @@ class ServerTaskApiTests(unittest.TestCase):
         self.server.set_model_runtime_operation("switching", "Switching to pp-ocrv6", "pp-ocrv6")
         try:
             response = self.client.post(
-                "/api/paddleocr-vl-1.6",
+                "/api/paddleocr-vl-1.8",
                 json={"image": "AA==", "fileType": 1},
             )
             self.assertEqual(response.status_code, 409)
         finally:
-            self.server.set_model_runtime_operation("idle", "", "paddleocr-vl-1.6")
+            self.server.set_model_runtime_operation("idle", "", "paddleocr-vl-1.8")
 
 
 if __name__ == "__main__":

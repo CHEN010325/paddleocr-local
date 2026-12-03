@@ -14,13 +14,28 @@ import server
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_vl18_pipeline_and_legacy_request_compatibility(monkeypatch):
+    for name in ("pipeline_config_vllm.yaml", "pipeline_config_macos_mlx.template.yaml"):
+        config = (ROOT / name).read_text(encoding="utf-8")
+        assert "pipeline_name: PaddleOCR-VL-1.8" in config
+        assert "model_name: PP-DocLayoutV4" in config
+        assert "model_name: PaddleOCR-VL-1.8-0.9B" in config
+    monkeypatch.setattr(server, "ENGINE_SETTINGS", None)
+    request = server.OCRRequest(modelId="paddleocr-vl-1.6", useLayoutDeform=True)
+    assert request.modelId == "paddleocr-vl-1.8"
+    assert server.build_pipeline_payload(request, "YQ==", 1)["useLayoutDeform"] is True
+    assert "useLayoutDeform" not in server.build_ppocr_payload(request, "YQ==", 1)
+    monkeypatch.setattr(server, "ENGINE_SETTINGS", object())
+    assert server.OCRRequest(modelId="paddleocr-vl-1.6").modelId == "paddleocr-vl-1.6"
+
+
 def test_low_vram_report_is_rejected_before_startup():
     status = server.gpu_compatibility([{"totalMiB": 8192, "freeMiB": 7800}])
-    assert not status["models"]["paddleocr-vl-1.6"]["supported"]
+    assert not status["models"]["paddleocr-vl-1.8"]["supported"]
     assert status["models"]["pp-ocrv6"]["availableNow"]
     busy = server.gpu_compatibility([{"totalMiB": 16384, "freeMiB": 1000}])
-    assert busy["models"]["paddleocr-vl-1.6"]["supported"]
-    assert not busy["models"]["paddleocr-vl-1.6"]["availableNow"]
+    assert busy["models"]["paddleocr-vl-1.8"]["supported"]
+    assert not busy["models"]["paddleocr-vl-1.8"]["availableNow"]
 
 
 def test_footnote_retention_reaches_pipeline_payload():
@@ -87,7 +102,7 @@ def test_default_docker_catalog_exposes_six_managed_models(tmp_path):
          str(ROOT / "docker-compose.yml"), "config", "--format", "json"],
         env=env, capture_output=True, text=True, check=True)
     services = json.loads(result.stdout)["services"]
-    expected = ["paddleocr-vl-1.6", "pp-ocrv6", "unlimited-ocr", "ovisocr2", "hpd-parsing", "navidc-ocr"]
+    expected = ["paddleocr-vl-1.8", "pp-ocrv6", "unlimited-ocr", "ovisocr2", "hpd-parsing", "navidc-ocr"]
     for name in ("pandocr-web", "pandocr-controller"):
         settings = services[name]["environment"]
         assert settings["PANDOCR_MODEL_CATALOG"].split(",") == expected

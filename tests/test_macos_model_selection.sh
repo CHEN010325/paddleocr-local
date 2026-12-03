@@ -35,8 +35,9 @@ assert_start_selection() {
   [[ "$output" == *"no services were changed"* ]]
 }
 
-assert_start_selection paddleocr-vl-1.6
-assert_start_selection paddleocr-vl-1.6 PANDOCR_ENABLE_PADDLEOCR_VL=1
+assert_start_selection paddleocr-vl-1.8
+assert_start_selection paddleocr-vl-1.8 PANDOCR_ACTIVE_MODEL_ON_START=paddleocr-vl-1.6
+assert_start_selection paddleocr-vl-1.8 PANDOCR_ENABLE_PADDLEOCR_VL=1
 assert_start_selection pp-ocrv6 PANDOCR_ENABLE_PPOCRV6=1
 assert_start_selection unlimited-ocr PANDOCR_ENABLE_UNLIMITED_OCR=1
 assert_start_selection hpd-parsing PANDOCR_ENABLE_HPD_PARSING=1
@@ -73,7 +74,7 @@ mixed_catalog_output="$(${selection_env[@]} PANDOCR_ENABLE_OVISOCR2=1 PANDOCR_MO
 [[ "$mixed_catalog_output" == *"Selected macOS logical model: ovisocr2"* ]]
 
 if [[ "$(uname -s)" == "Darwin" && "$(uname -m)" == "arm64" ]]; then
-  assert_selection 1 paddleocr-vl-1.6
+  assert_selection 1 paddleocr-vl-1.8
   assert_selection ppocrv6 pp-ocrv6
   assert_selection unlimited unlimited-ocr
   assert_selection hpd hpd-parsing

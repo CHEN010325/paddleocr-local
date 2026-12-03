@@ -20,7 +20,7 @@ def test_cached_ovis_task_recovers_figures_without_rewriting_saved_results(tmp_p
         result=server.hydrate_task_detail(task['id'],copy.deepcopy(task))
         assert '![Figure 1]' in result['markdown'] and result['images']
         assert not server.task_result_path(task['id']).exists()
-        ordinary=copy.deepcopy(task);ordinary['modelId']='paddleocr-vl-1.6'
+        ordinary=copy.deepcopy(task);ordinary['modelId']='paddleocr-vl-1.8'
         assert server.hydrate_task_detail(task['id'],ordinary)==ordinary
 
 

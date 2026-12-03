@@ -23,7 +23,9 @@ SubModules:
     module_name: layout_detection
     model_name: PP-DocLayoutV4
     model_dir: null
-    batch_size: 8
+    # Official default. 8 made the first VLM requests wait for a bigger layout
+    # batch (24 oversized scan pages: ~14.1 s at 8 vs ~13.4 s at 4; 2 no faster).
+    batch_size: 4
     threshold: 0.3
     layout_nms: True
     layout_unclip_ratio: [1.0, 1.0]

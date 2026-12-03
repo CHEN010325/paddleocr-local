@@ -35,8 +35,8 @@ if total_mib < min_total_mib:
         f"GPU total memory {total_mib:.0f} MiB is below the required {min_total_mib:.0f} MiB."
     )
 
-# Never squeeze vLLM below the budget it runs well with (~7.5 GiB weights plus the
-# activation profile for 32768 batched tokens, plus ~1.2 GiB KV cache). When even
+# Never squeeze vLLM below the budget it runs well with (~5.3 GiB weights plus the
+# activation profile for 16384 batched tokens, leaving ~3 GiB KV cache). When even
 # that does not fit beside the reserve, fall back to the historical 512 MiB margin.
 floor_reserve_mib = min(reserve_mib, 512.0)
 usable_mib = max(free_mib - reserve_mib, min(free_mib - floor_reserve_mib, preferred_mib))
@@ -63,6 +63,10 @@ PY
 
 cat > "$CONFIG_PATH" <<EOF
 gpu-memory-utilization: $ratio
+# The 1.8 preset uses 32768. 16384 (the official vllm serve example) runs as fast
+# here (GPU ~93% busy either way) but reserves ~2.2 GiB less for activations, so the
+# same budget holds 2.4x the KV cache (3.8 vs 1.6 GiB at ratio 0.56 on 16 GB).
+max-num-batched-tokens: 16384
 EOF
 
 export VLLM_GPU_MEMORY_UTILIZATION="$ratio"

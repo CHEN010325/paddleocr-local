@@ -5,6 +5,7 @@ geometry qualify. Crops include vector artwork and embedded images together.
 Generated descriptions never enter ``sourceTextBlocks``.
 """
 import base64
+import bisect
 import copy
 import json
 import math
@@ -17,7 +18,98 @@ from ovisocr3_tasks import CATEGORIES, VISUAL_CATEGORIES, valid_bbox, document_c
 
 _CAPTION = re.compile(r'^\s*(?:Fig(?:ure)?\.?\s*\d+[A-Za-z]?|图\s*\d+)\s*(?:[.:：、]|\s|$)', re.I)
 _FIGURE_ID = re.compile(r'(?:Fig(?:ure)?\.?\s*(\d+[A-Za-z]?)|图\s*(\d+))', re.I)
-_IMAGE_LINK = re.compile(r'''!\[[^\]]*\]\(([^)]+)\)|<img\b[^>]*?\bsrc\s*=\s*["']([^"']+)["'][^>]*>''', re.I)
+class _LinearImageLinkPattern:
+    r"""Markdown image or ``<img src>`` link, with the API subset used here.
+
+    Equivalent to ``re.compile(r'''!\[[^\]]*\]\(([^)]+)\)|<img\b[^>]*?\bsrc\s*=\s*["']([^"']+)["'][^>]*>''', re.I)``.
+    As a plain regex it rescans from every ``![``/``<img`` up to the next
+    ``]``/``>`` (or to the end of the text when none follows), which is
+    quadratic on generated output such as ``"![" * n``.  Here whether a start
+    can match is decided from precomputed delimiter positions, and the regex
+    runs only on the span of an actual match.
+    """
+
+    pattern = re.compile(r'''!\[[^\]]*\]\(([^)]+)\)|<img\b[^>]*?\bsrc\s*=\s*["']([^"']+)["'][^>]*>''', re.I)
+    _starts = re.compile(r'!\[|<img\b', re.I)
+    _src = re.compile(r'''\bsrc\s*=\s*["']''', re.I)
+
+    @staticmethod
+    def _next(positions, index):
+        found = bisect.bisect_left(positions, index)
+        return positions[found] if found < len(positions) else -1
+
+    def finditer(self, text):
+        brackets = [i for i, c in enumerate(text) if c == ']']
+        parens = [i for i, c in enumerate(text) if c == ')']
+        greater = [i for i, c in enumerate(text) if c == '>']
+        quotes = [i for i, c in enumerate(text) if c in '"\'']
+        sources = [(m.start(), m.end()) for m in self._src.finditer(text)]
+        source_starts = [start for start, _ in sources]
+        position = 0
+        markdown_from = image_from = 0
+        for start_match in self._starts.finditer(text):
+            start = start_match.start()
+            if start < position:
+                continue
+            end = -1
+            if text.startswith('![', start):
+                if markdown_from < 0 or start < markdown_from:
+                    continue
+                # ``!\[[^\]]*\]\(([^)]+)\)``: the alt text ends at the first
+                # ``]``; every ``![`` before that ``]`` shares its outcome.
+                close = self._next(brackets, start + 2)
+                if close < 0:
+                    markdown_from = -1
+                    continue
+                if text.startswith('(', close + 1):
+                    paren = self._next(parens, close + 2)
+                    if paren > close + 2:
+                        end = paren + 1
+                if end < 0:
+                    markdown_from = close + 1
+                    continue
+            else:
+                if image_from < 0 or start < image_from:
+                    continue
+                # ``<img\b[^>]*?\bsrc\s*=\s*["']([^"']+)["'][^>]*>``: ``src`` must
+                # come before the first ``>``; a later ``<img`` before that
+                # ``>`` sees a subset of the same candidates.
+                limit = self._next(greater, start + 4)
+                region_end = limit if limit >= 0 else len(text)
+                index = bisect.bisect_left(source_starts, start + 4)
+                while index < len(sources) and source_starts[index] < region_end:
+                    value_start = sources[index][1]
+                    value_end = self._next(quotes, value_start)
+                    if value_end > value_start:
+                        closing = self._next(greater, value_end + 1)
+                        if closing >= 0:
+                            end = closing + 1
+                            break
+                    index += 1
+                if end < 0:
+                    image_from = limit + 1 if limit >= 0 else -1
+                    continue
+            match = self.pattern.match(text, start, end)
+            if match is None or match.end() != end:  # pragma: no cover - invariant
+                raise AssertionError('image link scanner diverged from its regex')
+            position = end
+            yield match
+
+    def search(self, text):
+        return next(self.finditer(text), None)
+
+    def sub(self, repl, text):
+        pieces = []
+        last = 0
+        for match in self.finditer(text):
+            pieces.append(text[last:match.start()])
+            pieces.append(repl(match) if callable(repl) else match.expand(repl))
+            last = match.end()
+        pieces.append(text[last:])
+        return ''.join(pieces)
+
+
+_IMAGE_LINK = _LinearImageLinkPattern()
 _VISUALS = {'image', 'chart', 'figure', 'header_image', 'footer_image'}
 
 

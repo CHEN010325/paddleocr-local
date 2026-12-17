@@ -267,7 +267,7 @@ class TransformersOvisOCR3Parser:
                         input_ids[0][input_length:],
                         skip_special_tokens=True,
                     )
-                    partial = re.sub(r"\n*<think>\s*</think>\n*", "\n\n", partial).strip()
+                    partial = re.sub(r"(?:(?<!\n)\n+)?<think>\s*</think>\n*", "\n\n", partial).strip()
                     return clean_restarted_document(partial) != partial
 
             with torch.inference_mode():
@@ -283,7 +283,7 @@ class TransformersOvisOCR3Parser:
                 output_ids[0][input_length:],
                 skip_special_tokens=True,
             ).strip()
-            text = re.sub(r"\n*<think>\s*</think>\n*", "\n\n", text).strip()
+            text = re.sub(r"(?:(?<!\n)\n+)?<think>\s*</think>\n*", "\n\n", text).strip()
             if output_ids.shape[-1] - input_length >= MAX_TOKENS:
                 raise HTTPException(status_code=502, detail='OvisOCR3 generation reached the output limit')
             if OUTPUT_FORMAT == 'markdown':
@@ -351,7 +351,7 @@ class MlxOvisOCR3Parser:
                 skip_special_tokens=True,
                 verbose=False,
             )
-            text = re.sub(r"\n*<think>\s*</think>\n*", "\n\n", result.text).strip()
+            text = re.sub(r"(?:(?<!\n)\n+)?<think>\s*</think>\n*", "\n\n", result.text).strip()
             if result.finish_reason == 'length':
                 raise HTTPException(status_code=502, detail='OvisOCR3 generation reached the output limit')
             if OUTPUT_FORMAT == 'markdown':

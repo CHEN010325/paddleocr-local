@@ -54,9 +54,15 @@ _TALL = re.compile(
     r"|\\overbrace|\\underbrace|\\overset|\\underset|\\stackrel"
     r"|\\substack|\\atop|\\\\"
 )
-_ELLIPSIS = r"(?:\\dots|\\cdots|\\ldots|\\dotsb|\\dotsc)"
+# Whole ellipsis command: the longer names come first and a letter may not
+# follow, so ``\\dotsb`` is never read as ``\\dots`` plus a stray ``b``.
+_ELLIPSIS = r"(?:\\dotsb|\\dotsc|\\dots|\\cdots|\\ldots)(?![A-Za-z])"
+_ELLIPSIS_NAMES = ("\\dotsb", "\\dotsc", "\\dots", "\\cdots", "\\ldots")
+_QUAD_NAMES = ("\\qquad", "\\quad")
+_ELLIPSIS_RUN = re.compile(r"(" + _ELLIPSIS + r")(?:\s*" + _ELLIPSIS + r")+")
 _CLOSER = r"(?:\\right\s*[.\}\]\)]|\\end\s*\{(?:array|matrix|cases|bmatrix|pmatrix|vmatrix|smallmatrix)\})"
-_TAIL_WRAP = re.compile(r"^(?P<core>.*?)(?P<wrap>\s*(?:\\\]|\\\)|\$\$))?\s*$", re.DOTALL)
+_CLOSER_AT_END = re.compile(r"(?:" + _CLOSER + r")\Z")
+_TAIL_WRAP_TOKENS = ("\\]", "\\)", "$$")
 _OP_MAP = {
     "≈": r"\approx", "≠": r"\neq", "≤": r"\leq", "≥": r"\geq", "×": r"\times",
     "÷": r"\div", "±": r"\pm", "∓": r"\mp", "·": r"\cdot", "∙": r"\cdot",
@@ -547,25 +553,66 @@ def simplify_left_right(text: str) -> str:
     return text
 
 
+def _split_tail_wrap(text: str) -> tuple[str, str]:
+    r"""Split off a closing ``\]``/``\)``/``$$`` and the whitespace around it.
+
+    Same result as ``^(?P<core>.*?)(?P<wrap>\s*(?:\\\]|\\\)|\$\$))?\s*$`` with
+    trailing whitespace dropped, without the regex's quadratic retry from
+    every position of a long whitespace run.
+    """
+
+    stripped_end = len(text.rstrip())
+    for token in _TAIL_WRAP_TOKENS:
+        if text.endswith(token, 0, stripped_end):
+            core_end = len(text[: stripped_end - len(token)].rstrip())
+            return text[:core_end], text[core_end:stripped_end]
+    return text[:stripped_end], ""
+
+
+def _suffix_length(text: str, end: int, names: tuple[str, ...]) -> int:
+    for name in names:
+        if text.endswith(name, 0, end):
+            return len(name)
+    return 0
+
+
+def _rstrip_end(text: str, end: int) -> int:
+    while end and text[end - 1].isspace():
+        end -= 1
+    return end
+
+
 def clean_formula_tail(text: str) -> str:
+    """Drop trailing ``\\quad`` padding and dangling ellipses from a formula.
+
+    Repeatedly removes, from the end: whitespace, ``\\quad``/``\\qquad``, and
+    an ellipsis that follows ``\\quad`` padding or a closing ``\\right)`` /
+    ``\\end{array}``.  Consecutive ellipses are collapsed first.  This used to
+    be a fixed-point loop of regex substitutions that removed one segment per
+    pass and rescanned the whole formula each time (quadratic); the
+    right-to-left scan below reaches the same result in one pass.
+    """
+
     if not text:
         return text
-    match = _TAIL_WRAP.match(text)
-    if not match:
-        return text
-    core, wrap = match.group("core"), match.group("wrap") or ""
-    previous = None
-    while previous != core:
-        previous = core
-        core = re.sub(r"(" + _ELLIPSIS + r")(?:\s*" + _ELLIPSIS + r")+", r"\1", core)
-        core = re.sub(
-            r"(?P<keep>" + _CLOSER + r")\s*(?:\\q?quad\s*)*" + _ELLIPSIS + r"\s*$",
-            lambda item: item.group("keep"),
-            core,
-        )
-        core = re.sub(r"(?:\s*\\q?quad)+\s*" + _ELLIPSIS + r"\s*$", "", core)
-        core = re.sub(r"(?:\s*\\q?quad)+\s*$", "", core).rstrip()
-    return core + wrap
+    core, wrap = _split_tail_wrap(text)
+    core = _ELLIPSIS_RUN.sub(r"\1", core)
+    end = len(core)
+    while True:
+        end = _rstrip_end(core, end)
+        quad = _suffix_length(core, end, _QUAD_NAMES)
+        if quad:
+            end -= quad
+            continue
+        ellipsis = _suffix_length(core, end, _ELLIPSIS_NAMES)
+        if not ellipsis:
+            break
+        before = _rstrip_end(core, end - ellipsis)
+        if _suffix_length(core, before, _QUAD_NAMES) or _CLOSER_AT_END.search(core, 0, before):
+            end -= ellipsis
+            continue
+        break
+    return core[:end] + wrap
 
 
 def _convert_unicode_ops(text: str) -> str:

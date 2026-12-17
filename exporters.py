@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import bisect
 import html
 import io
 import os
@@ -60,12 +61,23 @@ INLINE_TOKEN_RE = re.compile(
     r"(`[^`\n]+`|\*\*[^*\n]+\*\*|(?<![\w_])__[^_\n]+__(?![\w_])|"
     r"(?<![\w*])\*[^*\n]+\*(?![\w*])|(?<![\w_])_[^_\n]+_(?![\w_]))"
 )
+# The attribute body must be a single quantifier.  The previous form
+# ``(?:\s+[^<>]*?)?\s*/?>`` let three quantifiers compete for the same
+# whitespace run, so an unclosed ``<div`` followed by many spaces backtracked
+# in cubic time (ReDoS).  ``\s[^<>]*`` accepts exactly the same tags and ends
+# at the same ``>``, and because ``[^<>]`` cannot cross a ``<`` each start
+# position scans a disjoint segment, which keeps the whole ``sub`` linear.
 HTML_TAG_RE = re.compile(
-    r"</?(?:abbr|b|blockquote|br|code|del|details|div|em|h[1-6]|hr|i|kbd|li|mark|ol|p|pre|s|span|strong|sub|summary|sup|table|tbody|td|th|thead|tr|u|ul)(?:\s+[^<>]*?)?\s*/?>",
+    r"</?(?:abbr|b|blockquote|br|code|del|details|div|em|h[1-6]|hr|i|kbd|li|mark|ol|p|pre|s|span|strong|sub|summary|sup|table|tbody|td|th|thead|tr|u|ul)(?:\s[^<>]*)?/?>",
     flags=re.IGNORECASE,
 )
 FENCE_RE = re.compile(r"^\s*(```|~~~)")
 HTML_TABLE_RE = re.compile(r"<table\b[^>]*>.*?</table>", re.IGNORECASE | re.DOTALL)
+_HTML_TABLE_HEAD_RE = re.compile(r"<table\b", re.IGNORECASE)
+_HTML_TABLE_CLOSE_RE = re.compile(r"</table>", re.IGNORECASE)
+HTML_CAPTION_RE = re.compile(r"<caption\b[^>]*>(.*?)</caption\s*>", re.IGNORECASE | re.DOTALL)
+_HTML_CAPTION_HEAD_RE = re.compile(r"<caption\b", re.IGNORECASE)
+_HTML_CAPTION_CLOSE_RE = re.compile(r"</caption\s*>", re.IGNORECASE)
 FORMULA_PREFIXES = ("=", "+", "-", "@")
 LATEX_SYMBOLS = {
     "alpha": "α", "beta": "β", "gamma": "γ", "delta": "δ", "epsilon": "ε",
@@ -120,6 +132,21 @@ LATEX_COMMAND_NAMES = frozenset(
         "arrayll",
     }
 )
+_LATEX_COMMAND_ALTERNATION = "|".join(
+    sorted((re.escape(name) for name in LATEX_COMMAND_NAMES), key=len, reverse=True)
+)
+# Each of these matches a *whole* backslash run in one step.  ``(?<!\\)``
+# anchors the attempt at the start of the run, so a long run that is not
+# followed by a command is rejected after one linear scan instead of being
+# retried from every backslash inside it.
+_LATEX_DOUBLED_COMMAND_RE = re.compile(
+    rf"(?<!\\)\\{{2,}}(?=(?:{_LATEX_COMMAND_ALTERNATION})(?![A-Za-z]))"
+)
+_LATEX_DOUBLED_PUNCTUATION_RE = re.compile(r"(?<!\\)\\{2,}(?=[{}\[\]()|])")
+_LATEX_ESCAPED_VARIABLE_RE = re.compile(r"(?<!\\)\\+(?P<letter>[A-Za-z])(?=[_^])")
+# Whitespace run that contains a line break.  The look-behind restricts the
+# attempt to the start of a run so long blank runs stay linear.
+_LATEX_LINE_BREAK_RUN_RE = re.compile(r"(?<!\s)\s*\n\s*")
 FORMULA_RE = re.compile(
     r"\$\$(?P<display>.+?)\$\$|\$(?P<inline>[^$\n]+?)\$|"
     r"\\\((?P<paren>.+?)\\\)|\\\[(?P<bracket>.+?)\\\]",
@@ -142,10 +169,33 @@ FORMULA_ENV_RE = re.compile(
 # compact ``\\arrayll ... \\array`` spelling.  It is intentionally line-scoped
 # and requires the distinctive ``arrayll`` token; ordinary currency/prose is
 # therefore not treated as a formula by this fallback detector.
+#
+# ``(?<!\\)`` makes the backslash run start the only place an attempt can
+# begin.  Without it, ``[^\n\r]*?\\+`` retries ``\\+`` from every backslash
+# of a long run and rescans the rest of it, which is quadratic.
 FORMULA_SHORTHAND_RE = re.compile(
-    r"(?P<shorthand>^[^\n\r]*?\\+arrayll\b[^\n\r]*$)",
+    r"(?P<shorthand>^[^\n\r]*?(?<!\\)\\+arrayll\b[^\n\r]*$)",
     re.IGNORECASE | re.MULTILINE,
 )
+# Pieces of ``FORMULA_ENV_RE`` used by the linear scanner in
+# ``_iter_environment_matches``.  Both start at the beginning of a backslash
+# run, which is where the leftmost ``\\+`` match begins as well.
+_FORMULA_ENV_BEGIN_RE = re.compile(
+    r"(?<!\\)\\+begin\s*\{(?P<environment_name>"
+    r"equation\*?|align\*?|aligned|gather\*?|multline\*?|"
+    r"eqnarray\*?|displaymath\*?|split|array|cases|matrix|pmatrix|bmatrix"
+    r")\}",
+    re.IGNORECASE,
+)
+_FORMULA_ENV_END_RE = re.compile(
+    r"(?<!\\)\\+end\s*\{(?P<environment_name>"
+    r"equation\*?|align\*?|aligned|gather\*?|multline\*?|"
+    r"eqnarray\*?|displaymath\*?|split|array|cases|matrix|pmatrix|bmatrix"
+    r")\}",
+    re.IGNORECASE,
+)
+# Opening delimiters of ``FORMULA_RE``'s alternatives, in its order.
+_FORMULA_OPENER_RE = re.compile(r"\$|\\[(\[]")
 MATH_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
 ARRAY_ENV_RE = re.compile(
     r"\\begin\s*\{(?P<env>array|cases|aligned|matrix|pmatrix|bmatrix)\}"
@@ -179,38 +229,29 @@ def _normalize_latex_source(source: object) -> str:
     text = str(source or "").replace("\r\n", "\n").replace("\r", "\n")
     # A formula is a single math object in the DOCX.  Newlines inside it are
     # layout hints from OCR, not paragraph breaks.
-    text = re.sub(r"\s*\n\s*", " ", text).strip()
-    # Collapse doubled backslashes immediately before a command name.  Do this
-    # repeatedly because a few adapters escape an already escaped command.
-    previous = None
-    while previous != text:
-        previous = text
-        # Collapse only known command names.  A broad ``\\\\(?=[a-z])`` rule
-        # would incorrectly turn a row separator followed directly by a lower-
-        # case matrix value (``a\\\\b``) into a command.
-        command_pattern = "|".join(
-            sorted((re.escape(name) for name in LATEX_COMMAND_NAMES), key=len, reverse=True)
-        )
-        text = re.sub(rf"\\\\(?=(?:{command_pattern})(?![A-Za-z]))", r"\\", text)
-        # Escaped punctuation commands (``\\{``, ``\\[`` ...) are also
-        # commonly doubled, whereas a bare ``\\\\`` remains an array row
-        # separator.
-        text = re.sub(r"\\\\(?=[{}\[\]()|])", r"\\", text)
+    text = _LATEX_LINE_BREAK_RUN_RE.sub(" ", text).strip()
+    # Collapse doubled backslashes immediately before a command name.  A few
+    # adapters escape an already escaped command, so a whole run of two or
+    # more backslashes becomes one.  Collapsing the run in a single pass is
+    # what the old fixed-point loop converged to, without its one-backslash-
+    # per-pass quadratic cost.  Collapse only known command names: a broad
+    # ``\\\\(?=[a-z])`` rule would incorrectly turn a row separator followed
+    # directly by a lower-case matrix value (``a\\\\b``) into a command.
+    text = _LATEX_DOUBLED_COMMAND_RE.sub(r"\\", text)
+    # Escaped punctuation commands (``\\{``, ``\\[`` ...) are also commonly
+    # doubled, whereas a bare ``\\\\`` remains an array row separator.
+    text = _LATEX_DOUBLED_PUNCTUATION_RE.sub(r"\\", text)
 
     # OCR occasionally escapes an ordinary one-letter variable as if it were
     # a TeX command (for example ``\\d_k`` or ``\\x^2``).  Matplotlib then
     # interprets the letter as an accent command and the subscript/superscript
     # is rendered as literal text.  In a math source, a one-letter token
     # immediately followed by ``_``/``^`` is overwhelmingly a variable; strip
-    # the spurious escape.  Apply the doubled form first and repeat so JSON-
-    # escaped input (``\\\\d_k``) is handled as well.  Named commands such as
-    # ``\\hat{a}``/``\\text{...}`` are unaffected because they are not followed
-    # directly by a subscript or superscript marker.
-    previous = None
-    while previous != text:
-        previous = text
-        text = re.sub(r"\\\\(?P<letter>[A-Za-z])(?=[_^])", r"\g<letter>", text)
-        text = re.sub(r"(?<!\\)\\(?P<letter>[A-Za-z])(?=[_^])", r"\g<letter>", text)
+    # the spurious escape, including JSON-escaped runs (``\\\\d_k``), in one
+    # pass.  Named commands such as ``\\hat{a}``/``\\text{...}`` are
+    # unaffected because they are not followed directly by a subscript or
+    # superscript marker.
+    text = _LATEX_ESCAPED_VARIABLE_RE.sub(r"\g<letter>", text)
     # Markdown/OCR escaping can also leave a slash in front of a math
     # operator.  Keep the operator while preserving genuine row separators.
     text = re.sub(r"(?<!\\)\\([_^])", r"\1", text)
@@ -294,11 +335,45 @@ def _formula_source_from_match(match: re.Match) -> str:
     return ""
 
 
+def _strip_suffix_tokens(value: str, tokens: tuple[str, ...]) -> str:
+    """Strip a suffix described by *tokens*, matched right to left.
+
+    Tokens are ``"ws"`` (any whitespace, possibly none), ``"bs+"`` (one or
+    more backslashes), ``"<literal>"`` (case-insensitive) and
+    ``"<literal>?"`` (optional).  Every token is greedy and the tokens
+    alternate with whitespace runs, so the right-to-left scan finds the same
+    leftmost start an end-anchored regex would, in time linear in the suffix.
+    The value is returned unchanged when the suffix is not present.
+    """
+
+    end = len(value)
+    for token in reversed(tokens):
+        if token == "ws":
+            while end and value[end - 1].isspace():
+                end -= 1
+        elif token == "bs+":
+            before = end
+            while end and value[end - 1] == "\\":
+                end -= 1
+            if end == before:
+                return value
+        else:
+            optional = token.endswith("?")
+            literal = token[:-1] if optional else token
+            if end >= len(literal) and re.fullmatch(
+                re.escape(literal), value[end - len(literal) : end], flags=re.IGNORECASE
+            ):
+                end -= len(literal)
+            elif not optional:
+                return value
+    return value[:end]
+
+
 def _shorthand_formula_source(value: str) -> str:
     """Convert an OCR ``arrayll`` line into a canonical display formula."""
 
     raw = str(value or "").strip()
-    command = re.search(r"\\+arrayll\b", raw, flags=re.IGNORECASE)
+    command = re.search(r"(?<!\\)\\+arrayll\b", raw, flags=re.IGNORECASE)
     if command is None:
         return ""
     prefix = raw[: command.start()].strip()
@@ -328,9 +403,13 @@ def _shorthand_formula_source(value: str) -> str:
     # OCR may leave punctuation after the array terminator or omit the
     # terminator entirely.  In both cases the canonical wrapper below closes
     # the environment deterministically.
-    remainder = re.sub(r"\s*\\+\s*right\s*\.?\s*$", "", remainder, flags=re.IGNORECASE)
-    remainder = re.sub(r"\s*\\+\s*array\s*$", "", remainder, flags=re.IGNORECASE)
-    remainder = re.sub(r"\s*\\+\s*end\s*\{array\}\s*$", "", remainder, flags=re.IGNORECASE)
+    # Same as ``re.sub(r"\s*\\+\s*right\s*\.?\s*$", "", ...)`` and the two
+    # siblings below, but matched from the right: as regexes these strip
+    # patterns are retried from every whitespace/backslash position and are
+    # quadratic on long runs.
+    remainder = _strip_suffix_tokens(remainder, ("ws", "bs+", "ws", "right", "ws", ".?", "ws"))
+    remainder = _strip_suffix_tokens(remainder, ("ws", "bs+", "ws", "array", "ws"))
+    remainder = _strip_suffix_tokens(remainder, ("ws", "bs+", "ws", "end", "ws", "{array}", "ws"))
     remainder = remainder.rstrip(" \t.,;:")
     source = f"{prefix} \\begin{{array}}{{ll}} {remainder} \\end{{array}}"
     if tag:
@@ -374,6 +453,40 @@ def _looks_like_formula(source: str, *, display: bool = False) -> bool:
     return False
 
 
+def _iter_environment_matches(value: str):
+    """Yield ``FORMULA_ENV_RE.finditer(value)`` matches in linear time.
+
+    ``FORMULA_ENV_RE`` has a lazy ``.*?`` body, so every unclosed
+    ``\\begin{...}`` makes the regex engine scan to the end of the text, and
+    ``finditer`` does that again for the next one (quadratic).  The match for
+    a ``\\begin{name}`` always ends at the first ``\\end{name}`` (same name,
+    case-insensitive) after it, so look that up from a precomputed index and
+    run the full regex only on the bounded span.
+    """
+
+    ends: dict[str, list[int]] = {}
+    for end in _FORMULA_ENV_END_RE.finditer(value):
+        ends.setdefault(end.group("environment_name").lower(), []).append(end.start())
+    if not ends:
+        return
+    position = 0
+    for begin in _FORMULA_ENV_BEGIN_RE.finditer(value):
+        if begin.start() < position:
+            continue
+        positions = ends.get(begin.group("environment_name").lower())
+        if not positions:
+            continue
+        found = bisect.bisect_left(positions, begin.end())
+        if found == len(positions):
+            continue
+        closing = _FORMULA_ENV_END_RE.match(value, positions[found])
+        match = FORMULA_ENV_RE.match(value, begin.start(), closing.end()) if closing else None
+        if match is None or match.end() != closing.end():  # pragma: no cover - invariant
+            raise AssertionError("environment scanner diverged from FORMULA_ENV_RE")
+        position = match.end()
+        yield match
+
+
 def _iter_formula_matches(text: object):
     """Yield valid, non-overlapping formula matches in source order.
 
@@ -386,33 +499,74 @@ def _iter_formula_matches(text: object):
 
     value = str(text or "")
     candidates: list[re.Match] = []
-    position = 0
-    while position < len(value):
-        match = FORMULA_RE.search(value, position)
-        if match is None:
-            break
-        groups = match.groupdict()
-        source = _formula_source_from_match(match)
-        valid = True
-        if groups.get("display") is not None or groups.get("inline") is not None:
-            delimiter_length = 2 if groups.get("display") is not None else 1
-            closing_start = match.end() - delimiter_length
-            if _is_escaped_delimiter(value, match.start()) or _is_escaped_delimiter(value, closing_start):
-                valid = False
-            elif not _looks_like_formula(source, display=groups.get("display") is not None):
-                valid = False
-        elif groups.get("paren") is not None or groups.get("bracket") is not None:
-            opening_start = match.start()
-            closing_start = match.end() - 2
-            if _is_escaped_delimiter(value, opening_start) or _is_escaped_delimiter(value, closing_start):
-                valid = False
-        if valid:
-            candidates.append(match)
-            position = match.end()
-        else:
-            position = match.start() + 1
+    escaped_cache: dict[int, bool] = {}
 
-    for match in FORMULA_ENV_RE.finditer(value):
+    def escaped(index: int) -> bool:
+        cached = escaped_cache.get(index)
+        if cached is None:
+            cached = escaped_cache[index] = _is_escaped_delimiter(value, index)
+        return cached
+
+    # Equivalent to repeatedly calling ``FORMULA_RE.search(value, position)``
+    # and retrying from ``match.start() + 1`` after a rejected candidate, but
+    # without rescanning.  The regex engine would try every opener and run
+    # each lazy body to the end of the text when no closer exists, and a
+    # rejected candidate makes the next opener rescan the same span; both are
+    # quadratic for input such as ``"\\(" * n``.  Instead, the end of a
+    # candidate is found by binary search over precomputed closer positions.
+    display_closers = [match.start() for match in re.finditer(r"(?=\$\$)", value)]
+    inline_stops = [match.start() for match in re.finditer(r"[$\n]", value)]
+    paren_closers = [match.start() for match in re.finditer(r"\\\)", value)]
+    bracket_closers = [match.start() for match in re.finditer(r"\\\]", value)]
+
+    def first_at_or_after(positions: list[int], index: int) -> int:
+        found = bisect.bisect_left(positions, index)
+        return positions[found] if found < len(positions) else -1
+
+    position = 0
+    for opener in _FORMULA_OPENER_RE.finditer(value):
+        start = opener.start()
+        if start < position:
+            continue
+        # Mirror FORMULA_RE: ``\$\$.+?\$\$`` | ``\$[^$\n]+?\$`` |
+        # ``\\\(.+?\\\)`` | ``\\\[.+?\\\]`` (DOTALL), tried in that order.
+        kind = ""
+        end = -1
+        if value.startswith("$$", start):
+            closer = first_at_or_after(display_closers, start + 3)
+            if closer >= 0:
+                kind, end = "display", closer + 2
+        if not kind and value[start] == "$":
+            stop = first_at_or_after(inline_stops, start + 1)
+            if stop >= start + 2 and value[stop] == "$":
+                kind, end = "inline", stop + 1
+        elif value.startswith("\\(", start):
+            closer = first_at_or_after(paren_closers, start + 3)
+            if closer >= 0:
+                kind, end = "paren", closer + 2
+        elif value.startswith("\\[", start):
+            closer = first_at_or_after(bracket_closers, start + 3)
+            if closer >= 0:
+                kind, end = "bracket", closer + 2
+        if not kind:
+            continue
+
+        delimiter_length = 1 if kind == "inline" else 2
+        closing_start = end - delimiter_length
+        valid = not escaped(start) and not escaped(closing_start)
+        if valid and kind in {"display", "inline"}:
+            source = value[start + delimiter_length : closing_start]
+            valid = _looks_like_formula(source, display=kind == "display")
+        if valid:
+            match = FORMULA_RE.match(value, start, end)
+            if match is None or match.end() != end:  # pragma: no cover - invariant
+                raise AssertionError("formula scanner diverged from FORMULA_RE")
+            candidates.append(match)
+            position = end
+        else:
+            position = start + 1
+
+    for match in _iter_environment_matches(value):
         if _is_escaped_delimiter(value, match.start()):
             continue
         source = _formula_source_from_match(match)
@@ -424,7 +578,9 @@ def _iter_formula_matches(text: object):
         # Require either an explicit terminator, an alignment marker, or a row
         # separator.  This keeps a stray prose/code token named ``arrayll``
         # from turning an entire line into an image.
-        if not re.search(r"\\+\s*(?:array|right)\b|&|\\{2,}|[_^=+\-*/<>]", raw, flags=re.IGNORECASE):
+        if not re.search(
+            r"(?<!\\)\\+\s*(?:array|right)\b|&|\\{2,}|[_^=+\-*/<>]", raw, flags=re.IGNORECASE
+        ):
             continue
         source = _formula_source_from_match(match)
         if source and _looks_like_formula(source, display=True):
@@ -645,9 +801,47 @@ class _HtmlTableParser(HTMLParser):
             self.rows = []
 
 
+def _iter_html_elements(
+    text: str, pattern: re.Pattern, head: re.Pattern, close: re.Pattern
+):
+    """Yield ``pattern.finditer(text)`` for ``<tag\\b[^>]*>.*?</tag...>`` in linear time.
+
+    With a lazy ``.*?`` body the regex engine scans to the end of the text
+    for every unclosed opening tag, and the ``[^>]*`` head does the same when
+    no ``>`` follows; ``finditer`` repeats that for each one (quadratic).
+    Such a match always ends at the first closing tag after the first ``>``
+    following the opening tag, so both are found by binary search over
+    precomputed positions and the regex runs only on the bounded span.
+    """
+
+    greater = [index for index, character in enumerate(text) if character == ">"]
+    closings = [match.start() for match in close.finditer(text)]
+    position = 0
+    for opening in head.finditer(text):
+        start = opening.start()
+        if start < position:
+            continue
+        found = bisect.bisect_left(greater, opening.end())
+        if found == len(greater):
+            break
+        found = bisect.bisect_left(closings, greater[found] + 1)
+        if found == len(closings):
+            break
+        closing = close.match(text, closings[found])
+        match = pattern.match(text, start, closing.end()) if closing else None
+        if match is None or match.end() != closing.end():  # pragma: no cover - invariant
+            raise AssertionError("HTML element scanner diverged from its regex")
+        position = match.end()
+        yield match
+
+
+def _iter_html_tables(text: str):
+    return _iter_html_elements(text, HTML_TABLE_RE, _HTML_TABLE_HEAD_RE, _HTML_TABLE_CLOSE_RE)
+
+
 def extract_html_table_specs(markdown: str) -> list[HtmlTableSpec]:
     parser = _HtmlTableParser()
-    for match in HTML_TABLE_RE.finditer(_without_fenced_code(normalize_markdown(markdown))):
+    for match in _iter_html_tables(_without_fenced_code(normalize_markdown(markdown))):
         parser.feed(match.group(0))
     return parser.tables
 
@@ -700,9 +894,16 @@ def _prepare_html_table_markers(markdown: str) -> tuple[str, list[HtmlTableSpec]
     tables: list[HtmlTableSpec] = []
     markdown = normalize_markdown(markdown)
     code_ranges = _fenced_code_ranges(markdown)
+    code_starts = [start for start, _end in code_ranges]
+
+    def in_code(index: int) -> bool:
+        # Ranges are sorted and disjoint; only the last one starting at or
+        # before ``index`` can contain it.
+        found = bisect.bisect_right(code_starts, index) - 1
+        return found >= 0 and index < code_ranges[found][1]
 
     def replace(match: re.Match) -> str:
-        if any(start <= match.start() < end for start, end in code_ranges):
+        if in_code(match.start()):
             return match.group(0)
         parsed = extract_html_table_specs(match.group(0))
         if not parsed:
@@ -711,12 +912,24 @@ def _prepare_html_table_markers(markdown: str) -> tuple[str, list[HtmlTableSpec]
         tables.extend(parsed)
         # A table's HTML caption is part of the recognized content, although it
         # is not a cell. Keep it as a paragraph before replacing the grid.
-        captions = re.findall(r"<caption\b[^>]*>(.*?)</caption\s*>", match.group(0), re.I | re.S)
+        captions = [
+            caption.group(1)
+            for caption in _iter_html_elements(
+                match.group(0), HTML_CAPTION_RE, _HTML_CAPTION_HEAD_RE, _HTML_CAPTION_CLOSE_RE
+            )
+        ]
         caption_text = "\n\n".join(_plain_markdown_preserving_formulas(value) for value in captions)
         prefix = f"\n\n{caption_text}\n\n" if caption_text else "\n"
         return prefix + f"__PANDOCR_HTML_TABLE_{index}__\n"
 
-    return HTML_TABLE_RE.sub(replace, markdown), tables
+    pieces: list[str] = []
+    last = 0
+    for match in _iter_html_tables(markdown):
+        pieces.append(markdown[last : match.start()])
+        pieces.append(replace(match))
+        last = match.end()
+    pieces.append(markdown[last:])
+    return "".join(pieces), tables
 
 
 def _inline_token_content(match: re.Match) -> str:
@@ -746,11 +959,48 @@ def _plain_markdown_preserving_formulas(value: object) -> str:
     return "".join(pieces).strip()
 
 
+def _sub_bracketed(pattern: re.Pattern, opener: str, text: str) -> str:
+    """Linear-time ``pattern.sub(lambda m: m.group(1), text)`` for Markdown links/images.
+
+    Both patterns start with ``opener`` followed by ``[^\\]]*``/``[^\\]]+``
+    and ``\\]``, so whether a match exists at an opener depends only on the
+    text after the *first* ``]`` following it: every opener before that
+    ``]`` has the same fate as the leftmost one.  ``re.sub`` does not know
+    this and rescans the whole segment from each opener, which is quadratic
+    for input such as ``"[" * n``.  Here a failed opener skips the entire
+    segment, and the scan stops once no ``]`` or ``)`` is left to close a
+    candidate.
+    """
+
+    pieces: list[str] = []
+    last = 0
+    position = 0
+    final_paren = text.rfind(")")
+    while True:
+        start = text.find(opener, position)
+        if start < 0:
+            break
+        match = pattern.match(text, start)
+        if match is not None:
+            pieces.append(text[last:start])
+            pieces.append(match.group(1))
+            last = position = match.end()
+            continue
+        closing = text.find("]", start + len(opener))
+        if closing < 0 or closing > final_paren:
+            break
+        position = closing + 1
+    if not pieces:
+        return text
+    pieces.append(text[last:])
+    return "".join(pieces)
+
+
 def plain_markdown_text(value: object) -> str:
     text = str(value or "")
     text = re.sub(r"<br\s*/?>", "\n", text, flags=re.IGNORECASE)
-    text = MARKDOWN_IMAGE_RE.sub(lambda match: match.group(1), text)
-    text = MARKDOWN_LINK_RE.sub(lambda match: match.group(1), text)
+    text = _sub_bracketed(MARKDOWN_IMAGE_RE, "![", text)
+    text = _sub_bracketed(MARKDOWN_LINK_RE, "[", text)
     text = INLINE_TOKEN_RE.sub(_inline_token_content, text)
     text = HTML_TAG_RE.sub("", text)
     text = html.unescape(text)

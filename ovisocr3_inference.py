@@ -36,7 +36,7 @@ def infer(parser, backend, images, prompt, *, max_tokens, min_pixels, max_pixels
             output = parser.model.generate(**inputs, max_new_tokens=max_tokens, do_sample=False, use_cache=True)
         if output.shape[-1] - length >= max_tokens:
             raise HTTPException(502, 'OvisOCR3 task generation reached the output limit')
-        return re.sub(r'\n*<think>\s*</think>\n*', '\n\n', parser.processor.decode(output[0][length:], skip_special_tokens=True)).strip()
+        return re.sub(r'(?:(?<!\n)\n+)?<think>\s*</think>\n*', '\n\n', parser.processor.decode(output[0][length:], skip_special_tokens=True)).strip()
     if backend == 'mlx':
         from mlx_vlm import generate
         from mlx_vlm.prompt_utils import apply_chat_template
@@ -47,5 +47,5 @@ def infer(parser, backend, images, prompt, *, max_tokens, min_pixels, max_pixels
                           enable_thinking=False, skip_special_tokens=True, verbose=False)
         if output.finish_reason not in {'stop', 'eos'}:
             raise HTTPException(502, 'OvisOCR3 task output is incomplete: ' + str(output.finish_reason))
-        return re.sub(r'\n*<think>\s*</think>\n*', '\n\n', output.text).strip()
+        return re.sub(r'(?:(?<!\n)\n+)?<think>\s*</think>\n*', '\n\n', output.text).strip()
     raise HTTPException(422, 'Unsupported OvisOCR3 backend')

@@ -179,10 +179,36 @@ def decode_result(task, text, options=None):
         raise HTTPException(502, 'Invalid OvisOCR3 ' + task + ' result: ' + str(exc)) from exc
 
 
+def _replace_elements(content, opening, closing, render):
+    """Same as ``re.sub(opening + '(.*?)' + closing, render, content, flags=re.S)`` for literal tags.
+
+    The lazy regex scans to the end of the text for every unclosed opening tag
+    (quadratic on generated output such as ``'<caption>' * n``).  The match for
+    an opening tag always ends at the first closing tag after it, and once a
+    closing tag is missing no later opening tag can match either.
+    """
+    pieces = []
+    last = position = 0
+    while True:
+        start = content.find(opening, position)
+        if start < 0:
+            break
+        end = content.find(closing, start + len(opening))
+        if end < 0:
+            break
+        pieces.append(content[last:start])
+        pieces.append(render(content[start + len(opening):end]))
+        last = position = end + len(closing)
+    if not pieces:
+        return content
+    pieces.append(content[last:])
+    return ''.join(pieces)
+
+
 def caption_markdown(content):
     """Keep descriptions and Mermaid source visible without executing generated markup."""
-    content = re.sub(r'<caption>(.*?)</caption>', lambda m: '\n\n' + m[1].strip() + '\n\n', content, flags=re.S)
-    return re.sub(r'<mermaid>(.*?)</mermaid>', lambda m: '\n\n```mermaid\n' + m[1].strip() + '\n```\n', content, flags=re.S)
+    content = _replace_elements(content, '<caption>', '</caption>', lambda body: '\n\n' + body.strip() + '\n\n')
+    return _replace_elements(content, '<mermaid>', '</mermaid>', lambda body: '\n\n```mermaid\n' + body.strip() + '\n```\n')
 
 
 def document_content(label, content):

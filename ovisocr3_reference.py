@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import bisect
 import copy
 import html
 import io
@@ -38,7 +39,60 @@ from pathlib import Path
 from typing import Callable, Mapping, NamedTuple
 
 NEGATIVE = "No cross-page table exists between these pages."
-TABLE = re.compile(r"<table\b[^>]*>.*?</table\s*>", re.I | re.S)
+class _LinearTablePattern:
+    """``re.compile(r"<table\\b[^>]*>.*?</table\\s*>", re.I | re.S)`` without quadratic scans.
+
+    With the lazy body, the regex engine scans to the end of the text from
+    every unclosed ``<table`` (and from every ``<table`` with no ``>``), so
+    ``search``/``finditer``/``sub`` are quadratic on generated output such as
+    ``"<table>" * n``.  A match always ends at the first closing tag after the
+    first ``>`` that follows its ``<table``; this wrapper finds both by binary
+    search and runs the regex only on that bounded span.  Results are
+    identical to the plain pattern.
+    """
+
+    pattern = re.compile(r"<table\b[^>]*>.*?</table\s*>", re.I | re.S)
+    _head = re.compile(r"<table\b", re.I)
+    _close = re.compile(r"</table\s*>", re.I)
+
+    def finditer(self, text: str):
+        greater = [index for index, character in enumerate(text) if character == ">"]
+        closings = [match.start() for match in self._close.finditer(text)]
+        position = 0
+        for opening in self._head.finditer(text):
+            if opening.start() < position:
+                continue
+            found = bisect.bisect_left(greater, opening.end())
+            if found == len(greater):
+                return
+            found = bisect.bisect_left(closings, greater[found] + 1)
+            if found == len(closings):
+                return
+            closing = self._close.match(text, closings[found])
+            match = self.pattern.match(text, opening.start(), closing.end())
+            if match is None or match.end() != closing.end():  # pragma: no cover - invariant
+                raise AssertionError("table scanner diverged from its regex")
+            position = match.end()
+            yield match
+
+    def search(self, text: str):
+        return next(self.finditer(text), None)
+
+    def fullmatch(self, text: str):
+        return self.pattern.fullmatch(text)
+
+    def sub(self, repl, text: str) -> str:
+        pieces: list[str] = []
+        last = 0
+        for match in self.finditer(text):
+            pieces.append(text[last : match.start()])
+            pieces.append(repl(match) if callable(repl) else match.expand(repl))
+            last = match.end()
+        pieces.append(text[last:])
+        return "".join(pieces)
+
+
+TABLE = _LinearTablePattern()
 IMAGE_REF = re.compile(
     r"(?<![\w/])(?:page_(\d+)/)?images/bbox_(\d+)_(\d+)_(\d+)_(\d+)\.jpg"
 )

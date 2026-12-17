@@ -208,7 +208,13 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="Unlimited-OCR-2 Adapter", version="0.1.0", lifespan=lifespan)
 
-DET_BLOCK_RE = re.compile(r"<\|det\|>\s*([A-Za-z_][\w-]*)\s*(\[[^\]]*\])?\s*<\|/det\|>(?:\s*<LEVEL(\d+)>)?")
+# ``\s*(?:(\[...\])\s*)?`` rather than ``\s*(\[...\])?\s*``: with the box
+# absent, two adjacent ``\s*`` split the same whitespace run in quadratically
+# many ways before failing.  The box cannot contain ``<``, so a scan from one
+# ``<|det|>`` never runs past the next tag (that made ``"<|det|>a[" * n``
+# quadratic as well).
+DET_BLOCK_RE = re.compile(r"<\|det\|>\s*([A-Za-z_][\w-]*)\s*(?:(\[[^\]<]*\])\s*)?<\|/det\|>(?:\s*<LEVEL(\d+)>)?")
+_PARTIAL_BLOCK_HEADER_RE = re.compile(r"<BLOCK>\s*[A-Za-z_][\w-]*(?:<LEVEL\d+>)?\s*\[")
 WORD_RE = re.compile(r"[A-Za-z][A-Za-z-]+|\d+")
 ANCHOR_WORD_RE = re.compile(r"[A-Za-z0-9]+")
 COMMON_BIBLIOGRAPHY_GRAMS = {
@@ -1244,14 +1250,22 @@ def normalize_newlines(text: str) -> str:
 def normalize_layout_syntax(text: str) -> str:
     """Normalize the released tokenizer's BLOCK/FORK layout into det spans."""
     text = re.sub(
-        r"<BLOCK>\s*([A-Za-z_][\w-]*)\s*(?:<LEVEL(\d+)>)?\s*(\[[^\]\n]+\])\s*(?:<LEVEL(\d+)>)?\s*(?:<(?:FORK|CHILD)>)?",
+        r"<BLOCK>\s*([A-Za-z_][\w-]*)\s*(?:<LEVEL(\d+)>\s*)?(\[[^\]\n<]+\])\s*(?:<LEVEL(\d+)>)?\s*(?:<(?:FORK|CHILD)>)?",
         lambda match: f"<|det|>{match.group(1)}{match.group(3)}<|/det|>" +
         (f"<LEVEL{match.group(2) or match.group(4)}>" if match.group(2) or match.group(4) else ""),
         text,
     )
     # A streaming header is not document prose. Wait for its closing bracket
     # instead of leaking coordinates into the preview as tokens arrive.
-    text = re.sub(r"<BLOCK>\s*[A-Za-z_][\w-]*(?:<LEVEL\d+>)?\s*\[[^\]\n]*$", "", text)
+    # Equivalent to ``re.sub(r"<BLOCK>\s*[A-Za-z_][\w-]*(?:<LEVEL\d+>)?\s*\[[^\]\n]*$", "", text)``
+    # without retrying the trailing scan from every header (quadratic): the
+    # header must open the final ``]``/newline-free stretch of the text.
+    tail_end = len(text) - 1 if text.endswith("\n") else len(text)
+    barrier = max(text.rfind("]", 0, tail_end), text.rfind("\n", 0, tail_end))
+    for header in _PARTIAL_BLOCK_HEADER_RE.finditer(text):
+        if header.end() > barrier:
+            text = text[: header.start()] + text[tail_end:]
+            break
     return re.sub(r"<(?:BLOCK|FORK|CHILD)>", "", text)
 
 

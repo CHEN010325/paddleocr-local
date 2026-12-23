@@ -2,6 +2,7 @@ import importlib.metadata
 import importlib.util
 import io
 import runpy
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -103,7 +104,9 @@ class CheckMlxRuntimeTests(unittest.TestCase):
         module_globals = {"check_runtime": lambda: "unused"}
         with patch("importlib.metadata.version", return_value="0"), patch(
             "importlib.import_module"
-        ), patch.object(Path, "read_text", return_value=""), redirect_stdout(output):
+        ), patch.object(Path, "read_text", return_value=""), patch.object(
+            sys, "argv", [str(SCRIPT_PATH)]
+        ), redirect_stdout(output):
             runpy.run_path(str(SCRIPT_PATH), run_name="__main__", init_globals=module_globals)
         self.assertIn("MLX runtime check passed", output.getvalue())
 
@@ -121,6 +124,41 @@ class CheckMlxRuntimeTests(unittest.TestCase):
         ):
             with self.assertRaises(SystemExit):
                 CHECK_MLX_RUNTIME.check_runtime()
+
+
+    def test_cli_rejects_incomplete_model_option(self):
+        with patch.object(sys, "argv", [str(SCRIPT_PATH), "--model"]), self.assertRaises(SystemExit) as error:
+            runpy.run_path(str(SCRIPT_PATH), run_name="__main__")
+        self.assertEqual(error.exception.code, 2)
+
+
+def test_checks_actual_installed_profiles_and_nested_pins(monkeypatch):
+    import pytest
+    check = CHECK_MLX_RUNTIME
+    monkeypatch.setenv("PANDOCR_MACOS_BACKEND", "mlx")
+    monkeypatch.setenv("PADDLEPADDLE_VERSION", "3.3.0")
+    for profile, expected in {
+        "paddleocr-vl-1.8": {"paddlex": "3.8.0", "paddleocr": "3.8.0", "mlx-vlm": "0.6.5",
+                             "paddlepaddle": "3.3.0", "sentencepiece": "0.2.2"},
+        "pp-ocrv6": {"paddlex": "3.8.0", "paddlepaddle": "3.3.0"},
+        "ovisocr2": {"playwright": "1.58.0", "mlx-vlm": "0.6.7"},
+        "unlimited-ocr": {"addict": "2.4.0", "transformers": "5.27.1", "requests": "2.34.2"},
+        "hpd-parsing": {"timm": "1.0.32", "einops": "0.8.2"},
+    }.items():
+        pins, imports = check.model_requirements(profile)
+        assert expected.items() <= pins.items()
+        assert ("mlx_vlm.server" in imports) == (profile == "paddleocr-vl-1.8")
+        assert ("sentencepiece.sentencepiece_model_pb2" in imports) == (profile in ("pp-ocrv6", "paddleocr-vl-1.8"))
+        with patch.object(check.importlib.metadata, "version", side_effect=pins.get), \
+                patch.object(check.importlib, "import_module") as load:
+            check.main(profile)
+            assert {call.args[0] for call in load.call_args_list} == set(imports)
+        with patch.object(check.importlib.metadata, "version", return_value="stale"), pytest.raises(SystemExit):
+            check.check_runtime(profile)
+    monkeypatch.setenv("PANDOCR_MACOS_BACKEND", "native")
+    assert "mlx-vlm" not in check.model_requirements("paddleocr-vl-1.8")[0]
+    with pytest.raises(SystemExit):
+        check.model_requirements("unknown")
 
 
 if __name__ == "__main__":

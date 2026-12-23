@@ -672,7 +672,9 @@
                   "fileType": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": "integer",
+                        "maximum": 1.0,
+                        "minimum": 0.0
                       },
                       {
                         "type": "null"
@@ -695,6 +697,42 @@
                       }
                     ],
                     "title": "Uselayoutdeform"
+                  },
+                  "restructurePages": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Restructurepages",
+                    "description": "Apply PaddleOCR-VL 1.8 document post-processing within this PDF request."
+                  },
+                  "mergeTables": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Mergetables",
+                    "description": "Merge tables across pages when restructurePages is enabled."
+                  },
+                  "relevelTitles": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Releveltitles",
+                    "description": "Infer heading levels when restructurePages is enabled."
                   },
                   "useDocUnwarping": {
                     "type": "boolean",
@@ -908,7 +946,9 @@
                   "fileType": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": "integer",
+                        "maximum": 1.0,
+                        "minimum": 0.0
                       },
                       {
                         "type": "null"
@@ -931,6 +971,42 @@
                       }
                     ],
                     "title": "Uselayoutdeform"
+                  },
+                  "restructurePages": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Restructurepages",
+                    "description": "Apply PaddleOCR-VL 1.8 document post-processing within this PDF request."
+                  },
+                  "mergeTables": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Mergetables",
+                    "description": "Merge tables across pages when restructurePages is enabled."
+                  },
+                  "relevelTitles": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Releveltitles",
+                    "description": "Infer heading levels when restructurePages is enabled."
                   },
                   "useDocUnwarping": {
                     "type": "boolean",

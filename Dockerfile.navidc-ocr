@@ -32,7 +32,7 @@ RUN python3 -m venv /opt/venv && \
       numpy==2.2.6 \
       opencv-python-headless==4.12.0.88 \
       'pypdfium2>=4.30,<5' \
-      'pypdf>=6.21.4,<7' \
+      pypdf==7.4.2 \
       'requests>=2.32,<3' \
       'aiohttp>=3.13,<4' \
       'httpx-retries>=0.4,<1' \
@@ -58,10 +58,11 @@ RUN python3 -m venv /opt/venv && \
       vllm==0.11.0 \
       xformers==0.0.32.post1 && \
     pip install --no-cache-dir --no-deps \
-      https://github.com/caipeng328/NaviDC-OCR/archive/737e185c7b74288091cd4395ea80c14b1f71422b.tar.gz
+      'https://github.com/caipeng328/TeleOCR/archive/737e185c7b74288091cd4395ea80c14b1f71422b.tar.gz#sha256=50f926e41d29221162ed7cd70fafabf1499bd58cee4569f05dda6055c781bb5f'
 
 WORKDIR /app
 COPY navidc_ocr_adapter.py /app/navidc_ocr_adapter.py
+COPY ocr_pages.py /app/ocr_pages.py
 
 ENTRYPOINT []
 CMD ["uvicorn", "navidc_ocr_adapter:app", "--host", "0.0.0.0", "--port", "8080"]

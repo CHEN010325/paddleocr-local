@@ -10,10 +10,10 @@ import re
 from html.parser import HTMLParser
 from typing import Any
 
-import fitz
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from PIL import Image
+from ocr_pages import input_file_type, page_count as pdf_page_count, render_pages
 
 
 logging.basicConfig(level=os.getenv("HPD_PARSING_LOG_LEVEL", "INFO"))
@@ -25,6 +25,7 @@ BACKEND_NAME = os.getenv("HPD_PARSING_BACKEND", "vllm")
 MAX_TOKENS = int(os.getenv("HPD_PARSING_MAX_TOKENS", "8000"))
 PDF_DPI = int(os.getenv("HPD_PARSING_PDF_DPI", "200"))
 MAX_PAGES = int(os.getenv("HPD_PARSING_MAX_PAGES_PER_REQUEST", "50"))
+MAX_RENDER_PIXELS = max(1, int(os.getenv("HPD_PARSING_MAX_RENDER_PIXELS", "60000000")))
 MAX_CONCURRENCY = max(1, int(os.getenv("HPD_PARSING_MAX_CONCURRENCY", "1")))
 REQUEST_TIMEOUT = float(os.getenv("HPD_PARSING_REQUEST_TIMEOUT", "1200"))
 PROMPT = "document parsing with fork."
@@ -85,6 +86,8 @@ app = FastAPI(title="HPD-Parsing Adapter", docs_url=None, redoc_url=None)
 
 
 def decode_input(payload: dict[str, Any]) -> tuple[bytes, int]:
+    if not isinstance(payload, dict):
+        raise HTTPException(422, "Expected an OCR request object")
     encoded = payload.get("file") or payload.get("image")
     if not isinstance(encoded, str) or not encoded.strip():
         raise HTTPException(status_code=400, detail="Missing base64 file input")
@@ -94,23 +97,14 @@ def decode_input(payload: dict[str, Any]) -> tuple[bytes, int]:
         raw = base64.b64decode(encoded, validate=True)
     except Exception as error:
         raise HTTPException(status_code=400, detail="Invalid base64 file input") from error
-    file_type = payload.get("fileType")
+    file_type = input_file_type(payload.get("fileType"))
     if file_type is None:
         file_type = 0 if raw.startswith(b"%PDF-") else 1
-    return raw, int(file_type)
+    return raw, file_type
 
 
 def input_page_count(raw: bytes, file_type: int) -> int:
-    if file_type == 0:
-        try:
-            with fitz.open(stream=raw, filetype="pdf") as document:
-                page_count = len(document)
-        except Exception as error:
-            raise HTTPException(status_code=400, detail="Unsupported PDF input") from error
-        if page_count > MAX_PAGES:
-            raise HTTPException(status_code=400, detail=f"PDF has more than {MAX_PAGES} pages")
-        return page_count
-    return 1
+    return pdf_page_count(raw, MAX_PAGES) if file_type == 0 else 1
 
 
 def load_pages(
@@ -120,28 +114,16 @@ def load_pages(
     page_limit: int | None = None,
 ) -> list[Image.Image]:
     if file_type == 0:
-        scale = PDF_DPI / 72.0
-        try:
-            document = fitz.open(stream=raw, filetype="pdf")
-        except Exception as error:
-            raise HTTPException(status_code=400, detail="Unsupported PDF input") from error
-        with document:
-            if len(document) > MAX_PAGES:
-                raise HTTPException(status_code=400, detail=f"PDF has more than {MAX_PAGES} pages")
-            stop_page = len(document) if page_limit is None else min(len(document), start_page + page_limit)
-            return [
-                Image.open(io.BytesIO(document[index].get_pixmap(
-                    matrix=fitz.Matrix(scale, scale), alpha=False,
-                ).tobytes("png"))).convert("RGB")
-                for index in range(max(0, start_page), stop_page)
-            ]
+        return render_pages(raw, dpi=PDF_DPI, max_pages=MAX_PAGES, max_pixels=MAX_RENDER_PIXELS,
+                            start=start_page, limit=page_limit, batch_pixels=MAX_RENDER_PIXELS)
     if start_page > 0:
         return []
     try:
-        image = Image.open(io.BytesIO(raw))
-        image.seek(0)
-        return [image.convert("RGB")]
-    except Exception as error:
+        with Image.open(io.BytesIO(raw)) as image:
+            if image.width * image.height > MAX_RENDER_PIXELS:
+                raise HTTPException(413, "Image exceeds the HPD-Parsing pixel limit")
+            return [image.convert("RGB")]
+    except (OSError, ValueError, Image.DecompressionBombError) as error:
         raise HTTPException(status_code=400, detail="Unsupported image input") from error
 
 
@@ -227,31 +209,38 @@ def assign_parent_groups(parent_cells: list[dict[str, Any]], subgroup_widths: li
     if not parent_cells or not subgroup_widths:
         return [""] * len(subgroup_widths)
 
-    best: tuple[int, list[str]] | None = None
+    # Use dynamic programming to avoid enumerating every header partition.
+    groups = len(subgroup_widths)
+    costs = {groups: 0}
+    ends = {}
+    for index in reversed(range(len(parent_cells))):
+        target = int(parent_cells[index]["colspan"])
+        following = len(parent_cells) - index - 1
+        current = {}
+        for start in range(groups + 1):
+            if groups - start <= following:
+                if start in costs:
+                    current[start] = costs[start] + abs(target)
+                    ends[index, start] = start
+                continue
+            width = 0
+            for end in range(start + 1, groups - following + 1):
+                width += subgroup_widths[end - 1]
+                if end not in costs:
+                    continue
+                value = abs(target - width) + costs[end]
+                if start not in current or value < current[start]:
+                    current[start] = value
+                    ends[index, start] = end
+        costs = current
 
-    def search(parent_index: int, subgroup_index: int, cost: int, names: list[str]) -> None:
-        nonlocal best
-        if parent_index == len(parent_cells):
-            if subgroup_index == len(subgroup_widths) and (best is None or cost < best[0]):
-                best = (cost, names)
-            return
-        parents_left = len(parent_cells) - parent_index - 1
-        groups_left = len(subgroup_widths) - subgroup_index
-        minimum = 1 if groups_left >= parents_left + 1 else 0
-        maximum = groups_left - min(parents_left, groups_left)
-        for count in range(minimum, maximum + 1):
-            width = sum(subgroup_widths[subgroup_index:subgroup_index + count])
-            target = int(parent_cells[parent_index]["colspan"])
-            parent_name = str(parent_cells[parent_index].get("text") or "").strip()
-            search(
-                parent_index + 1,
-                subgroup_index + count,
-                cost + abs(target - width),
-                names + [parent_name] * count,
-            )
-
-    search(0, 0, 0, [])
-    return best[1] if best else [""] * len(subgroup_widths)
+    names = []
+    start = 0
+    for index, cell in enumerate(parent_cells):
+        end = ends[index, start]
+        names.extend([str(cell.get("text") or "").strip()] * (end - start))
+        start = end
+    return names
 
 
 def html_table_to_gfm(table_html: str) -> str:
@@ -273,6 +262,11 @@ def html_table_to_gfm(table_html: str) -> str:
                 column += 1
             rowspan = int(cell["rowspan"])
             colspan = int(cell["colspan"])
+            # Return the source HTML for non-rectangular or implausibly large
+            # OCR tables rather than expanding a guessed span into a dense grid.
+            end_column = column + colspan
+            if row_index + rowspan > max_row or end_column > 256 or end_column * max_row > 65_536:
+                return table_html.strip()
             text = str(cell.get("text") or "")
             for target_row in range(row_index, row_index + rowspan):
                 for target_column in range(column, column + colspan):
@@ -354,7 +348,7 @@ def html_table_to_gfm(table_html: str) -> str:
             subgroup_widths = [len(leaf_names)] * len(subgroup_names)
             parent_names = assign_parent_groups(parent_cells, subgroup_widths)
             repaired = header[:identifier_count]
-            for parent, subgroup in zip(parent_names, subgroup_names):
+            for parent, subgroup in zip(parent_names, subgroup_names, strict=True):
                 repaired.extend(f"{parent} / {subgroup} / {leaf}" for leaf in leaf_names)
             if len(repaired) == max_column:
                 header = repaired
@@ -395,7 +389,7 @@ def html_table_to_gfm(table_html: str) -> str:
             parent_names = assign_parent_groups(parent_cells, subgroup_widths)
 
             repaired = header[:identifier_count]
-            for subgroup_index, (subgroup, width) in enumerate(zip(subgroup_names, subgroup_widths)):
+            for subgroup_index, (subgroup, width) in enumerate(zip(subgroup_names, subgroup_widths, strict=True)):
                 parent = parent_names[subgroup_index] if subgroup_index < len(parent_names) else ""
                 for metric_index in range(width):
                     leaf = leaf_names[metric_index % metric_period]
@@ -626,6 +620,8 @@ def _is_pure_arith_line(line: str) -> bool:
     text = line.strip()
     if not text or r"\(" in text or r"\[" in text or "$" in text or "<" in text:
         return False
+    if re.fullmatch(r"\d{4}[-/]\d{1,2}[-/]\d{1,2}", text):
+        return False
     if not _ARITH_ALLOWED.match(text) or not _ARITH_HASOP.search(text):
         return False
     return all(word.lower() in _KNOWN_FUNCS for word in re.findall(r"[A-Za-z]{2,}", text))
@@ -654,7 +650,7 @@ def clean_block_text(text: str) -> str:
         return ""
     if text.startswith("<table>") and not text.endswith("</table>"):
         text += "</table>"
-    if text.startswith(r"\[") and not text.endswith("\n" + r"\]"):
+    if text.startswith(r"\[") and not text.endswith(r"\]"):
         text += "\n\\]"
     if "\\[\n" in text and "\\\\" not in text:
         text = text.replace("\\[\n", r"\(").replace("\n\\]", r"\)")
@@ -696,8 +692,11 @@ def parse_blocks(raw_text: str) -> list[dict[str, Any]]:
         block_type = header.group(1) if header else (fallback.group(1) if fallback else "unknown")
         bbox = None
         if header:
-            values = [float(value) for value in re.split(r"[,\s]+", header.group(2).strip()) if value]
-            if len(values) == 4:
+            try:
+                values = [float(value) for value in re.split(r"[,\s]+", header.group(2).strip()) if value]
+            except ValueError:
+                values = []
+            if len(values) == 4 and all(math.isfinite(value) for value in values):
                 bbox = [int(value) if value.is_integer() else value for value in values]
         text = ""
         # Chart/seal normally have no child text. Preserve any text the model
@@ -735,10 +734,15 @@ async def parse_page(client: httpx.AsyncClient, image: Image.Image, semaphore: a
     if response.status_code != 200:
         raise HTTPException(status_code=response.status_code, detail=f"HPD-Parsing server error: {response.text}")
     try:
-        raw_text = response.json()["choices"][0]["message"]["content"]
+        choice = response.json()["choices"][0]
+        raw_text = choice["message"]["content"]
     except Exception as error:
         raise HTTPException(status_code=502, detail="Unexpected response from HPD-Parsing server") from error
-    blocks = parse_blocks(str(raw_text))
+    if choice.get("finish_reason") == "length":
+        raise HTTPException(502, "HPD-Parsing response was truncated. Increase the output token limit.")
+    if not isinstance(raw_text, str):
+        raise HTTPException(502, "HPD-Parsing returned invalid text")
+    blocks = parse_blocks(raw_text)
     markdown = blocks_to_official_markdown(blocks) or str(raw_text).strip()
     return markdown, blocks, str(raw_text)
 
@@ -751,7 +755,9 @@ def build_response(
     markdown_pages: list[str] = []
     results: list[dict[str, Any]] = []
     all_images: dict[str, str] = {}
-    for local_index, (image, parsed_page) in enumerate(zip(pages, parsed)):
+    if len(parsed) != len(pages):
+        raise HTTPException(502, "HPD-Parsing returned the wrong page count")
+    for local_index, (image, parsed_page) in enumerate(zip(pages, parsed, strict=True)):
         markdown, blocks = parsed_page[:2]
         index = page_offset + local_index
         document_title_pending = index == 0
@@ -830,7 +836,10 @@ async def health() -> dict[str, Any]:
 
 @app.post("/ocr")
 async def ocr(request: Request) -> dict[str, Any]:
-    payload = await request.json()
+    try:
+        payload = await request.json()
+    except ValueError as exc:
+        raise HTTPException(400, "Invalid JSON payload") from exc
     raw, file_type = decode_input(payload)
     page_count = await asyncio.to_thread(input_page_count, raw, file_type)
     if page_count < 1:
@@ -841,12 +850,25 @@ async def ocr(request: Request) -> dict[str, Any]:
     all_images: dict[str, str] = {}
     layout_results: list[dict[str, Any]] = []
     async with httpx.AsyncClient(timeout=timeout) as client:
-        for page_offset in range(0, page_count, MAX_CONCURRENCY):
+        page_offset = 0
+        while page_offset < page_count:
             pages = await asyncio.to_thread(
                 load_pages, raw, file_type, page_offset, MAX_CONCURRENCY,
             )
-            parsed = await asyncio.gather(*(parse_page(client, page, semaphore) for page in pages))
-            chunk = build_response(pages, parsed, page_offset=page_offset)
+            if not pages:
+                raise HTTPException(400, "No pages were produced")
+            try:
+                parsed = await asyncio.gather(
+                    *(parse_page(client, page, semaphore) for page in pages), return_exceptions=True
+                )
+                for result in parsed:
+                    if isinstance(result, BaseException):
+                        raise result
+                chunk = build_response(pages, parsed, page_offset=page_offset)
+            finally:
+                for page in pages:
+                    page.close()
+            page_offset += len(pages)
             if chunk["markdown"]:
                 markdown_chunks.append(chunk["markdown"])
             all_images.update(chunk["images"])

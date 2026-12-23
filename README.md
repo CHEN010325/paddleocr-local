@@ -6,6 +6,8 @@ Windows 一键部署与 Linux/Docker 默认显示六个模型，按需部署和�
 
 [English](README.en.md) · [快速开始](QUICKSTART.md) · [CLI](CLI.md) · [硬件兼容表](docs/compatibility.md) · [路线图](ROADMAP.md) · [参与贡献](CONTRIBUTING.md)
 
+默认文档解析使用 [PaddleOCR-VL 1.8](https://www.paddleocr.ai/main/version3.x/algorithm/PaddleOCR-VL/PaddleOCR-VL-1.8.html)，识别模型为 `PaddleOCR-VL-1.8-0.9B`，版面模型为 `PP-DocLayoutV4`。托管模式兼容旧 ID `paddleocr-vl-1.6`。多页 PDF 可在解析设置中启用“批内跨页表格与标题整理”。升级、实测范围和待解决的依赖告警见[项目审查报告](docs/project-review-2026-12-23.md)。
+
 ![CI](https://github.com/CHEN010325/paddleocr-local/actions/workflows/ci.yml/badge.svg)
 ![License](https://img.shields.io/github/license/CHEN010325/paddleocr-local)
 ![Release](https://img.shields.io/github/v/release/CHEN010325/paddleocr-local?include_prereleases)

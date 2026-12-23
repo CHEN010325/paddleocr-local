@@ -259,3 +259,94 @@ def test_parse_to_upstream_adapter_end_to_end(monkeypatch):
         with pytest.raises(HTTPException) as error:
             asyncio.run(server.acquire_ocr_slot("vision", "not ready"))
         assert error.value.status_code == 409
+
+def test_unified_keeps_merged_document_and_structured_provenance():
+    data = {
+        "markdown": "merged table", "originalMarkdown": "source",
+        "enhancement": {"status": "complete", "crossPageTables": [{"pages": [1, 2]}]},
+        "layoutParsingResults": [{"markdown": {"text": "part one"}}, {"markdown": {"text": "part two"}}],
+        "unexpectedDebugData": "not part of an OCR result",
+    }
+    with transport(lambda request: httpx.Response(200, json=data)):
+        result = asyncio.run(engines.recognize(config(protocol="unified"), pdf(), 0, {}))
+    assert result["markdown"] == "merged table"
+    assert result["originalMarkdown"] == "source"
+    assert result["enhancement"] == data["enhancement"]
+    assert "unexpectedDebugData" not in result
+
+
+def test_pages_with_different_images_at_the_same_path_do_not_overwrite_each_other():
+    pages = [{"markdown": {"text": f"img.png on page {n}\n![figure](img.png)\n<img src='img.png'>",
+                           "images": {"img.png": value}}} for n, value in enumerate(["red", "blue"], 1)]
+    for result in [engines.document_result(pages),
+                   server.parse_pipeline_response({"result": {"layoutParsingResults": pages}}, "B")]:
+        assert len(result["images"]) == 2
+        for index, page in enumerate(result["layoutParsingResults"], 1):
+            text = page["markdown"]["text"]
+            path, = page["markdown"]["images"]
+            assert result["images"][path] == ("red" if index == 1 else "blue")
+            assert f"![figure]({path})" in text and f"src='{path}'" in text
+            assert f"img.png on page {index}" in text
+            assert text in result["markdown"]
+    assert "img.png" in pages[1]["markdown"]["images"]
+
+
+@pytest.mark.parametrize("separator", ["\n\n", "\n\n---\n\n"])
+def test_unified_document_preserves_page_assets_when_the_upstream_index_is_lossy(separator):
+    text = """![diagram](plot.png) <img data-src="preview.png" src='plot.png'>"""
+    data = {
+        "layoutParsingResults": [
+            {"markdown": {"text": text, "images": {"plot.png": colour}}} for colour in ("red", "blue")
+        ],
+        "markdown": separator.join([text, text]),
+        "images": {"plot.png": "blue", "extra.png": "green"},
+    }
+    with transport(lambda request: httpx.Response(200, json=data)):
+        result = asyncio.run(engines.recognize(config(protocol="unified"), pdf(), 0, {}))
+    assert result["images"]["extra.png"] == "green"
+    page_texts = result["markdown"].split(separator)
+    for i, colour in enumerate(("red", "blue")):
+        page = result["layoutParsingResults"][i]["markdown"]
+        key, = page["images"]
+        assert result["images"][key] == colour
+        assert page_texts[i] == page["text"] == text.replace("plot.png", key)
+
+
+@pytest.mark.parametrize("payload", [
+    {"layoutParsingResults": [{"markdown":{"text":"usable"}}], "markdown":{"unexpected":True}},
+    {"layoutParsingResults": [{"markdown":{"text":"ok"}}, {"markdown":None}]},
+])
+def test_unified_rejects_invalid_document_shapes(payload):
+    with transport(lambda request: httpx.Response(200, json=payload)):
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(engines.recognize(config(protocol="unified"), png(), 1, {}))
+    assert exc.value.status_code == 502
+
+
+def test_openai_max_pixels_allows_exact_raster_size():
+    # A 72 point square rasterised at 72 DPI is exactly 72 x 72 pixels.
+    with transport(lambda request: httpx.Response(200, json={"choices":[{"message":{"content":"ok"}}]})):
+        result=asyncio.run(engines.recognize(config(pdfDpi=72,maxPixels=72*72),pdf(1),0,{}))
+    assert result["layoutParsingResults"][0]["width"] == 72
+
+
+
+@pytest.mark.parametrize("protocol", ["paddle", "unified"])
+def test_external_document_api_enforces_limit_before_upload_and_rejects_missing_pages(protocol):
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        result = {"layoutParsingResults": [{"markdown": {"text": "only one page"}}]}
+        return httpx.Response(200, json={"result": result} if protocol == "paddle" else result)
+
+    with transport(handle):
+        engine = config(protocol=protocol, maxPages=2)
+        with pytest.raises(HTTPException) as oversized:
+            asyncio.run(engines.recognize(engine, pdf(3), 0, {}))
+        assert oversized.value.status_code == 413
+        assert requests == []
+        with pytest.raises(HTTPException) as missing:
+            asyncio.run(engines.recognize(engine, pdf(2), 0, {}))
+        assert missing.value.status_code == 502
+        assert len(requests) == 1

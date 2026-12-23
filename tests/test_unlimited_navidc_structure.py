@@ -117,3 +117,13 @@ def test_unlimited_caption_and_visual_body_keep_emitted_markdown_structure():
     raw = '<PAGE><BLOCK>image[1,2,900,100]<FORK>' + body
     rendered = unlimited.build_adapter_response(raw, 1, 1, {}, [png()])['markdown']
     assert '\n\n' + body in rendered
+
+
+def test_plain_markdown_literal_tags_match_the_stream_and_page_text():
+    document = "<PAGE>XML: <CHILD>node</CHILD><PAGE>Literal <FORK> marker"
+    result = unlimited.build_adapter_response(document, 2, 0, {})
+    preview, _ = unlimited.render_streaming_markdown(document)
+    assert result["markdown"] == preview == "XML: <CHILD>node</CHILD>\n\nLiteral <FORK> marker"
+    assert [page["markdown"]["text"] for page in result["layoutParsingResults"]] == [
+        "XML: <CHILD>node</CHILD>", "Literal <FORK> marker",
+    ]

@@ -2,7 +2,7 @@
 
 无需 NVIDIA 显卡、CUDA 或 NVIDIA Container Toolkit。CPU 入口使用 PP-OCRv6
 文字识别，支持图片和 PDF、任务历史以及现有导出；不等同于 VL 模型的表格结构、
-公式和复杂版面理解。Office 输入需要另行配置 Office 转换服务。
+公式和复杂版面理解。Office 输入可以叠加独立转换服务。
 
 ## Docker（Windows / Linux x86-64）
 
@@ -25,6 +25,25 @@ docker compose -f docker-compose.cpu.yml down
 `down` 保留模型和任务卷。每批 1 页开始测试，大尺寸图片和预处理会增加耗时。
 建议先用小文档测量速度与内存，再决定批量大小。
 
+### 可选的 Office 输入
+
+在项目根目录使用下面两个 Compose 文件。第二个文件仅引入内部 LibreOffice 服务，转换器不向宿主机发布端口。已有独立转换服务时，也可直接为基础部署设置 `PANDOCR_OFFICE_CONVERTER_URL`。
+
+```sh
+docker compose -f docker-compose.cpu.yml -f docker-compose.cpu-office.yml up -d --build --wait --wait-timeout 1200
+python scripts/smoke-cpu.py --office
+python -m scripts.ocr_smoke --model pp-ocrv6
+docker compose -f docker-compose.cpu.yml -f docker-compose.cpu-office.yml down
+```
+
+验证客户端需要 `requirements.txt`。它会生成图片、双页 PDF 和仅末页有内容的 11 页 PDF，逐个检查页数、末页金额及脚注。`--office` 会额外并发转换两份同名、内容不同的 DOCX，并核对可编辑公式中的数字是否保留。修改端口后使用 `--url http://127.0.0.1:8001`，启用认证后用环境变量 `PANDOCR_API_TOKEN` 提供凭据。
+
+容器默认导出可编辑的 Word 公式，独立 Python 入口默认导出图片。可为 Web 服务指定 `PANDOCR_DOCX_FORMULA_MODE=native` 或 `image`。自行安装 LibreOffice 时请一并安装 Math 组件。缺少该组件时，Writer 有可能成功输出仅保留公式编号的 PDF。
+
+第二条验证命令检查中英混排、发票金额和双页表格各页的关键字。它可以在没有系统中文字体的环境中生成测试图。
+
+Web、OCR 和转换器均使用只读根文件系统，禁用附加权限，通过 `/tmp` 提供临时写入空间。保留 `/app/data` 的任务卷和 `/root/.paddlex` 的模型缓存卷。仅 Office 转换器使用 UID 10001，Web 与 OCR 沿用原有卷的用户。已在 Linux x86-64 容器中分别用空卷和已有校对记录的卷验证。验收细节见[审查报告](project-review-2026-12-23.md)。
+
 ## 独立 Python 环境
 
 使用 Python 3.12，在独立虚拟环境安装模型服务，避免影响其他项目：
@@ -34,7 +53,8 @@ python -m venv .venv-cpu
 # Windows: .venv-cpu\Scripts\activate
 # Linux: source .venv-cpu/bin/activate
 python -m pip install paddlepaddle==3.3.0 -i https://www.paddlepaddle.org.cn/packages/stable/cpu/
-python -m pip install "paddlex[ocr,serving]==3.7.1"
+python -m pip install -r requirements-paddle-serving.txt
+python -m pip check
 paddlex --serve --pipeline pipeline_config_ocr_cpu.yaml --device cpu --host 127.0.0.1 --port 8082
 ```
 
@@ -53,4 +73,25 @@ CPU 专用配置显式使用 `run_mode: paddle`，避开 Paddle 3.3.0 的 oneDNN
 算子转换故障。不要只设 `FLAGS_use_mkldnn=0`：推理引擎配置仍可能启用 oneDNN。
 背景见 [Paddle 上游问题 #77340](https://github.com/PaddlePaddle/Paddle/issues/77340)。
 
-发布验证范围和结果见 [Issue 验收记录](issue-validation.md)。
+### 在 CPU 上验证 PaddleOCR-VL 1.8
+
+下列步骤适合小样本兼容性检查。模型首次启动和可选的文档后处理都可能下载权重，整份 PDF 的处理时间明显长于 PP-OCRv6。在上面安装了 PaddlePaddle 3.3.0 的独立模型环境内执行，端口 `8081` 可按需修改。
+
+```sh
+python -m pip install "paddleocr[doc-parser]==3.8.0" -r requirements-paddle-serving.txt
+python -m pip check
+paddlex --serve --pipeline PaddleOCR-VL-1.8 --device cpu --host 127.0.0.1 --port 8081
+```
+
+在另一个已安装 `requirements.txt` 的终端启动 Web 服务。
+
+```powershell
+$env:PANDOCR_MODEL_CONTROL = 'none'
+$env:PANDOCR_MODEL_CATALOG = 'paddleocr-vl-1.8'
+$env:PADDLE_SERVICE_URL = 'http://127.0.0.1:8081/layout-parsing'
+python server.py
+```
+
+等待模型端口的 `/health` 就绪，再用 Web 环境执行 `python scripts/smoke-cpu.py --model paddleocr-vl-1.8`。除了前面的三个样例，还会开启批内跨页整理，核对双页表格的 7 行、3 列和全部 21 个单元格，并确认原始页的 `Alpha` 与 `Zeta` 各自留在正确页。默认 CPU Compose 仍只启动 PP-OCRv6。
+
+详见[项目审查报告](project-review-2026-12-23.md)和[历史验收记录](issue-validation.md)。

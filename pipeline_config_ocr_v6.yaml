@@ -42,3 +42,9 @@ SubModules:
     model_dir: null
     batch_size: 6
     score_thresh: 0.0
+
+# Web requests are windowed by the gateway. PaddleX otherwise returns just
+# ten pages with HTTP 200 to clients using the serving endpoint directly.
+Serving:
+  extra:
+    max_num_input_imgs: null

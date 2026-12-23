@@ -10,6 +10,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+from fastapi import HTTPException
 from PIL import Image
 
 import unlimited_ocr_adapter as adapter
@@ -60,6 +62,52 @@ def test_transformers_multi_page_retains_input_page_order():
     assert args["max_new_tokens"] == adapter.MAX_TOKENS
     assert len(args["image_files"]) == 2
     assert config['output_tokens'] == 6
+
+
+def test_official_multi_page_context_exhaustion_is_not_a_success():
+    # infer_multi drops finish_reason and exposes only the token count. The
+    # context can fill up well before max_new_tokens with a long prompt.
+    model = SimpleNamespace(
+        _uocr_generate=MagicMock(),
+        infer=MagicMock(return_value={
+            "text": "<PAGE>A<PAGE>partial", "token_ids": [1, 2, 3], "finish_reason": "length",
+        }),
+        infer_multi=MagicMock(return_value=("<PAGE>A<PAGE>partial", 3)),
+    )
+    with patch.object(adapter, "cleanup_torch_accelerator_cache"):
+        text, config = adapter.run_transformers_inference_sync(None, model, [page(), page()], 0)
+    with pytest.raises(HTTPException) as failure:
+        adapter.build_adapter_response(text, 2, 0, config)
+    assert failure.value.status_code == 502
+    args = model.infer.call_args.kwargs
+    assert args["return_dict"] is True and args["crop_mode"] is False
+    assert len(args["image_file"]) == 2
+    assert args["max_new_tokens"] == adapter.MAX_TOKENS
+
+
+def test_ocr2_preserves_native_mask_on_non_cuda_device():
+    class Mask:
+        def __init__(self, name):
+            self.name = name
+
+        def __getitem__(self, index):
+            return Mask(f"{self.name}[{index}]")
+
+        def unsqueeze(self, axis):
+            return Mask(f"{self.name} expanded {axis}")
+
+        def cuda(self):
+            raise AssertionError("CUDA must not be initialized for an MPS input")
+
+    model = SimpleNamespace(model=MagicMock(), _uocr_generate=MagicMock())
+    with patch.object(adapter, "MODEL_REVISION", adapter.DEFAULT_MODEL_REVISIONS["baidu/Unlimited-OCR-2"]):
+        adapter.configure_ocr2_inputs(model, "mps", "fp32")
+    prefill = model.model.register_forward_pre_hook.call_args.args[0]
+    mask = Mask("mask")
+    _, inputs = prefill(model.model, (), {"images": [(MagicMock(), MagicMock(), None)], "images_seq_mask": mask})
+    # Exact indexing path in the pinned custom model.
+    assert inputs["images_seq_mask"][0].unsqueeze(-1).cuda().name == "mask[0] expanded -1"
+    assert type(mask) is Mask
 
 
 def test_page_markers_override_coordinate_heuristics_and_stay_out_of_markdown():
@@ -125,7 +173,7 @@ def test_request_failure_does_not_poison_loaded_model_health():
 
 def test_ocr2_does_not_reuse_first_generation_dependency_images():
     import server
-    assert server.docker_image_name_for('unlimited-ocr-api') == 'pandocr-unlimited-ocr2-transformers:latest'
+    assert server.docker_image_name_for('unlimited-ocr-api') == 'pandocr-unlimited-ocr2-transformers:hf5.27.1'
     assert server.docker_image_name_for('unlimited-ocr-sglang') == 'pandocr-unlimited-ocr2-sglang:latest'
 
 
@@ -143,7 +191,7 @@ def test_first_generation_container_is_stopped_and_recreated_without_removing_vo
     ), patch.object(server, 'assert_containers_stopped_twice', AsyncMock()) as verified, patch.object(
         server, 'docker_api_request', side_effect=request
     ):
-        asyncio.run(server.docker_create_container('unlimited-ocr-api', {'Image': 'pandocr-unlimited-ocr2-transformers:latest'}))
+        asyncio.run(server.docker_create_container('unlimited-ocr-api', {'Image': 'pandocr-unlimited-ocr2-transformers:hf5.27.1'}))
     verified.assert_awaited_once()
     assert calls == [
         ('stop', 'unlimited-ocr-api', 'stop'),
@@ -163,7 +211,11 @@ def test_switching_backend_on_running_ocr1_uses_full_migration_and_release_gate(
 
 def test_generation_probe_recognizes_old_and_current_container_images():
     import server
-    for image, expected in [('pandocr-unlimited-ocr-transformers:latest', True), ('pandocr-unlimited-ocr2-transformers:latest', False)]:
+    for image, expected in [
+        ('pandocr-unlimited-ocr-transformers:latest', True),
+        ('pandocr-unlimited-ocr2-transformers:latest', True),
+        ('pandocr-unlimited-ocr2-transformers:hf5.27.1', False),
+    ]:
         with patch.object(server, 'unlimited_ocr_runtime_backend', 'transformers'), patch.object(
             server, 'inspect_container', AsyncMock(return_value={'exists': True, 'image': image})
         ):
@@ -445,3 +497,149 @@ def test_cancelled_stream_keeps_gpu_lock_inside_anyio_cancel_scope():
             assert finished.is_set()
             assert not adapter.TRANSFORMERS_INFERENCE_LOCK.locked()
     asyncio.run(scenario())
+
+@pytest.mark.parametrize("failure", ["", "import", "weights", "incomplete"])
+def test_pinned_ocr2_transformers5_preserves_rotary_buffers_and_restores_imports(monkeypatch, failure):
+    """V5 meta loading used to discard OCR-2's page positions and decode junk."""
+    revision = adapter.DEFAULT_MODEL_REVISIONS["baidu/Unlimited-OCR-2"]
+    monkeypatch.setattr(adapter, "MODEL_REVISION", revision)
+    monkeypatch.setattr(adapter, "MODEL_NAME", "baidu/Unlimited-OCR-2")
+    utils = SimpleNamespace()
+    if failure == "weights":
+        utils.is_torch_fx_available = bool
+    original_utils = vars(utils).copy()
+
+    class Device:
+        def __init__(self, kind):
+            self.type = kind
+
+    class ConfigBase:
+        def __init__(self, **kw):
+            self.positions = kw["max_position_embeddings"]
+
+        @classmethod
+        def from_pretrained(cls, repo, *, revision):
+            assert repo == adapter.MODEL_NAME and revision == adapter.MODEL_REVISION
+            return cls(max_position_embeddings=131072)
+
+    class GeneratedConfig(ConfigBase):
+        def __init__(self, **kw):
+            raise AssertionError("Generated config dropped the parent initializer")
+
+    def yarn(cfg, device):
+        assert device == "cpu"
+        if cfg == "unrelated":
+            return 4
+        return cfg.rope_parameters["rope_theta"] / cfg.rope_parameters["factor"]
+
+    functions = {"yarn": yarn}
+
+    class Model:
+        config_class = GeneratedConfig
+
+        @classmethod
+        def get_init_context(cls, *args, **kwargs):
+            return ["dtype", Device("meta"), Device("cpu")]
+
+        @classmethod
+        def from_pretrained(cls, repo, *, revision, config, dtype, use_safetensors, **kwargs):
+            assert config.positions == 131072
+            assert dtype == "fp16" and use_safetensors
+            assert repo == adapter.MODEL_NAME and revision == adapter.MODEL_REVISION
+            assert [getattr(c, "type", c) for c in cls.get_init_context()] == ["no_init", "dtype", "cpu"]
+            rope = SimpleNamespace(rope_theta=10000, rope_scaling={"factor": 4},
+                                   head_dim=128, hidden_size=128, max_position_embeddings=131072,
+                                   num_attention_heads=1)
+            assert functions["yarn"](rope, "cpu") == 2500
+            assert functions["yarn"]("unrelated", "cpu") == 4
+            value = cls()
+            value._move_missing_keys_from_meta_to_device({"embed"} if failure == "incomplete" else set())
+            if failure == "weights":
+                raise RuntimeError("malformed weights")
+            return value
+
+    def resolve(symbol, repo, *, revision):
+        assert symbol == "modeling_unlimitedocr.UnlimitedOCRForCausalLM"
+        assert repo == adapter.MODEL_NAME and revision == adapter.MODEL_REVISION
+        assert callable(utils.is_torch_fx_available)
+        if failure == "import":
+            raise RuntimeError("import failed")
+        return Model
+
+    tokenizer = MagicMock(return_value="tokenizer")
+    hf = SimpleNamespace(
+        __version__="5.27.1",
+        AutoTokenizer=SimpleNamespace(from_pretrained=tokenizer),
+        initialization=SimpleNamespace(no_init_weights=lambda: "no_init"),
+    )
+    for name, module in {
+        "transformers": hf,
+        "transformers.utils": SimpleNamespace(import_utils=utils),
+        "transformers.modeling_rope_utils": SimpleNamespace(ROPE_INIT_FUNCTIONS=functions),
+        "transformers.dynamic_module_utils": SimpleNamespace(get_class_from_dynamic_module=resolve),
+        "torch": SimpleNamespace(device=Device),
+    }.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    if failure:
+        with pytest.raises(RuntimeError, match={"import": "import failed", "weights": "malformed weights",
+                                                "incomplete": "missing"}[failure]):
+            adapter.load_ocr2_transformers("fp16")
+    else:
+        tok, model = adapter.load_ocr2_transformers("fp16")
+        assert tok == "tokenizer" and isinstance(model, Model)
+        assert tokenizer.call_args.kwargs["revision"] == revision
+        assert tokenizer.call_args.kwargs["config"].positions == 131072
+    assert vars(utils) == original_utils
+    assert functions == {"yarn": yarn}
+
+
+def test_custom_ocr_model_does_not_use_the_official_v5_shim(monkeypatch):
+    hf = SimpleNamespace(
+        __version__="5.27.1",
+        AutoTokenizer=SimpleNamespace(from_pretrained=MagicMock(return_value="tokenizer")),
+        AutoModel=SimpleNamespace(from_pretrained=MagicMock(return_value="model")),
+    )
+    monkeypatch.setitem(sys.modules, "transformers", hf)
+    monkeypatch.setattr(adapter, "MODEL_REVISION", "custom")
+    assert adapter.load_ocr2_transformers("float32") == ("tokenizer", "model")
+    assert hf.AutoModel.from_pretrained.call_args.kwargs["revision"] == "custom"
+
+def test_structured_document_keeps_page_markdown_images_and_raw_text_local():
+    first = "<PAGE><BLOCK>title<LEVEL1>[20,20,800,80]<FORK>Inventory\n<BLOCK>table[20,80,800,950]<FORK>Alpha"
+    second = "<PAGE><BLOCK>append_table[20,80,800,700]<FORK>Gamma\n<BLOCK>image[100,750,990,990]"
+    with patch.object(adapter, "crop_block_image", wraps=adapter.crop_block_image) as crop:
+        result = adapter.build_adapter_response(first + second, 2, 0, {}, [page(), page()])
+    one, two = result['layoutParsingResults']
+    assert one['markdown'] == {"text": "# Inventory\n\nAlpha", "images": {}}
+    assert one['metadata']['rawMarkdown'] == first and two['metadata']['rawMarkdown'] == second
+    assert two['markdown']['text'].startswith("Gamma\n\n![image](ocr_images/unlimited_p2_")
+    assert two['markdown']['images'] == result['images'] and len(result['images']) == 1
+    assert result['markdown'] == one['markdown']['text'] + "\n\n" + two['markdown']['text']
+    assert crop.call_count == 1
+
+
+def test_structured_and_plain_pages_never_swallow_an_adjacent_page():
+    raw = ("<PAGE><BLOCK>text[1,2,3,4]<FORK>First<PAGE>Second<PAGE>"
+           "<PAGE><BLOCK>title[2,3,5,6]<FORK>Last")
+    result = adapter.build_adapter_response(raw, 4, 0, {})
+    pages = result["layoutParsingResults"]
+    assert [p["markdown"]["text"] for p in pages] == ["First", "Second", "", "# Last"]
+    assert pages[0]['parsing_res_list'][0]['block_content'] == 'First'
+    assert pages[2]['parsing_res_list'] == []
+    assert result["markdown"] == "First\n\nSecond\n\n# Last"
+    assert "".join(p["metadata"]["rawMarkdown"] for p in pages) == raw
+
+
+def test_legacy_inferred_page_markdown_preserves_source_order_without_duplicating_raw_document():
+    raw = "<|det|>text [10,800,100,960]<|/det|>One<|det|>text [10,10,100,50]<|/det|>Two"
+    pages = adapter.build_adapter_response(raw, 2, 0, {})["layoutParsingResults"]
+    assert [p['markdown']['text'] for p in pages] == ['One', 'Two']
+    assert pages[0]['metadata']['rawMarkdown'] == raw
+    assert 'rawMarkdown' not in pages[1]['metadata']
+
+
+def test_unlimited_long_pdf_metadata_scales_with_output_length():
+    raw = "".join(f"<PAGE><BLOCK>text[1,2,3,4]<FORK>Page {n}" for n in range(50))
+    pages = adapter.build_adapter_response(raw, 50, 0, {})['layoutParsingResults']
+    assert sum(len(p['metadata']['rawMarkdown']) for p in pages) == len(raw)
+    assert [p['markdown']['text'] for p in pages] == [f"Page {n}" for n in range(50)]

@@ -131,7 +131,7 @@ NVIDIA 用户继续使用下面的 Docker 流程。
 .\windows-one-click.bat -Model navidc-ocr
 ```
 
-HPD-Parsing 官方运行时要求 NVIDIA GPU、Linux x86-64 容器和支持 CUDA 12.8+ 的驱动；Apple Silicon 一键脚本暂不提供该模型。
+HPD-Parsing 官方 vLLM 运行时要求 NVIDIA GPU、Linux x86-64 容器和支持 CUDA 12.8+ 的驱动。Apple Silicon 可用 `./macos-one-click.command --model hpd-parsing` 试用独立的 Transformers/MPS 适配，当前仍需真机验收。
 默认部署会自动把 vLLM 显存预算控制在约 6.5 GiB，建议至少使用 8 GiB 显卡；如需手动调整，可设置 `HPD_PARSING_GPU_MEMORY_TARGET_MIB`，或用 `HPD_PARSING_GPU_MEMORY_UTILIZATION` 覆盖自动比例。
 NaviDC-OCR 默认使用官方 NaviOCRClient 的 `vllm-async-engine` 后端；如需切换为兼容的 Transformers 路径，可在 `env.txt` / `env.docker` 中设置 `NAVIDC_OCR_BACKEND=transformers`（两种路径都要求 NVIDIA GPU）。
 
@@ -156,8 +156,9 @@ WebUI 会在模型启动前通过一个短生命周期的 `nvidia-smi` 容器读
 
 | 模型 | 项目预检下限 | 低显存建议 |
 | --- | ---: | --- |
-| PaddleOCR-VL 1.8 | 11264 MiB（12 GB 级别） | `PANDOCR_VLLM_MIN_REQUIRED_MIB=6656`、`PANDOCR_VLLM_RESERVE_MIB=512`、并发 1 |
+| PaddleOCR-VL 1.8 | 11264 MiB（12 GB 级别） | 先保留默认并发 1、`PANDOCR_VLLM_RESERVE_MIB=6144`，缩小每批页数 |
 | PP-OCRv6 | 4096 MiB | `PANDOCR_MAX_CONCURRENT_OCR=1` |
+| Unlimited-OCR-2 | 自动入口要求 sm80+、11264 MiB | 12 GB 使用 Transformers，见[硬件档位](docs/unlimited-ocr.md) |
 | OvisOCR3 | 7680 MiB | `OVISOCR2_KV_CACHE_MEMORY_MB=256`、`OVISOCR2_MAX_TOKENS=4096` |
 | HPD-Parsing | 7680 MiB | `HPD_PARSING_GPU_MEMORY_TARGET_MIB=6144`、`HPD_PARSING_MAX_MODEL_LEN=8192`、`HPD_PARSING_MAX_TOKENS=4096` |
 | NaviDC-OCR | 7680 MiB | 默认 `NAVIDC_OCR_BACKEND=vllm-async-engine`；可设 `NAVIDC_OCR_MAX_TOKENS=2048`、`NAVIDC_OCR_MAX_RENDER_PIXELS=40000000` |
@@ -209,12 +210,13 @@ curl http://localhost:8081/health
 - `navidc-ocr-api`
 - `pandocr-web`
 
-`/api/models` 应返回 `paddleocr-vl-1.8`、`pp-ocrv6`、`ovisocr2`、`hpd-parsing` 和 `navidc-ocr`；未部署模型会显示为待部署。`/api/model-runtime` 应返回当前活跃模型和每个模型的真实运行状态。
+默认 GPU 部署的 `/api/models` 包含 `paddleocr-vl-1.8`、`pp-ocrv6`、`unlimited-ocr`、`ovisocr2`、`hpd-parsing` 和 `navidc-ocr`。未部署模型会显示为待部署。`/api/model-runtime` 返回当前活跃模型和每个模型的运行状态。
 
 模型健康检查端口：
 
 - PaddleOCR-VL: http://localhost:8081/health
 - PP-OCRv6: http://localhost:8082/health
+- Unlimited-OCR-2: http://localhost:8083/health
 - OvisOCR3: http://localhost:8084/health
 - HPD-Parsing: http://localhost:8085/health
 - NaviDC-OCR: http://localhost:8086/health

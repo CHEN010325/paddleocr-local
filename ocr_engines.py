@@ -17,6 +17,8 @@ from fastapi import HTTPException
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from ocr_assets import rewrite_image_references
+
 
 class EngineConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -42,7 +44,7 @@ class EngineConfig(BaseModel):
             parsed = urlsplit(value)
             # Accessing port validates malformed and out-of-range ports now,
             # instead of crashing the first recognition request.
-            parsed.port
+            _ = parsed.port
             if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password or parsed.fragment:
                 raise ValueError("Service URLs must be HTTP(S), without credentials or fragments")
         if self.protocol == "openai" and not self.model.strip():
@@ -88,17 +90,35 @@ def load_engine_settings(path: str) -> EngineSettings | None:
     return EngineSettings.model_validate(json.loads(Path(path).read_text(encoding="utf-8-sig")))
 
 
-def document_result(pages: list[dict]) -> dict:
-    images = {}
-    for page in pages:
+def document_result(pages: list[dict], image_prefix: str = "", *, document_images=None) -> dict:
+    """Keep page text, embedded image references and document assets consistent."""
+    if not isinstance(pages, list) or not pages:
+        raise HTTPException(502, "OCR service returned no document pages")
+    images = dict(document_images or {})
+    normalized = []
+    for index, page in enumerate(pages, 1):
         if not isinstance(page, dict) or not isinstance(page.get("markdown"), dict) or not isinstance(page["markdown"].get("text"), str):
             raise HTTPException(502, "OCR service returned an invalid document page")
-        page_images = page["markdown"].get("images", {})
+        markdown = page["markdown"]
+        page_images = markdown.get("images", {})
         if not isinstance(page_images, dict):
             raise HTTPException(502, "OCR service returned invalid page images")
-        images.update(page_images)
-    return {"markdown": "\n\n".join(page["markdown"]["text"] for page in pages),
-            "images": images, "layoutParsingResults": pages}
+        names = {}
+        for source, payload in page_images.items():
+            target = f"{image_prefix}_{source}" if image_prefix else source
+            if target in images and images[target] != payload:
+                target = f"page_{index}/{target}"
+                while target in images and images[target] != payload:
+                    target = f"page_{index}/{target}"
+            images[target] = payload
+            names[source] = target
+        if any(src != dst for src, dst in names.items()):
+            markdown = {**markdown, "text": rewrite_image_references(markdown["text"], names),
+                        "images": {names[src]: data for src, data in page_images.items()}}
+            page = {**page, "markdown": markdown}
+        normalized.append(page)
+    return {"markdown": "\n\n".join(page["markdown"]["text"] for page in normalized),
+            "images": images, "layoutParsingResults": normalized}
 
 
 async def post_json(client, config, payload):
@@ -121,7 +141,12 @@ async def post_json(client, config, payload):
 
 
 async def document_adapter(client, config, content, file_type, options):
-    payload = {**options, "file": base64.b64encode(content).decode(), "fileType": file_type}
+    from ocr_pages import page_count
+
+    expected = (await asyncio.to_thread(page_count, content, config.maxPages, limit_status=413)
+                if file_type == 0 else 1)
+    encoded = await asyncio.to_thread(base64.b64encode, content)
+    payload = {**options, "file": encoded.decode(), "fileType": file_type}
     payload.pop("image", None)
     payload.pop("modelId", None)
     if config.protocol == "unified":
@@ -131,44 +156,56 @@ async def document_adapter(client, config, content, file_type, options):
     data = await post_json(client, config, payload)
     result = data.get("result", {}) if config.protocol == "paddle" else data
     pages = result.get("layoutParsingResults") if isinstance(result, dict) else None
-    if not isinstance(pages, list) or not pages:
-        raise HTTPException(502, "OCR service returned no document pages")
-    normalized = document_result(pages)
+    images = data.get("images", {}) if config.protocol == "unified" else {}
+    if not isinstance(images, dict):
+        raise HTTPException(502, "OCR service returned invalid document images")
+    normalized = document_result(pages, document_images=images)
+    if len(pages) != expected:
+        raise HTTPException(502, f"OCR service returned {len(pages)} pages, expected {expected}")
     if config.protocol == "unified":
-        images = data.get("images", {})
-        if not isinstance(images, dict):
-            raise HTTPException(502, "OCR service returned invalid document images")
-        normalized["images"].update(images)
+        # An upstream merge can deliberately differ from the per-page text.
+        for key, kind in (("markdown", str), ("originalMarkdown", str), ("originalImages", dict),
+                          ("enhancement", dict), ("task", str), ("sourceOrder", dict)):
+            if key in data:
+                if not isinstance(data[key], kind):
+                    raise HTTPException(502, f"OCR service returned invalid {key}")
+                normalized[key] = data[key]
+        # If upstream just concatenated its pages, use the same separators
+        # with the renamed references. Never regenerate a genuine merged table.
+        mapped = normalized["layoutParsingResults"]
+        if "markdown" in data and any(a is not b for a, b in zip(pages, mapped, strict=True)):
+            for separator in ("\n\n", "\n\n---\n\n"):
+                if data["markdown"] == separator.join(p["markdown"]["text"] for p in pages):
+                    normalized["markdown"] = separator.join(p["markdown"]["text"] for p in mapped)
+                    break
     return normalized
 
 
 def image_pages(content, file_type, config):
     """Render lazily, limiting page count and pixels before allocating pixmaps."""
     if file_type == 0:
-        import fitz
-        try:
-            document = fitz.open(stream=content, filetype="pdf")
-        except Exception as exc:
-            raise HTTPException(400, "Invalid PDF") from exc
-        with document:
-            if document.needs_pass or not len(document):
-                raise HTTPException(400, "PDF is encrypted or empty")
-            if len(document) > config.maxPages:
-                raise HTTPException(413, "PDF exceeds engine maxPages; reduce the batch size")
-            scale = config.pdfDpi / 72
-            for page in document:
-                if (int(page.rect.width * scale) + 1) * (int(page.rect.height * scale) + 1) > config.maxPixels:
-                    raise HTTPException(413, "PDF page exceeds engine maxPixels")
-                pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
-                yield pix.tobytes("png"), pix.width, pix.height
+        from ocr_pages import page_count, render_pages
+        count = page_count(content, config.maxPages, limit_status=413)
+        for index in range(count):
+            page, = render_pages(content, dpi=config.pdfDpi, max_pages=config.maxPages, max_pixels=config.maxPixels,
+                                 start=index, limit=1, limit_status=413)
+            try:
+                output = io.BytesIO()
+                page.save(output, format="PNG")
+                size = page.size
+            finally:
+                page.close()
+            yield output.getvalue(), *size
     else:
         try:
             with Image.open(io.BytesIO(content)) as source:
                 if source.width * source.height > config.maxPixels:
                     raise HTTPException(413, "Image exceeds engine maxPixels")
                 output = io.BytesIO()
-                source.convert("RGB").save(output, format="PNG")
-                yield output.getvalue(), source.width, source.height
+                with source.convert("RGB") as converted:
+                    converted.save(output, format="PNG")
+                size = source.size
+            yield output.getvalue(), *size
         except HTTPException:
             raise
         except Exception as exc:

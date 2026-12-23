@@ -7,6 +7,7 @@ cd "$ROOT_DIR"
 
 # shellcheck source=scripts/macos-python.sh
 source "$ROOT_DIR/scripts/macos-python.sh"
+source "$ROOT_DIR/scripts/macos-web.sh"
 
 REQUESTED_MODEL="${PANDOCR_MODEL:-}"
 while [[ $# -gt 0 ]]; do
@@ -142,10 +143,6 @@ PANDOCR_OPEN_BROWSER="${PANDOCR_OPEN_BROWSER:-1}"
 PANDOCR_ONE_CLICK_FORCE_SETUP="${PANDOCR_ONE_CLICK_FORCE_SETUP:-0}"
 PANDOCR_MACOS_CONTROLLER_PORT="${PANDOCR_MACOS_CONTROLLER_PORT:-8001}"
 CONTROLLER_TOKEN_FILE="$ROOT_DIR/run/macos-controller.token"
-if [[ -z "${PANDOCR_MODEL_CONTROLLER_TOKEN:-}" && -f "$CONTROLLER_TOKEN_FILE" ]]; then
-  PANDOCR_MODEL_CONTROLLER_TOKEN="$(cat "$CONTROLLER_TOKEN_FILE")"
-fi
-PANDOCR_MODEL_CONTROLLER_TOKEN="${PANDOCR_MODEL_CONTROLLER_TOKEN:-$(python3 -c 'import secrets; print(secrets.token_hex(32))')}"
 
 WEB_URL="http://${PANDOCR_HOST}:${PANDOCR_PORT}"
 
@@ -157,6 +154,7 @@ fail_with_logs() {
   local exit_code=$?
   printf "\nPaddleOCR Local macOS one-click deployment failed.\n"
   printf "Useful logs:\n"
+  printf "  logs/macos-controller.log\n"
   printf "  logs/pandocr-web.log\n"
   printf "  logs/paddlex.log\n"
   printf "  logs/mlx-vlm.log\n"
@@ -211,76 +209,19 @@ ensure_python_available() {
   exit 1
 }
 
-ovisocr2_env_ready() {
-  [[ -x "$OVISOCR2_MACOS_VENV/bin/python" ]] || return 1
-
-  "$OVISOCR2_MACOS_VENV/bin/python" - <<'PY' >/dev/null 2>&1
-import importlib.util
-import sys
-
-required = ["accelerate", "fastapi", "fitz", "mlx_vlm", "multipart", "PIL", "torch", "transformers", "uvicorn", "playwright", "bs4", "markdown_it"]
-missing = [name for name in required if importlib.util.find_spec(name) is None]
-sys.exit(1 if missing or sys.version_info[:2] not in {(3, 12), (3, 13)} else 0)
-PY
+model_env_ready() {
+  local venv="$1"
+  [[ -x "$venv/bin/python" ]] || return 1
+  PANDOCR_MACOS_BACKEND="$PANDOCR_MACOS_BACKEND" \
+    "$venv/bin/python" scripts/check-mlx-runtime.py --model "$ACTIVE_MODEL" >/dev/null 2>&1
 }
 
 macos_env_ready() {
-  [[ -f "$VENV_DIR/bin/activate" ]] || return 1
-  # shellcheck disable=SC1090
-  source "$VENV_DIR/bin/activate"
-
-  python - <<'PY' >/dev/null 2>&1 || return 1
-import importlib.util
-from importlib.metadata import version
-import sys
-
-required = [
-    "fastapi",
-    "httpx",
-    "multipart",
-    "pydantic",
-    "PIL",
-    "pypdf",
-    "uvicorn",
-    "paddle",
-    "paddleocr",
-    "paddlex",
-]
-missing = [name for name in required if importlib.util.find_spec(name) is None]
-if not missing and any(version(name) != "3.8.0" for name in ("paddlex", "paddleocr")):
-    sys.exit(1)
-sys.exit(1 if missing or sys.version_info[:2] not in {(3, 12), (3, 13)} else 0)
-PY
-
-  command -v paddlex >/dev/null 2>&1 || return 1
+  [[ -f "$VENV_DIR/bin/activate" && -x "$VENV_DIR/bin/paddlex" ]] || return 1
   if truthy "$PANDOCR_ENABLE_PADDLEOCR_VL" && [[ "$PANDOCR_MACOS_BACKEND" == "mlx" ]]; then
-    command -v mlx_vlm.server >/dev/null 2>&1 || return 1
-    python scripts/check-mlx-runtime.py >/dev/null 2>&1 || return 1
+    [[ -x "$VENV_DIR/bin/mlx_vlm.server" ]] || return 1
   fi
-}
-
-unlimited_ocr_env_ready() {
-  [[ -x "$UNLIMITED_OCR_MACOS_VENV/bin/python" ]] || return 1
-
-  "$UNLIMITED_OCR_MACOS_VENV/bin/python" - <<'PY' >/dev/null 2>&1
-import importlib.util
-import sys
-
-required = [
-    "fastapi",
-    "fitz",
-    "httpx",
-    "multipart",
-    "PIL",
-    "psutil",
-    "torch",
-    "torchvision",
-    "transformers",
-    "uvicorn",
-]
-missing = [name for name in required if importlib.util.find_spec(name) is None]
-sys.exit(1 if missing or sys.version_info[:2] not in {(3, 12), (3, 13)} else 0)
-PY
+  model_env_ready "$VENV_DIR"
 }
 
 run_setup_if_needed() {
@@ -320,7 +261,7 @@ run_unlimited_ocr_setup_if_needed() {
     return
   fi
 
-  if unlimited_ocr_env_ready; then
+  if model_env_ready "$UNLIMITED_OCR_MACOS_VENV"; then
     step "macOS Unlimited-OCR-2 dependencies are already installed"
     return
   fi
@@ -335,7 +276,7 @@ run_ovisocr2_setup_if_needed() {
     return
   fi
 
-  if truthy "$PANDOCR_ONE_CLICK_FORCE_SETUP" || ! ovisocr2_env_ready; then
+  if truthy "$PANDOCR_ONE_CLICK_FORCE_SETUP" || ! model_env_ready "$OVISOCR2_MACOS_VENV"; then
     step "Installing macOS OvisOCR3 dependencies"
     PYTHON_BIN="$setup_python" OVISOCR2_MACOS_VENV="$OVISOCR2_MACOS_VENV" bash scripts/setup-macos-ovisocr2.sh
   else
@@ -347,7 +288,7 @@ run_hpd_parsing_setup_if_needed() {
   if [[ "$ACTIVE_MODEL" != "hpd-parsing" ]]; then
     return
   fi
-  if truthy "$PANDOCR_ONE_CLICK_FORCE_SETUP" || [[ ! -x "$HPD_PARSING_MACOS_VENV/bin/python" ]]; then
+  if truthy "$PANDOCR_ONE_CLICK_FORCE_SETUP" || ! model_env_ready "$HPD_PARSING_MACOS_VENV"; then
     step "Installing macOS HPD-Parsing dependencies"
     PYTHON_BIN="$PYTHON_BIN" HPD_PARSING_MACOS_VENV="$HPD_PARSING_MACOS_VENV" bash scripts/setup-macos-hpd-parsing.sh
   else
@@ -357,19 +298,33 @@ run_hpd_parsing_setup_if_needed() {
 
 start_services() {
   step "Starting PaddleOCR Local services"
-  mkdir -p logs run
-  printf '%s' "$PANDOCR_MODEL_CONTROLLER_TOKEN" > "$CONTROLLER_TOKEN_FILE"
-  if [[ -f run/macos-controller.pid && macos_controller.py -nt run/macos-controller.pid ]]; then
+  mkdir -p run logs
+  if [[ -z "${PANDOCR_MODEL_CONTROLLER_TOKEN:-}" && -f "$CONTROLLER_TOKEN_FILE" ]]; then
+    PANDOCR_MODEL_CONTROLLER_TOKEN="$(cat "$CONTROLLER_TOKEN_FILE")"
+  fi
+  if [[ -z "${PANDOCR_MODEL_CONTROLLER_TOKEN:-}" ]]; then
+    PANDOCR_MODEL_CONTROLLER_TOKEN="$("$PANDOCR_WEB_PYTHON" -c 'import secrets; print(secrets.token_hex(32))')"
+  fi
+  # A running controller keeps its original service URLs and model interpreters.
+  local settings
+  settings="$(printf '%s\n' "$PANDOCR_MACOS_CONTROLLER_PORT" "$PANDOCR_WEB_PYTHON" \
+    "$PANDOCR_MACOS_BACKEND" "$VENV_DIR" "$PADDLEX_HOST" "$PADDLEX_PORT" "$MLX_HOST" "$MLX_PORT" \
+    "${PADDLE_OCR_HOST:-127.0.0.1}" "${PADDLE_OCR_PORT:-8082}" \
+    "$UNLIMITED_OCR_MACOS_VENV" "$UNLIMITED_OCR_HOST" "$UNLIMITED_OCR_API_PORT" \
+    "$HPD_PARSING_MACOS_VENV" "$HPD_PARSING_HOST" "$HPD_PARSING_API_PORT" \
+    "$OVISOCR2_MACOS_VENV" "$OVISOCR2_HOST" "$OVISOCR2_API_PORT" "$OVISOCR2_BACKEND")"
+  if [[ -f run/macos-controller.pid ]] &&
+     [[ macos_controller.py -nt run/macos-controller.pid || server.py -nt run/macos-controller.pid ||
+        "$(cat run/macos-controller.settings 2>/dev/null || true)" != "$settings" ||
+        ! -f "$CONTROLLER_TOKEN_FILE" || "$(cat "$CONTROLLER_TOKEN_FILE")" != "$PANDOCR_MODEL_CONTROLLER_TOKEN" ]]; then
     bash scripts/stop-macos.sh --controller-only
   fi
-  if ! kill -0 "$(cat run/macos-controller.pid 2>/dev/null)" >/dev/null 2>&1; then
-    local controller_python
-    case "$ACTIVE_MODEL" in
-      paddleocr-vl-1.8|pp-ocrv6) controller_python="$VENV_DIR/bin/python" ;;
-      unlimited-ocr) controller_python="$UNLIMITED_OCR_MACOS_VENV/bin/python" ;;
-      ovisocr2) controller_python="$OVISOCR2_MACOS_VENV/bin/python" ;;
-      hpd-parsing) controller_python="$HPD_PARSING_MACOS_VENV/bin/python" ;;
-    esac
+  local pid
+  pid="$(cat run/macos-controller.pid 2>/dev/null || true)"
+  if [[ ! "$pid" =~ ^[1-9][0-9]*$ ]] || ! kill -0 "$pid" >/dev/null 2>&1 ||
+     ! ps -ww -p "$pid" -o command= 2>/dev/null | grep -Fq "macos_controller:app"; then
+    (umask 077; printf '%s' "$PANDOCR_MODEL_CONTROLLER_TOKEN" > "$CONTROLLER_TOKEN_FILE")
+    chmod 600 "$CONTROLLER_TOKEN_FILE"
     echo "Starting macOS model controller on 127.0.0.1:${PANDOCR_MACOS_CONTROLLER_PORT}"
     : > logs/macos-controller.log
     CONTROLLER_PID="$(PANDOCR_MODEL_CONTROL=none \
@@ -386,8 +341,9 @@ start_services() {
     PANDOCR_MACOS_CONTROLLER_PORT="$PANDOCR_MACOS_CONTROLLER_PORT" \
     PANDOCR_HOST="$PANDOCR_HOST" \
     PANDOCR_PORT="$PANDOCR_PORT" \
-    PADDLE_SERVICE_URL="http://127.0.0.1:${PADDLEX_PORT}/layout-parsing" \
-    PADDLE_OCR_SERVICE_URL="http://127.0.0.1:8082/ocr" \
+    PADDLE_SERVICE_URL="http://${PADDLEX_HOST}:${PADDLEX_PORT}/layout-parsing" \
+    PADDLE_OCR_SERVICE_URL="http://${PADDLE_OCR_HOST:-127.0.0.1}:${PADDLE_OCR_PORT:-8082}/ocr" \
+    UNLIMITED_OCR_SERVICE_URL="http://${UNLIMITED_OCR_HOST}:${UNLIMITED_OCR_API_PORT}/ocr" \
     PADDLEX_HOST="$PADDLEX_HOST" \
     PADDLEX_PORT="$PADDLEX_PORT" \
     PADDLEX_PIPELINE="${PADDLEX_PIPELINE:-}" \
@@ -421,7 +377,7 @@ start_services() {
     UNLIMITED_OCR_TRANSFORMERS_MPS_OOM_RETRY="$UNLIMITED_OCR_TRANSFORMERS_MPS_OOM_RETRY" \
     UNLIMITED_OCR_TRANSFORMERS_MPS_OOM_RETRY_IMAGE_SIZE="$UNLIMITED_OCR_TRANSFORMERS_MPS_OOM_RETRY_IMAGE_SIZE" \
     UNLIMITED_OCR_TRANSFORMERS_MPS_OOM_RETRY_MAX_TOKENS="$UNLIMITED_OCR_TRANSFORMERS_MPS_OOM_RETRY_MAX_TOKENS" \
-    HPD_PARSING_SERVICE_URL="http://127.0.0.1:${HPD_PARSING_API_PORT}/ocr" \
+    HPD_PARSING_SERVICE_URL="http://${HPD_PARSING_HOST}:${HPD_PARSING_API_PORT}/ocr" \
     HPD_PARSING_MACOS_VENV="$HPD_PARSING_MACOS_VENV" \
     HPD_PARSING_HOST="$HPD_PARSING_HOST" \
     HPD_PARSING_API_PORT="$HPD_PARSING_API_PORT" \
@@ -429,7 +385,7 @@ start_services() {
     HPD_PARSING_HF_HOME="$HPD_PARSING_HF_HOME" \
     HPD_PARSING_MAX_TOKENS="${HPD_PARSING_MAX_TOKENS:-4096}" \
     HPD_PARSING_DEVICE="${HPD_PARSING_DEVICE:-mps}" \
-    OVISOCR2_SERVICE_URL="http://127.0.0.1:${OVISOCR2_API_PORT}/ocr" \
+    OVISOCR2_SERVICE_URL="http://${OVISOCR2_HOST}:${OVISOCR2_API_PORT}/ocr" \
     OVISOCR2_MACOS_VENV="$OVISOCR2_MACOS_VENV" \
     OVISOCR2_HOST="$OVISOCR2_HOST" \
     OVISOCR2_API_PORT="$OVISOCR2_API_PORT" \
@@ -444,7 +400,7 @@ start_services() {
     OVISOCR2_MAX_TOKENS="$OVISOCR2_MAX_TOKENS" \
     OVISOCR2_MAX_PIXELS="$OVISOCR2_MAX_PIXELS" \
     OVISOCR2_RESTART_CHECK_INTERVAL="$OVISOCR2_RESTART_CHECK_INTERVAL" \
-      "$controller_python" - "$ROOT_DIR" "$ROOT_DIR/logs/macos-controller.log" "$PANDOCR_MACOS_CONTROLLER_PORT" <<'PY'
+      "$PANDOCR_WEB_PYTHON" - "$ROOT_DIR" "$ROOT_DIR/logs/macos-controller.log" "$PANDOCR_MACOS_CONTROLLER_PORT" <<'PY'
 import os
 import subprocess
 import sys
@@ -464,13 +420,15 @@ with open(log_file, "ab", buffering=0) as stream:
 print(process.pid)
 PY
     )"
+    printf '%s\n' "$settings" > run/macos-controller.settings
     printf '%s\n' "$CONTROLLER_PID" > run/macos-controller.pid
+    pid="$CONTROLLER_PID"
   fi
   local controller_deadline=$((SECONDS + 30))
   until curl --connect-timeout 2 --max-time 5 -fsS \
-    -H "X-Pandocr-Controller-Token:$PANDOCR_MODEL_CONTROLLER_TOKEN" \
-    "http://127.0.0.1:${PANDOCR_MACOS_CONTROLLER_PORT}/health" >/dev/null 2>&1; do
-    if ! kill -0 "$(cat run/macos-controller.pid 2>/dev/null)" >/dev/null 2>&1; then
+    -H @- \
+    "http://127.0.0.1:${PANDOCR_MACOS_CONTROLLER_PORT}/health" <<<"X-Pandocr-Controller-Token: $PANDOCR_MODEL_CONTROLLER_TOKEN" >/dev/null 2>&1; do
+    if ! kill -0 "$pid" >/dev/null 2>&1; then
       echo "macOS model controller exited before becoming ready. See logs/macos-controller.log."
     elif (( SECONDS >= controller_deadline )); then
       echo "macOS model controller did not become ready within 30s. See logs/macos-controller.log."
@@ -577,7 +535,6 @@ open_browser() {
 trap fail_with_logs ERR
 
 check_apple_silicon
-ensure_python_available
 
 case "$PANDOCR_MACOS_BACKEND" in
   native|mlx) ;;
@@ -612,6 +569,8 @@ if truthy "${PANDOCR_DRY_RUN:-0}"; then
   exit 0
 fi
 
+ensure_python_available
+prepare_macos_web "$PYTHON_BIN"
 run_setup_if_needed
 run_unlimited_ocr_setup_if_needed
 run_ovisocr2_setup_if_needed

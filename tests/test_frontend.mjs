@@ -132,10 +132,13 @@ test('model and task normalization preserve the newest meaningful state', () => 
 
     const tasks = plain(evaluate(`dedupeTasks([
         { id: 'old', name: 'same.pdf', size: 10, pageCount: 1, updatedAt: 1 },
+        { id: 'new', name: 'same.pdf', size: 10, pageCount: 1, updatedAt: 0 },
         { id: 'new', name: 'same.pdf', size: 10, pageCount: 1, updatedAt: 2 },
         { id: 'other', name: 'other.pdf', size: 10, pageCount: 1, updatedAt: 3 }
     ])`));
-    assert.deepEqual(tasks.map((task) => task.id), ['other', 'new']);
+    // File metadata alone cannot identify distinct uploads, edits or reruns.
+    assert.deepEqual(tasks.map((task) => task.id), ['other', 'new', 'old']);
+    assert.equal(tasks[1].updatedAt, 2);
 
     const completed = plain(evaluate(`reconcileTaskStatus({
         id: 'task',
@@ -145,6 +148,14 @@ test('model and task normalization preserve the newest meaningful state', () => 
         ocrResults: [{}]
     })`));
     assert.equal(completed.status, 'completed');
+});
+
+test('batch image remapping changes the actual HTML source and leaves other attributes intact', () => {
+    const text = '<img data-src="thumb.jpg" src="figure.jpg"> ![chart](figure.jpg)';
+    const result = evaluate(`rewriteImageReferences(${JSON.stringify(text)}, new Map([
+        ['thumb.jpg','preview.jpg'], ['figure.jpg','new.jpg']
+    ]))`);
+    assert.equal(result, '<img data-src="thumb.jpg" src="new.jpg"> ![chart](new.jpg)');
 });
 
 test('task list status follows the active processing task marker', () => {

@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import contextlib
 import io
 import json
 import queue
@@ -143,8 +144,9 @@ class UnlimitedRuntimeTests(unittest.TestCase):
                 self.form_value = form
                 self.json_error = json_error
 
-            async def form(self):
-                return self.form_value
+            @contextlib.asynccontextmanager
+            async def form(self, **options):
+                yield self.form_value
 
             async def json(self):
                 if self.json_error:
@@ -170,8 +172,9 @@ class UnlimitedRuntimeTests(unittest.TestCase):
         encoded = base64.b64encode(png_bytes()).decode()
         result = asyncio.run(adapter.read_input(Request(payload={"image": encoded})))
         self.assertEqual(result[1], 1)
-        self.assertIsNone(adapter.parse_optional_int(""))
-        self.assertEqual(adapter.parse_optional_int("2"), 2)
+        self.assertIsNone(adapter.input_file_type(""))
+        with self.assertRaises(HTTPException):
+            adapter.input_file_type("2")
 
     def test_images_pdf_and_encoding(self):
         rgba = io.BytesIO()
@@ -191,12 +194,10 @@ class UnlimitedRuntimeTests(unittest.TestCase):
         self.assertEqual(adapter.extract_pdf_page_texts(b"image"), [])
         self.assertEqual(len(adapter.prepare_image_pages_and_texts(pdf, 0)[0]), 2)
 
-        fake_document = MagicMock()
-        fake_document.page_count = adapter.MAX_PAGES_PER_REQUEST + 1
-        with patch.dict(sys.modules, {"fitz": SimpleNamespace(open=lambda **_: fake_document, Matrix=lambda *_: None)}):
-            with self.assertRaises(HTTPException):
+        with patch.object(adapter, "MAX_PAGES_PER_REQUEST", 1):
+            with self.assertRaises(HTTPException) as exc:
                 adapter.pdf_to_png_pages(pdf, 72)
-        fake_document.close.assert_called_once()
+            self.assertEqual(exc.exception.status_code, 413)
 
         broken = MagicMock()
         broken.__iter__.side_effect = RuntimeError("text")
@@ -205,12 +206,42 @@ class UnlimitedRuntimeTests(unittest.TestCase):
             self.assertEqual(adapter.extract_pdf_page_texts(pdf), [])
         broken.close.assert_called_once()
 
+    def test_auto_dtype_uses_native_precision_on_older_cuda(self):
+        torch = SimpleNamespace(
+            cuda=SimpleNamespace(is_bf16_supported=MagicMock(return_value=False)),
+            float16="fp16", bfloat16="bf16", float32="fp32",
+        )
+        with patch.object(adapter, "TRANSFORMERS_DTYPE", "auto"):
+            self.assertEqual(adapter.select_transformers_dtype(torch, "cuda"), "fp16")
+            torch.cuda.is_bf16_supported.assert_called_once_with(including_emulation=False)
+            torch.cuda.is_bf16_supported.return_value = True
+            self.assertEqual(adapter.select_transformers_dtype(torch, "cuda"), "bf16")
+
+    def test_official_ocr2_only_casts_image_tensors_during_prefill(self):
+        model = SimpleNamespace(model=MagicMock(), _uocr_generate=MagicMock())
+        adapter.configure_ocr2_inputs(model, "cuda", "fp16")
+        register = model.model.register_forward_pre_hook
+        self.assertTrue(register.call_args.kwargs["with_kwargs"])
+        prefill = register.call_args.args[0]
+        self.assertIsNone(prefill(model.model, (), {"input_ids": "decode"}))
+        local, full, spatial, mask = [MagicMock() for _ in range(4)]
+        arg = (object(),)
+        original = {"images": [(local, full, spatial)], "images_seq_mask": mask}
+        args, inputs = prefill(model.model, arg, original)
+        self.assertIs(args, arg)
+        self.assertEqual(inputs["images"], [(local.to.return_value, full.to.return_value, spatial)])
+        local.to.assert_called_once_with(dtype="fp16")
+        full.to.assert_called_once_with(dtype="fp16")
+        self.assertIs(inputs["images_seq_mask"], mask)
+        spatial.to.assert_not_called()
+        self.assertEqual(original["images"], [(local, full, spatial)])
+
     def test_device_and_dtype_all_choices(self):
         torch = SimpleNamespace(
             float32="f32",
             bfloat16="bf16",
             float16="f16",
-            cuda=SimpleNamespace(is_available=lambda: True),
+            cuda=SimpleNamespace(is_available=lambda: True, is_bf16_supported=lambda **kw: True),
             backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: True)),
         )
         for requested, expected in (("cuda", "cuda"), ("mps", "mps"), ("cpu", "cpu")):
@@ -1041,7 +1072,8 @@ class UnlimitedRuntimeTests(unittest.TestCase):
         with patch.dict(sys.modules, {"torch": torch_mps}):
             adapter.cleanup_torch_accelerator_cache()
 
-        image = MagicMock(is_animated=True, mode="RGB")
+        image = MagicMock(is_animated=True, mode="RGB", width=8, height=8)
+        image.__enter__.return_value = image
         image.save.side_effect = lambda output, **_: output.write(b"png")
         with patch.object(adapter.Image, "open", return_value=image):
             self.assertEqual(adapter.image_bytes_to_png(b"x"), b"png")

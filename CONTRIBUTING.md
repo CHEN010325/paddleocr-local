@@ -13,22 +13,38 @@
 
 ```bash
 python -m pip install -r requirements-dev.txt
+python -m pip check
 npm ci
 npm test
 python -m pytest -q
 ```
 
-完整质量门禁：
+使用 Bash 分别运行本地检查和逐文件覆盖率检查。`make check` 等同于第一条命令。
 
 ```bash
-make check
+PYTHON_BIN=python bash scripts/check-local.sh
+PYTHON_BIN=python bash scripts/check-coverage.sh
 ```
 
-前端修改还应执行：
+前端改动应在已启动的工作台上验证中英文桌面与窄屏操作。
 
 ```bash
-node --check static/app.js
-npm run coverage:frontend
+python -m playwright install --only-shell chromium
+python scripts/smoke-ui.py --url http://127.0.0.1:8000 --accessibility
+python -m playwright install firefox webkit
+python scripts/smoke-ui.py --browser firefox --accessibility
+python scripts/smoke-ui.py --browser webkit --accessibility
+```
+
+在测试实例中切换到目标模型并等待就绪后，执行 `python -m scripts.ocr_smoke --model pp-ocrv6`。将 `pp-ocrv6` 换为实际启用的模型 ID，可以复测中英混排、发票和跨页内容。`unlimited-ocr` 还会检查流式与普通请求的最终正文是否相同。检查会向工作台提交生成的测试材料。
+
+依赖审计需联网。CI 在 Linux 上解析目标环境的完整依赖并核对包哈希。以下命令复现开发环境审计，其他配置见 `scripts/audit-dependencies.sh` 和 `.github/workflows/ci.yml`。存在未解决告警时保留失败状态，记录受影响路径与待复验项。
+
+```bash
+python -m pip install uv==0.14.0
+PYTHON_BIN=python bash scripts/audit-dependencies.sh dev 3.12
+npm run audit:dependencies
+npm audit signatures
 ```
 
 ## Pull Request 要求

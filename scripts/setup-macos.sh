@@ -47,17 +47,20 @@ source "$VENV_DIR/bin/activate"
 
 python -m pip install --upgrade pip setuptools wheel
 python -m pip install "paddlepaddle==${PADDLEPADDLE_VERSION}" -i https://www.paddlepaddle.org.cn/packages/stable/cpu/
-python -m pip install -r requirements-macos.txt
 if [[ "$INSTALL_MLX_VLM" == "1" || "$INSTALL_MLX_VLM" == "true" || "$INSTALL_MLX_VLM" == "yes" ]]; then
-  python -m pip install -r requirements-macos-mlx.txt
-  python scripts/check-mlx-runtime.py
+  python -m pip install -r requirements-macos.txt -r requirements-macos-mlx.txt
+  PANDOCR_MACOS_BACKEND=mlx python scripts/check-mlx-runtime.py --model paddleocr-vl-1.8
+else
+  python -m pip install -r requirements-macos.txt
+  PANDOCR_MACOS_BACKEND=native python scripts/check-mlx-runtime.py --model paddleocr-vl-1.8
 fi
-paddlex --install serving -y
+python -m pip check
 
 python - <<'PY'
 import paddle
 import paddleocr
 import paddlex
+from sentencepiece import sentencepiece_model_pb2
 
 print("paddle", paddle.__version__)
 print("paddleocr", getattr(paddleocr, "__version__", "unknown"))

@@ -28,6 +28,8 @@ fi
 PANDOCR_ACTIVE_MODEL_ON_START="${PANDOCR_ACTIVE_MODEL_ON_START:-paddleocr-vl-1.8}"
 if [[ "$PANDOCR_ACTIVE_MODEL_ON_START" == "paddleocr-vl-1.6" ]]; then
   PANDOCR_ACTIVE_MODEL_ON_START=paddleocr-vl-1.8
+elif [[ "$PANDOCR_ACTIVE_MODEL_ON_START" == ovisocr3 ]]; then
+  PANDOCR_ACTIVE_MODEL_ON_START=ovisocr2
 fi
 PANDOCR_ENABLE_PADDLEOCR_VL="${PANDOCR_ENABLE_PADDLEOCR_VL:-0}"
 PANDOCR_ENABLE_PPOCRV6="${PANDOCR_ENABLE_PPOCRV6:-0}"
@@ -48,7 +50,7 @@ if (( MODEL_ENABLE_FLAGS_EXPLICIT == 0 )); then
     ovisocr2) PANDOCR_ENABLE_OVISOCR2=1 ;;
     *)
       echo "Unsupported macOS model: $PANDOCR_ACTIVE_MODEL_ON_START"
-      echo "Supported values: paddleocr-vl-1.8, pp-ocrv6, unlimited-ocr, ovisocr2, hpd-parsing"
+      echo "Supported values: paddleocr-vl-1.8, pp-ocrv6, unlimited-ocr, ovisocr3 (ovisocr2), hpd-parsing"
       exit 1
       ;;
   esac
@@ -121,6 +123,10 @@ else
   exit 1
 fi
 
+if [[ "$PANDOCR_SKIP_WEB" != 1 ]]; then
+  source "$ROOT_DIR/scripts/macos-web.sh"
+  prepare_macos_web "$LAUNCHER_PYTHON"
+fi
 mkdir -p logs run data/tasks
 touch logs/paddlex.log logs/pandocr-web.log logs/mlx-vlm.log logs/unlimited-ocr.log logs/ovisocr2.log
 
@@ -222,9 +228,21 @@ Path(output_path).write_text(text, encoding="utf-8")
 PY
 }
 
+WEB_SETTINGS=""
+if [[ "$PANDOCR_SKIP_WEB" != 1 ]]; then
+  # Detect changes to credentials and controller routing without putting tokens
+  # in the process arguments or in either service state file.
+  WEB_SETTINGS="$(printf '%s\0' "$PANDOCR_API_TOKEN" "$PANDOCR_MODEL_CONTROL" \
+    "$PANDOCR_MODEL_CONTROLLER_URL" "$PANDOCR_MODEL_CONTROLLER_TOKEN" "$PANDOCR_CORS_ORIGINS" \
+    "$PANDOCR_ENABLE_API_DOCS" "$PANDOCR_MAX_UPLOAD_MB" "$PADDLE_REQUEST_TIMEOUT" |
+    "$PANDOCR_WEB_PYTHON" -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')"
+fi
+
 write_expected_state() {
   cat > "$EXPECTED_STATE_FILE" <<EOF
+WEB_SETTINGS=$WEB_SETTINGS
 PANDOCR_MACOS_BACKEND=$PANDOCR_MACOS_BACKEND
+PANDOCR_MACOS_VENV=$VENV_DIR
 PADDLEX_PIPELINE=$PADDLEX_PIPELINE
 PADDLEX_HOST=$PADDLEX_HOST
 PADDLEX_PORT=$PADDLEX_PORT
@@ -236,6 +254,7 @@ PANDOCR_MAX_CONCURRENT_OCR=$PANDOCR_MAX_CONCURRENT_OCR
 PANDOCR_ENFORCE_ORIGIN_CHECK=$PANDOCR_ENFORCE_ORIGIN_CHECK
 PANDOCR_MODEL_CATALOG=$PANDOCR_MODEL_CATALOG
 PANDOCR_ACTIVE_MODEL_ON_START=$PANDOCR_ACTIVE_MODEL_ON_START
+PANDOCR_WEB_PYTHON=${PANDOCR_WEB_PYTHON:-}
 PANDOCR_ENABLE_PADDLEOCR_VL=$PANDOCR_ENABLE_PADDLEOCR_VL
 PANDOCR_ENABLE_PPOCRV6=$PANDOCR_ENABLE_PPOCRV6
 PADDLE_OCR_HOST=$PADDLE_OCR_HOST
@@ -268,12 +287,16 @@ PANDOCR_ENABLE_HPD_PARSING=$PANDOCR_ENABLE_HPD_PARSING
 HPD_PARSING_MACOS_VENV=$HPD_PARSING_MACOS_VENV
 HPD_PARSING_HOST=${HPD_PARSING_HOST:-127.0.0.1}
 HPD_PARSING_API_PORT=${HPD_PARSING_API_PORT:-8085}
+HPD_PARSING_BACKEND_PORT=${HPD_PARSING_BACKEND_PORT:-8118}
+HPD_PARSING_MAX_TOKENS=${HPD_PARSING_MAX_TOKENS:-4096}
+HPD_PARSING_MODEL_REVISION=${HPD_PARSING_MODEL_REVISION:-}
 HPD_PARSING_MODEL_NAME=${HPD_PARSING_MODEL_NAME:-PaddlePaddle/HPD-Parsing}
 PANDOCR_ENABLE_OVISOCR2=$PANDOCR_ENABLE_OVISOCR2
 OVISOCR2_HOST=$OVISOCR2_HOST
 OVISOCR2_API_PORT=$OVISOCR2_API_PORT
 OVISOCR2_MACOS_VENV=$OVISOCR2_MACOS_VENV
 OVISOCR2_MODEL_NAME=$OVISOCR2_MODEL_NAME
+OVISOCR2_MODEL_REVISION=$OVISOCR2_MODEL_REVISION
 OVISOCR2_BACKEND=$OVISOCR2_BACKEND
 OVISOCR2_HF_HOME=$OVISOCR2_HF_HOME
 OVISOCR2_TRANSFORMERS_DEVICE=$OVISOCR2_TRANSFORMERS_DEVICE
@@ -315,57 +338,49 @@ is_expected_process() {
 }
 
 has_running_service() {
-  is_running run/pandocr-web.pid || is_running run/paddlex.pid || is_running run/ppocrv6.pid || is_running run/mlx-vlm.pid || is_running run/unlimited-ocr.pid || is_running run/hpd-parsing.pid || is_running run/ovisocr2.pid
+  local name
+  for name in pandocr-web paddlex ppocrv6 mlx-vlm unlimited-ocr hpd-parsing hpd-parsing-backend ovisocr2; do
+    if is_running "run/$name.pid"; then return 0; fi
+  done
+  return 1
 }
 
 has_running_non_target_model() {
-  case "$ENABLED_MODEL_ID" in
-    paddleocr-vl-1.8)
-      is_expected_process run/ppocrv6.pid "paddlex --serve" ||
-        is_expected_process run/unlimited-ocr.pid "unlimited_ocr_adapter:app" ||
-        is_expected_process run/hpd-parsing.pid "hpd_parsing_macos_server:app" ||
-        is_expected_process run/ovisocr2.pid "ovisocr2_adapter:app" ||
-        { [[ "$PANDOCR_MACOS_BACKEND" != "mlx" ]] && is_expected_process run/mlx-vlm.pid "mlx_vlm.server"; }
-      ;;
-    pp-ocrv6)
-      is_expected_process run/paddlex.pid "paddlex --serve" ||
-        is_expected_process run/mlx-vlm.pid "mlx_vlm.server" ||
-        is_expected_process run/unlimited-ocr.pid "unlimited_ocr_adapter:app" ||
-        is_expected_process run/hpd-parsing.pid "hpd_parsing_macos_server:app" ||
-        is_expected_process run/ovisocr2.pid "ovisocr2_adapter:app"
-      ;;
-    hpd-parsing)
-      is_expected_process run/paddlex.pid "paddlex --serve" ||
-        is_expected_process run/ppocrv6.pid "paddlex --serve" ||
-        is_expected_process run/mlx-vlm.pid "mlx_vlm.server" ||
-        is_expected_process run/unlimited-ocr.pid "unlimited_ocr_adapter:app" ||
-        is_expected_process run/ovisocr2.pid "ovisocr2_adapter:app"
-      ;;
-    unlimited-ocr)
-      is_expected_process run/paddlex.pid "paddlex --serve" ||
-        is_expected_process run/ppocrv6.pid "paddlex --serve" ||
-        is_expected_process run/mlx-vlm.pid "mlx_vlm.server" ||
-        is_expected_process run/hpd-parsing.pid "hpd_parsing_macos_server:app" ||
-        is_expected_process run/ovisocr2.pid "ovisocr2_adapter:app"
-      ;;
-    ovisocr2)
-      is_expected_process run/paddlex.pid "paddlex --serve" ||
-        is_expected_process run/ppocrv6.pid "paddlex --serve" ||
-        is_expected_process run/mlx-vlm.pid "mlx_vlm.server" ||
-        is_expected_process run/hpd-parsing.pid "hpd_parsing_macos_server:app"
-      ;;
-  esac
+  if [[ "$ENABLED_MODEL_ID" != paddleocr-vl-1.8 ]]; then
+    is_expected_process run/paddlex.pid "paddlex --serve" && return 0
+  fi
+  if [[ "$ENABLED_MODEL_ID" != paddleocr-vl-1.8 || "$PANDOCR_MACOS_BACKEND" != mlx ]]; then
+    is_expected_process run/mlx-vlm.pid "mlx_vlm.server" && return 0
+  fi
+  if [[ "$ENABLED_MODEL_ID" != pp-ocrv6 ]]; then
+    is_expected_process run/ppocrv6.pid "paddlex --serve" && return 0
+  fi
+  if [[ "$ENABLED_MODEL_ID" != unlimited-ocr ]]; then
+    is_expected_process run/unlimited-ocr.pid "unlimited_ocr_adapter:app" && return 0
+  fi
+  if [[ "$ENABLED_MODEL_ID" != ovisocr2 ]]; then
+    is_expected_process run/ovisocr2.pid "ovisocr2_adapter:app" && return 0
+  fi
+  if [[ "$ENABLED_MODEL_ID" != hpd-parsing ]]; then
+    is_expected_process run/hpd-parsing.pid "hpd_parsing_adapter:app" && return 0
+    is_expected_process run/hpd-parsing-backend.pid "hpd_parsing_macos_server:app" && return 0
+  fi
+  return 1
 }
+
 
 wait_for_http() {
   local url="$1"
   local name="$2"
   local pid_file="${3:-}"
   local deadline=$((SECONDS + STARTUP_TIMEOUT_SECONDS))
-  until curl --connect-timeout 2 --max-time 5 -fsS "$url" >/dev/null 2>&1; do
+  while true; do
     if [[ -n "$pid_file" ]] && ! is_running "$pid_file"; then
       echo "$name exited before becoming ready. See the startup log below."
       return 1
+    fi
+    if curl --connect-timeout 2 --max-time 5 -fsS "$url" >/dev/null 2>&1; then
+      return 0
     fi
     if (( SECONDS >= deadline )); then
       echo "$name did not become ready within ${STARTUP_TIMEOUT_SECONDS}s."
@@ -374,7 +389,6 @@ wait_for_http() {
     sleep 3
   done
 }
-
 start_detached() {
   local log_file="$1"
   shift
@@ -412,7 +426,7 @@ write_expected_state
 
 if [[ "$PANDOCR_SKIP_WEB" != "1" ]] && has_running_service && ! cmp -s "$STATE_FILE" "$EXPECTED_STATE_FILE"; then
   echo "Existing macOS services use a different configuration; restarting them."
-  bash scripts/stop-macos.sh
+  PANDOCR_KEEP_CONTROLLER=1 bash scripts/stop-macos.sh
   if truthy "$PANDOCR_ENABLE_PADDLEOCR_VL" && [[ "$PANDOCR_MACOS_BACKEND" == "mlx" && "$PADDLEX_PIPELINE_IS_CUSTOM" == "0" ]]; then
     generate_mlx_pipeline_config
   fi
@@ -424,7 +438,7 @@ if has_running_non_target_model; then
   if [[ "$PANDOCR_SKIP_WEB" == "1" ]]; then
     bash scripts/stop-macos-models.sh
   else
-    bash scripts/stop-macos.sh
+    PANDOCR_KEEP_CONTROLLER=1 bash scripts/stop-macos.sh
   fi
   if truthy "$PANDOCR_ENABLE_PADDLEOCR_VL" && [[ "$PANDOCR_MACOS_BACKEND" == "mlx" && "$PADDLEX_PIPELINE_IS_CUSTOM" == "0" ]]; then
     generate_mlx_pipeline_config
@@ -480,7 +494,7 @@ else
       > run/paddlex.pid
 fi
 
-wait_for_http "http://${PADDLEX_HOST}:${PADDLEX_PORT}/health" "PaddleX service" || {
+wait_for_http "http://${PADDLEX_HOST}:${PADDLEX_PORT}/health" "PaddleX service" run/paddlex.pid || {
   tail -n 80 logs/paddlex.log || true
   exit 1
 }
@@ -503,7 +517,7 @@ else
       > run/ppocrv6.pid
 fi
 
-wait_for_http "http://${PADDLE_OCR_HOST}:${PADDLE_OCR_PORT}/health" "PP-OCRv6 service" || {
+wait_for_http "http://${PADDLE_OCR_HOST}:${PADDLE_OCR_PORT}/health" "PP-OCRv6 service" run/ppocrv6.pid || {
   tail -n 80 logs/ppocrv6.log || true
   exit 1
 }
@@ -552,7 +566,7 @@ if truthy "$PANDOCR_ENABLE_UNLIMITED_OCR"; then
         > run/unlimited-ocr.pid
   fi
 
-  wait_for_http "http://${UNLIMITED_OCR_HOST}:${UNLIMITED_OCR_API_PORT}/health" "Unlimited-OCR-2 adapter" || {
+  wait_for_http "http://${UNLIMITED_OCR_HOST}:${UNLIMITED_OCR_API_PORT}/health" "Unlimited-OCR-2 adapter" run/unlimited-ocr.pid || {
     tail -n 100 logs/unlimited-ocr.log || true
     exit 1
   }
@@ -570,12 +584,9 @@ if truthy "$PANDOCR_ENABLE_HPD_PARSING"; then
   fi
 
   mkdir -p "$HPD_PARSING_HF_HOME"
-  if is_expected_process run/hpd-parsing-backend.pid "hpd_parsing_macos_server:app" && is_expected_process run/hpd-parsing.pid "hpd_parsing_adapter:app"; then
-    echo "HPD-Parsing MPS service already running: $(cat run/hpd-parsing.pid)"
-  else
-    rm -f run/hpd-parsing.pid
-    echo "Starting HPD-Parsing MPS service on ${HPD_PARSING_HOST}:${HPD_PARSING_API_PORT} with ${HPD_PARSING_MODEL_NAME}"
-    : > logs/hpd-parsing.log
+  touch logs/hpd-parsing.log
+  if ! is_expected_process run/hpd-parsing-backend.pid "hpd_parsing_macos_server:app"; then
+    echo "Starting HPD-Parsing MPS backend on ${HPD_PARSING_HOST}:${HPD_PARSING_BACKEND_PORT:-8118}"
     HF_HOME="$HPD_PARSING_HF_HOME" \
     HPD_PARSING_HF_HOME="$HPD_PARSING_HF_HOME" \
     HPD_PARSING_MODEL_NAME="$HPD_PARSING_MODEL_NAME" \
@@ -586,9 +597,19 @@ if truthy "$PANDOCR_ENABLE_HPD_PARSING"; then
       start_detached logs/hpd-parsing.log \
         "$HPD_PARSING_MACOS_VENV/bin/python" -m uvicorn hpd_parsing_macos_server:app \
         --host "$HPD_PARSING_HOST" \
-        --port 8118 \
+        --port "${HPD_PARSING_BACKEND_PORT:-8118}" \
         > run/hpd-parsing-backend.pid
-    HPD_PARSING_SERVER_URL="http://${HPD_PARSING_HOST}:8118" \
+  fi
+  wait_for_http "http://${HPD_PARSING_HOST}:${HPD_PARSING_BACKEND_PORT:-8118}/health" "HPD-Parsing MPS backend" run/hpd-parsing-backend.pid || {
+    tail -n 100 logs/hpd-parsing.log || true
+    exit 1
+  }
+  if ! is_expected_process run/hpd-parsing.pid "hpd_parsing_adapter:app"; then
+    echo "Starting HPD-Parsing adapter on ${HPD_PARSING_HOST}:${HPD_PARSING_API_PORT}"
+    HPD_PARSING_SERVER_URL="http://${HPD_PARSING_HOST}:${HPD_PARSING_BACKEND_PORT:-8118}" \
+    HPD_PARSING_BACKEND="transformers-mps" \
+    HPD_PARSING_SERVED_MODEL_NAME="${HPD_PARSING_SERVED_MODEL_NAME:-HPD-Parsing}" \
+    HPD_PARSING_MAX_TOKENS="${HPD_PARSING_MAX_TOKENS:-4096}" \
       start_detached logs/hpd-parsing.log \
         "$HPD_PARSING_MACOS_VENV/bin/python" -m uvicorn hpd_parsing_adapter:app \
         --host "$HPD_PARSING_HOST" \
@@ -596,7 +617,7 @@ if truthy "$PANDOCR_ENABLE_HPD_PARSING"; then
         > run/hpd-parsing.pid
   fi
 
-  wait_for_http "http://${HPD_PARSING_HOST}:${HPD_PARSING_API_PORT}/health" "HPD-Parsing MPS service" || {
+  wait_for_http "http://${HPD_PARSING_HOST}:${HPD_PARSING_API_PORT}/health" "HPD-Parsing MPS service" run/hpd-parsing.pid || {
     tail -n 100 logs/hpd-parsing.log || true
     exit 1
   }
@@ -635,7 +656,7 @@ if truthy "$PANDOCR_ENABLE_OVISOCR2"; then
         > run/ovisocr2.pid
   fi
 
-  wait_for_http "http://${OVISOCR2_HOST}:${OVISOCR2_API_PORT}/health" "OvisOCR3 adapter" || {
+  wait_for_http "http://${OVISOCR2_HOST}:${OVISOCR2_API_PORT}/health" "OvisOCR3 adapter" run/ovisocr2.pid || {
     tail -n 100 logs/ovisocr2.log || true
     exit 1
   }
@@ -678,7 +699,6 @@ else
   PANDOCR_ENABLE_API_DOCS="$PANDOCR_ENABLE_API_DOCS" \
   PANDOCR_ENABLE_UNLIMITED_OCR="$PANDOCR_ENABLE_UNLIMITED_OCR" \
   PANDOCR_ENABLE_HPD_PARSING="$PANDOCR_ENABLE_HPD_PARSING" \
-  HPD_PARSING_SERVICE_URL="http://${HPD_PARSING_HOST:-127.0.0.1}:${HPD_PARSING_API_PORT:-8085}/ocr" \
   HPD_PARSING_MODEL_NAME="${HPD_PARSING_MODEL_NAME:-PaddlePaddle/HPD-Parsing}" \
   PANDOCR_ENABLE_OVISOCR2="$PANDOCR_ENABLE_OVISOCR2" \
   PANDOCR_MODEL_CATALOG="$PANDOCR_MODEL_CATALOG" \
@@ -688,11 +708,11 @@ else
   PANDOCR_MODEL_CONTROLLER_TOKEN="$PANDOCR_MODEL_CONTROLLER_TOKEN" \
   PANDOCR_HOST="$PANDOCR_HOST" \
   PANDOCR_PORT="$PANDOCR_PORT" \
-    start_detached logs/pandocr-web.log "$LAUNCHER_PYTHON" server.py > run/pandocr-web.pid
+    start_detached logs/pandocr-web.log "$PANDOCR_WEB_PYTHON" server.py > run/pandocr-web.pid
 fi
 
 if [[ "$PANDOCR_SKIP_WEB" != "1" ]]; then
-  wait_for_http "http://${PANDOCR_HOST}:${PANDOCR_PORT}/" "PaddleOCR Local Web service" || {
+  wait_for_http "http://${PANDOCR_HOST}:${PANDOCR_PORT}/" "PaddleOCR Local Web service" run/pandocr-web.pid || {
     tail -n 80 logs/pandocr-web.log || true
     exit 1
   }

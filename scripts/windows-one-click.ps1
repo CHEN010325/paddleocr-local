@@ -254,10 +254,10 @@ function Resolve-BaseEnvFile {
         else {
             $path = Join-Path $script:RepoRoot $RequestedEnvFile
         }
-        if (-not (Test-Path $path)) {
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
             throw "Env file not found: $RequestedEnvFile"
         }
-        return (Resolve-Path $path).Path
+        return (Resolve-Path -LiteralPath $path).Path
     }
 
     if (Test-IsBlackwellGpu $Gpu.Name) {
@@ -771,12 +771,12 @@ function New-RuntimeEnvFile {
         throw "Persistent model-controller credential is empty."
     }
 
-    $lines = [string[]](Get-Content -Path $BaseEnvFile -Encoding UTF8)
+    $lines = [string[]](Get-Content -LiteralPath $BaseEnvFile -Encoding UTF8)
     $lines = Set-EnvLine -Lines $lines -Key "PANDOCR_GPU_DEVICE_ID" -Value ([string]$Gpu.Index)
     # Volta/Turing cannot use the default BF16/CUDA12.9 vLLM runtime. Keep
-    # the public model slot while selecting the CUDA12.6 Transformers image.
+    # the CUDA12.6 selection for later switches, even if Ovis starts inactive.
     $computeProperty = $Gpu.PSObject.Properties['ComputeCapability']
-    if ($script:DeployModelIds -contains 'ovisocr2' -and $computeProperty -and
+    if ($script:ModelCatalogIds -contains 'ovisocr2' -and $computeProperty -and
         $null -ne $computeProperty.Value -and [double]$computeProperty.Value -lt 8.0) {
         $lines = Set-EnvLine -Lines $lines -Key 'OVISOCR3_DOCKERFILE' -Value 'Dockerfile.ovisocr3-transformers'
         $lines = Set-EnvLine -Lines $lines -Key 'OVISOCR3_IMAGE' -Value 'pandocr-ovisocr3-transformers-cu126:latest'
@@ -845,9 +845,8 @@ function New-RuntimeEnvFile {
     $script:EnableHpdParsing = $script:DeployModelIds -contains "hpd-parsing"
     $script:EnableNavidcOcr = $script:DeployModelIds -contains "navidc-ocr"
     $script:UnlimitedOcrBackend = (Get-EnvLineValue -Lines $lines -Key "UNLIMITED_OCR_BACKEND" -DefaultValue "transformers").Trim().ToLowerInvariant()
-    Set-Content -Path $runtimeEnv -Value $lines -Encoding ASCII
-
-    return (Resolve-Path $runtimeEnv).Path
+    [System.IO.File]::WriteAllLines($runtimeEnv, $lines, [System.Text.UTF8Encoding]::new($false))
+    return (Resolve-Path -LiteralPath $runtimeEnv).Path
 }
 
 function Set-UnlimitedOcrRuntimeSetting {

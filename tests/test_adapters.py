@@ -84,7 +84,9 @@ class UnlimitedOcrAdapterTests(unittest.TestCase):
 
         converted = self.adapter.image_bytes_to_png(png_bytes())
         self.assertEqual(Image.open(io.BytesIO(converted)).format, "PNG")
-        self.assertEqual(self.adapter.image_bytes_to_png(b"not-an-image"), b"not-an-image")
+        with self.assertRaises(HTTPException) as exc:
+            self.adapter.image_bytes_to_png(b"not-an-image")
+        self.assertEqual(exc.exception.status_code, 400)
         with self.assertRaises(HTTPException):
             self.adapter.prepare_image_pages_and_texts(b"data", 9)
 

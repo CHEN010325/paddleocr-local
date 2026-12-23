@@ -5,14 +5,14 @@
     --line: #dfe7f5;
     --line-strong: #c9d6ef;
     --text: #0f172a;
-    --muted: #64748b;
-    --faint: #94a3b8;
-    --brand: #2563eb;
+    --muted: #52637a;
+    --faint: #5c6c82;
+    --brand: #215cd6;
     --brand-soft: #e8efff;
     --brand-strong: #1746d0;
-    --success: #16a34a;
+    --success: #137837;
     --warning: #f59e0b;
-    --danger: #ef4444;
+    --danger: #b91c1c;
     --shadow: 0 8px 28px rgba(15, 23, 42, 0.06);
     --font: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
@@ -82,6 +82,7 @@ svg {
 }
 
 .brand-name {
+    margin: 0;
     font-size: 16px;
     font-weight: 700;
     line-height: 1.1;
@@ -123,7 +124,6 @@ svg {
 .language-toggle:focus-visible {
     border-color: var(--line-strong);
     box-shadow: 0 0 0 3px rgba(37, 99, 235, .08);
-    outline: none;
 }
 
 .language-toggle span,
@@ -284,6 +284,7 @@ svg {
 
 .sidebar {
     min-height: 0;
+    overflow-y: auto;
     display: flex;
     flex-direction: column;
     gap: 14px;
@@ -338,13 +339,13 @@ svg {
     height: 38px;
     padding: 0 14px;
     color: #fff;
-    background: #1688ff;
+    background: var(--brand);
     border-radius: 7px;
     font-weight: 600;
 }
 
 .primary-button:hover {
-    background: #0873df;
+    background: var(--brand-strong);
 }
 
 .secondary-button {
@@ -514,7 +515,7 @@ svg {
 }
 
 .task-list {
-    min-height: 0;
+    min-height: 80px;
     flex: 1;
     overflow-y: auto;
     padding-right: 4px;
@@ -542,11 +543,21 @@ svg {
     width: 100%;
     min-height: 50px;
     display: grid;
-    grid-template-columns: 24px minmax(0, 1fr) auto 28px;
+    grid-template-columns: minmax(0, 1fr) 28px;
+    padding-right: 9px;
+    margin-bottom: 4px;
+    border-radius: 7px;
+    align-items: center;
+}
+
+.task-open {
+    min-width: 0;
+    min-height: 50px;
+    display: grid;
+    grid-template-columns: 24px minmax(0, 1fr) auto;
     gap: 8px;
     align-items: center;
     padding: 8px 9px;
-    margin-bottom: 4px;
     border: 0;
     border-radius: 7px;
     text-align: left;
@@ -556,12 +567,14 @@ svg {
 }
 
 .task-item:hover,
-.task-item:focus-visible {
+.task-item:focus-within {
     background: var(--panel-soft);
 }
 
-.task-item:focus-visible {
-    outline: 2px solid rgba(37, 99, 235, 0.35);
+.task-open:focus-visible,
+.task-delete:focus-visible,
+.language-toggle:focus-visible {
+    outline: 2px solid var(--brand);
     outline-offset: 1px;
 }
 
@@ -623,6 +636,12 @@ svg {
 .task-item:hover .task-delete,
 .task-item:focus-within .task-delete {
     opacity: 1;
+}
+
+@media (hover: none) {
+    .task-delete {
+        opacity: 1;
+    }
 }
 
 .task-delete:hover {
@@ -827,7 +846,6 @@ svg {
 .export-menu-popover button:focus-visible {
     color: var(--brand);
     background: var(--brand-soft);
-    outline: none;
 }
 
 .export-menu-popover button:disabled {
@@ -1161,6 +1179,13 @@ svg {
     padding: 0;
 }
 
+.source-viewer:focus-visible,
+.markdown-preview:focus-visible,
+.json-preview:focus-visible {
+    outline: 2px solid var(--brand);
+    outline-offset: -2px;
+}
+
 .markdown-preview,
 .json-preview {
     width: 100%;
@@ -1273,7 +1298,7 @@ svg {
     border: 1px solid transparent;
     border-radius: 1px;
     color: #111827;
-    background: transparent;
+    background: #fff;
     font-family: "Noto Sans CJK SC", "Microsoft YaHei", Arial, sans-serif;
     font-weight: 500;
     line-height: 1;
@@ -1296,16 +1321,6 @@ svg {
 .ocr-text-line-code {
     font-family: Arial, "Microsoft YaHei", sans-serif;
     font-weight: 500;
-}
-
-.ocr-text-line-compact {
-    color: transparent;
-}
-
-.ocr-text-line-compact:hover,
-.ocr-text-line-compact:focus-visible,
-.ocr-text-line-compact.active {
-    color: rgba(17, 24, 39, .58);
 }
 
 .ocr-text-line:hover,
@@ -1661,9 +1676,15 @@ svg {
     }
 
     .sidebar {
-        height: 340px;
+        height: auto;
         border-right: 0;
         border-bottom: 1px solid var(--line);
+    }
+
+    .task-list {
+        flex: 0 1 auto;
+        min-height: 0;
+        max-height: 160px;
     }
 
     .document-workbench {

@@ -18,7 +18,7 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 RUN python3 -m venv /opt/venv && \
-    pip install --no-cache-dir uv==0.12.5 && \
+    pip install --no-cache-dir uv==0.14.0 && \
     uv pip install --python /opt/venv/bin/python \
       "vllm==0.22.1" \
       --extra-index-url https://wheels.vllm.ai/0.22.1/cu129 \
@@ -39,6 +39,7 @@ RUN /opt/venv/bin/python -m pip install --no-cache-dir -r requirements-ovisocr3-
     /opt/venv/bin/python -m playwright install --with-deps chromium && \
     apt-get update && apt-get install -y --no-install-recommends fonts-noto-cjk && rm -rf /var/lib/apt/lists/*
 COPY ovisocr2_adapter.py /app/ovisocr2_adapter.py
+COPY ocr_pages.py /app/ocr_pages.py
 COPY ovisocr3_config.py /app/ovisocr3_config.py
 COPY ovisocr3_document.py /app/ovisocr3_document.py
 COPY ovisocr3_pdf.py ovisocr3_pdf_order.py ovisocr3_tasks.py ovisocr3_inference.py ovisocr3_crosspage.py ovisocr3_reference.py /app/

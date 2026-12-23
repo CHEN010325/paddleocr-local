@@ -53,10 +53,14 @@ SGLang 模式仅 SGLang 服务加载权重，适配器不重复加载 Transforme
 
 - [官方教程](https://huggingface.co/baidu/Unlimited-OCR-2) / [官方源码](https://github.com/baidu/Unlimited-OCR)
 - 固定权重及代码 revision：`9cf077c4b206e0e2a31879df937b0b0bcba3661c`。
-- Transformers 使用官方测试的 `4.52.1`、Hub `0.36.0`、tokenizers `0.21.4`。
+- 本项目的 Docker Transformers 镜像 `pandocr-unlimited-ocr2-transformers:hf5.27.1` 使用 Transformers `5.27.1`、Hub `2.8.0`、tokenizers `0.23.3`。这是项目适配版本，区别于原始 `4.52.1` 依赖。旧的 `latest` 镜像需要重新构建。此变更不影响 SGLang 专用 wheel。
 - SGLang 使用官方专用 `0.5.20.dev10+g8d62f5fb9c` wheel，固定 revision 和 SHA-256。
 - 两条 Docker 路线使用 CUDA 13.0.2 与 PyTorch 2.13。后端依赖环境保持隔离。
 - 第二代使用独立的 `pandocr-unlimited-ocr2-*` 镜像名称，避免升级时复用第一代的旧依赖镜像。
+
+macOS 通过 `./macos-one-click.command --model unlimited-ocr` 使用独立的 Transformers `5.27.1`、Hub `2.8.0`、tokenizers `0.23.3` 环境。固定版本的模型代码仍使用旧的 FX、配置及 RoPE 接口。专用加载器在载入期间临时适配这些接口，保留模型初始化的分页位置编码等缓冲区。升级模型或 Transformers 后，需要对照原版本验证生成内容和停止原因。
+
+Windows CPU 和 TITAN V 已实测这条加载路径。Apple Silicon 的 MPS 和新 CUDA 13 容器仍需真机验收。Docker 的两套运行时使用各自的依赖版本。兼容范围与未解决的依赖告警见[项目审查报告](project-review-2026-12-23.md)。
 
 单页默认动态切片，多页默认 base。单页和多页均使用官方第二代默认指令
 `Multi page parsing.`，每页提示词包含 `<PAGE><image>`；输出的 `<PAGE>`

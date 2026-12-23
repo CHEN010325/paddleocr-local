@@ -7,6 +7,10 @@ use_queues: True
 use_doc_preprocessor: False
 use_layout_detection: True
 use_layout_deform: False
+# Match PaddleX 3.8's automatic bundle selection for opt-in restructurePages.
+use_doc_postprocess: null
+doc_postprocess_models_dir: null
+doc_postprocess_device: "cpu"
 use_chart_recognition: False
 use_seal_recognition: False
 format_block_content: False

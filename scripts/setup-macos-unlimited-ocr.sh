@@ -44,27 +44,12 @@ source "$VENV_DIR/bin/activate"
 
 python -m pip install --upgrade pip setuptools wheel
 python -m pip install -r requirements-macos-unlimited-ocr.txt
+python -m pip check
+python scripts/check-mlx-runtime.py --model unlimited-ocr
 
 python - <<'PY'
-import importlib.util
 import torch
 import transformers
-
-required = [
-    "fastapi",
-    "fitz",
-    "httpx",
-    "multipart",
-    "PIL",
-    "psutil",
-    "torch",
-    "torchvision",
-    "transformers",
-    "uvicorn",
-]
-missing = [name for name in required if importlib.util.find_spec(name) is None]
-if missing:
-    raise SystemExit(f"Missing Unlimited-OCR-2 dependencies: {', '.join(missing)}")
 
 print("torch", torch.__version__)
 print("transformers", transformers.__version__)

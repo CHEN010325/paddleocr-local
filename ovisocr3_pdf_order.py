@@ -8,6 +8,7 @@ import re
 from copy import deepcopy
 from collections import Counter
 from difflib import SequenceMatcher
+from itertools import pairwise
 
 import fitz
 
@@ -21,6 +22,9 @@ _FORMULAS = {'formula', 'display_formula', 'equation'}
 _SECTION = re.compile(r'^[IVXLCDM]+\.\s+[A-Z][A-Z0-9 &,:\-]+$')
 _SUBSECTION = re.compile(r'^[A-Z]\.\s+[A-Z][^.!?]{2,100}$')
 _VISUALS = set(VISUAL_CATEGORIES) | {'figure'}
+# SequenceMatcher can be quadratic on repetitive prose. Long blocks still
+# support exact anchors, otherwise retain the OCR view rather than guessing.
+_MAX_FUZZY_ANCHOR_CHARS = 1024
 _IMAGE_LINK = re.compile(r'''!\[[^\]]*\]\([^)]*\)|<img\b[^>]*>''', re.I)
 
 
@@ -93,12 +97,12 @@ def _text_parts(lines, block, page, body_font, aside):
     starts = [(i, int(match[1])) for i, (_, value, _) in enumerate(lines)
               if (match := re.match(r'^\[(\d+)\]\s+\S', value))]
     if (len(starts) >= 2 and starts[0][0] == 0
-            and all(b[1] == a[1] + 1 for a, b in zip(starts, starts[1:]))
+            and all(b[1] == a[1] + 1 for a, b in pairwise(starts))
             and max(lines[i][0].x0 for i, _ in starts)
             - min(lines[i][0].x0 for i, _ in starts) <= 8):
         references = []
         boundaries = [i for i, _ in starts] + [len(lines)]
-        for begin, end in zip(boundaries, boundaries[1:]):
+        for begin, end in pairwise(boundaries):
             entry = lines[begin:end]
             entry_box = fitz.Rect(entry[0][0])
             for rect, _, _ in entry[1:]:
@@ -189,8 +193,10 @@ def _anchor_text(value):
     characters, offsets = [], []
     for index, character in enumerate(value):
         if character.isalnum():
-            characters.append(character.lower())
-            offsets.append(index)
+            lower = character.lower()
+            characters.append(lower)
+            # A single Unicode character such as İ can expand when lowered.
+            offsets.extend([index] * len(lower))
     return ''.join(characters), offsets
 
 
@@ -224,7 +230,7 @@ def _preserve_semantics(blocks, model, display_model=None):
                 if len(links) > 1:
                     return None, f'ambiguous-visual-content:{index}:{label}'
                 native_link = candidates[0]['block_content']
-                candidates[0]['block_content'] = (_IMAGE_LINK.sub(lambda _: native_link, rendered)
+                candidates[0]['block_content'] = (_IMAGE_LINK.sub(lambda _, url=native_link: url, rendered)
                                                    if links else native_link + ('\n\n' + rendered if rendered else ''))
             continue
         target, _ = _anchor_text(content)
@@ -249,20 +255,18 @@ def _preserve_semantics(blocks, model, display_model=None):
                         (len(target) <= 3 and value != target)):
                     continue
                 matches.append((1., position, begin, end))
-        if not matches and required and len(target) >= 40:
+        if not matches and 40 <= len(target) <= _MAX_FUZZY_ANCHOR_CHARS:
             for position, native in enumerate(result):
                 if native.get('sourceModelIndex') is not None or native['block_label'] in _VISUALS | _FORMULAS | {'table'}:
                     continue
                 value, _ = _anchor_text(native['block_content'])
-                if .8 <= len(value) / len(target) <= 1.25:
+                if len(value) <= _MAX_FUZZY_ANCHOR_CHARS and .8 <= len(value) / len(target) <= 1.25:
                     similarity = SequenceMatcher(None, target, value, autojunk=False).ratio()
                     if similarity >= .9:
                         matches.append((similarity, position, 0, len(native['block_content'])))
         matches.sort(reverse=True)
         if not matches or (len(matches) > 1 and matches[0][0] - matches[1][0] < .05):
-            if required:
-                return None, f'ambiguous-or-missing-text-anchor:{index}:{label}'
-            continue
+            return None, f'ambiguous-or-missing-text-anchor:{index}:{label}'
         _, position, begin, end = matches[0]
         native = result[position]
         value = native['block_content']
@@ -325,7 +329,7 @@ def _bind_columns(models, source_rects, page):
         native_candidates = native_groups[column]
         if len(candidates) != len(native_candidates):
             return None
-        for (_, model), (_, index) in zip(sorted(candidates, key=lambda x: x[0]), sorted(native_candidates)):
+        for (_, model), (_, index) in zip(sorted(candidates, key=lambda x: x[0]), sorted(native_candidates), strict=True):
             matched[index] = model
     return matched
 
@@ -364,15 +368,18 @@ def _equation_units(native, model, page):
     if not formulas or len(formulas) != len(anchors):
         return [], set()
     tags = [re.search(r'\\tag\s*\{(\d+)\}', _text(formula)) for formula in formulas]
-    if all(tags) and {int(tag[1]) for tag in tags} == {number for number, _ in anchors}:
-        by_number = {int(tag[1]): formula for formula, tag in zip(formulas, tags)}
+    # Columns or sections can restart their numbering. Only a unique number
+    # identifies an expression by itself. Otherwise require matching geometry.
+    numbers = {number for number, _ in anchors}
+    if len(numbers) == len(anchors) and all(tags) and {int(tag[1]) for tag in tags} == numbers:
+        by_number = {int(tag[1]): formula for formula, tag in zip(formulas, tags, strict=True)}
         formulas = [by_number[number] for number, _ in anchors]
     else:
         formulas = _bind_columns(formulas, [rect for _, rect in anchors], page)
         if formulas is None:
             return [], set()
     units, claimed = [], set()
-    for formula, (number, anchor) in zip(formulas, anchors):
+    for formula, (number, anchor) in zip(formulas, anchors, strict=True):
         column = anchor.x0 >= page.rect.width / 2
         selected = []
         for i, block in enumerate(native):
@@ -417,7 +424,12 @@ def _project_page(page, output, figures):
     if letters < 80 or text.count('\ufffd') / max(1, len(text)) > .03:
         return None
     model = output.get('modelLayoutBlocks', output.get('parsing_res_list', []))
-    if not _visuals_bound(output.get('sourceFigureBlocks', model), figures, page):
+    visuals = output.get('sourceFigureBlocks', model)
+    for entries in (model, visuals):
+        if not isinstance(entries, list) or any(
+                not isinstance(block, dict) or not isinstance(_text(block), str) for block in entries):
+            return None
+    if not _visuals_bound(visuals, figures, page):
         return None
     units, claimed = _equation_units(native, model, page)
     if len(units) != sum(b.get('block_label') in _FORMULAS and bool(_text(b).strip()) for b in model):
@@ -516,6 +528,15 @@ def _project_page(page, output, figures):
     return blocks
 
 
+def source_page_index(output, position):
+    """Prefer the original one-based page over a batch-local zero-based index."""
+    source_page = output.get('sourcePage')
+    if type(source_page) is int and source_page > 0:
+        return source_page - 1
+    index = output.get('pageIndex', position)
+    return index if type(index) is int and index >= 0 else None
+
+
 def project_native_pdf_pages(result, pdf_source, figures):
     """Derive Markdown from trustworthy source pages, preserving all raw fields.
 
@@ -533,12 +554,14 @@ def project_native_pdf_pages(result, pdf_source, figures):
            if isinstance(pdf_source, (bytes, bytearray, memoryview)) else fitz.open(os.fspath(pdf_source)))
     changed = []
     restored = False
+    order = []
     with doc:
         for position, output in enumerate(pages):
-            index = (output['sourcePage'] - 1 if isinstance(output.get('sourcePage'), int)
-                     and output['sourcePage'] > 0 else output.get('pageIndex', position))
-            if not isinstance(index, int) or not 0 <= index < len(doc):
+            index = source_page_index(output, position)
+            if index is None or index >= len(doc):
+                order.append(position)
                 continue
+            order.append(index)
             page_figures = [f for f in figures if f.get('pageIndex') == index]
             blocks = _project_page(doc[index], output, page_figures)
             if not blocks:
@@ -572,11 +595,10 @@ def project_native_pdf_pages(result, pdf_source, figures):
             changed.append(index)
     if changed or restored:
         result.setdefault('originalMarkdown', result.get('markdown', ''))
-        ordered = sorted(enumerate(pages), key=lambda pair: (
-            pair[1].get('sourcePage', pair[1].get('pageIndex', pair[0]) + 1)))
+        ordered = sorted(enumerate(pages), key=lambda pair: order[pair[0]])
         result['markdown'] = '\n\n'.join(
             p['markdown'].get('text', '') if isinstance(p.get('markdown'), dict)
-            else p.get('markdown', '') for _, p in ordered)
+            else p.get('markdown') or '' for _, p in ordered)
         result['sourceOrder'] = {'method': 'pdf-native' if changed else 'model-preserved',
                                  'version': 2, 'pageIndices': changed}
     return result

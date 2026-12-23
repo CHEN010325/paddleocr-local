@@ -8,12 +8,17 @@ import binascii
 import hashlib
 import json
 import os
+import shutil
 import sys
+import tempfile
 import time
+from contextlib import ExitStack
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
 
 import httpx
+
+from ocr_assets import rewrite_image_references
 
 
 SUPPORTED_EXTENSIONS = {
@@ -55,10 +60,20 @@ class PandOCRClient:
     def model_map(self) -> dict[str, dict[str, Any]]:
         return {item["id"]: item for item in self.models().get("data", []) if isinstance(item, dict) and item.get("id")}
 
+    def default_model(self, preferred: str) -> str:
+        catalog = self.models()
+        for item in catalog.get("data", []):
+            if isinstance(item, dict) and item.get("id") == preferred and item.get("managed", True):
+                return preferred
+        return catalog.get("default") or preferred
+
     @staticmethod
     def model_is_exclusively_ready(runtime: dict[str, Any], model_id: str) -> bool:
         models = runtime.get("models") if isinstance(runtime.get("models"), dict) else {}
         status = models.get(model_id) if isinstance(models.get(model_id), dict) else {}
+        if status.get("managed") is False or runtime.get("controlMode") == "api":
+            # External endpoints do not share the controller's GPU lease.
+            return bool(status.get("ready"))
         if not status.get("ready") or runtime.get("exclusivityViolation") is True:
             return False
 
@@ -77,6 +92,8 @@ class PandOCRClient:
         status = runtime.get("models", {}).get(model_id, {})
         if self.model_is_exclusively_ready(runtime, model_id):
             return runtime
+        if status.get("managed") is False or runtime.get("controlMode") == "api":
+            raise RuntimeError(f"{model_id} is unavailable. Check the external service and its credentials.")
         endpoint = "/api/model-runtime/deploy" if status.get("state") == "missing" else "/api/model-runtime/switch"
         if status.get("state") == "missing" and not deploy:
             raise RuntimeError(f"{model_id} is not deployed; rerun with --deploy or use the WebUI installer")
@@ -105,19 +122,20 @@ class PandOCRClient:
 
     def parse(self, path: Path, model_id: str, *, deploy: bool = False) -> dict[str, Any]:
         models = self.model_map()
-        if model_id == "paddleocr-vl-1.6" and model_id not in models:
-            replacement = models.get("paddleocr-vl-1.8")
-            if replacement and replacement.get("managed", True):
-                model_id = replacement["id"]
-        model = models.get(model_id)
-        if not model:
+        # Explicit external engine IDs take precedence over managed aliases.
+        if model_id not in models:
+            target = {"paddleocr-vl-1.6": "paddleocr-vl-1.8", "ovisocr3": "ovisocr2"}.get(model_id)
+            if target and target in models and models[target].get("managed", True):
+                model_id = target
+        if model_id not in models:
             raise ValueError(f"Unknown model: {model_id}")
         self.ensure_model(model_id, deploy=deploy)
         filename = path.name
         content_type = "application/pdf" if path.suffix.lower() == ".pdf" else "application/octet-stream"
-        content = path.read_bytes()
         if path.suffix.lower() in OFFICE_EXTENSIONS:
             filename, content, content_type = self.convert_office(path)
+        else:
+            content = path.read_bytes()
         file_type = 0 if filename.lower().endswith(".pdf") else 1
         fields = {
             "fileType": str(file_type),
@@ -128,9 +146,11 @@ class PandOCRClient:
             "useSealRecognition": "true",
             "formatBlockContent": "true",
             "showFormulaNumber": "true",
-            "markdownIgnoreLabels": json.dumps(["number", "footnote", "header", "header_image", "footer", "footer_image", "aside_text"]),
+            "markdownIgnoreLabels": "[]",
             "modelId": model_id,
         }
+        if model_id == "paddleocr-vl-1.8" and models[model_id].get("managed", True):
+            fields["visualize"] = "false"
         response = self.client.post(
             "/api/parse",
             data=fields,
@@ -163,6 +183,12 @@ def result_markdown(result: dict[str, Any]) -> str:
         text = top_level.get("text")
         if isinstance(text, str) and text.strip():
             return text.strip()
+    pages = result.get("layoutParsingResults")
+    if isinstance(pages, list) and pages and all(isinstance(page, dict) for page in pages):
+        # De-duplicate alternate representations of the same page only.
+        return "\n\n".join(
+            fragment for page in pages for fragment in dict.fromkeys(markdown_fragments(page))
+        )
 
     seen: set[str] = set()
     fragments = []
@@ -219,34 +245,60 @@ def decode_image_payload(payload: str) -> bytes:
 
 
 def write_result_images(output_dir: Path, stem: str, result: dict[str, Any], markdown: str) -> tuple[str, list[str]]:
-    resources: list[str] = []
+    references = {}
     for name, payload in result_images(result).items():
         relative = safe_image_path(name)
         resource_root = output_dir / f"{stem}.assets"
         destination = resource_root.joinpath(*relative.parts)
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(decode_image_payload(payload))
-        reference = PurePosixPath(f"{stem}.assets", *relative.parts).as_posix()
-        markdown = markdown.replace(f"]({name})", f"]({reference})")
-        markdown = markdown.replace(f'src="{name}"', f'src="{reference}"')
-        markdown = markdown.replace(f"src='{name}'", f"src='{reference}'")
-        resources.append(reference)
-    return markdown, resources
+        references[name] = PurePosixPath(f"{stem}.assets", *relative.parts).as_posix()
+    return rewrite_image_references(markdown, references), list(references.values())
 
 
 def unique_output_stem(path: Path, model_id: str, used_stems: set[str]) -> str:
     stem = output_stem(path, model_id)
-    if stem not in used_stems:
-        used_stems.add(stem)
+    if stem.casefold() not in used_stems:
+        used_stems.add(stem.casefold())
         return stem
     digest = hashlib.sha256(str(path.resolve()).encode("utf-8")).hexdigest()[:8]
     candidate = f"{stem}-{digest}"
     counter = 2
-    while candidate in used_stems:
+    while candidate.casefold() in used_stems:
         candidate = f"{stem}-{digest}-{counter}"
         counter += 1
-    used_stems.add(candidate)
+    used_stems.add(candidate.casefold())
     return candidate
+
+
+def _publish_files(staged: Path, output_dir: Path, names: list[str]) -> None:
+    """Publish fully written files. Undo earlier replacements if a later one fails."""
+    with ExitStack() as rollback:
+        for index, name in enumerate(names):
+            target = output_dir / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            backup = staged / f".previous-{index}"
+            if target.exists():
+                shutil.copy2(target, backup)
+            (staged / name).replace(target)
+            if backup.exists():
+                rollback.callback(backup.replace, target)
+            else:
+                rollback.callback(target.unlink, missing_ok=True)
+        rollback.pop_all()
+
+
+def _write_document(output_dir: Path, stem: str, markdown: str, data: dict | list) -> tuple[str, list[str]]:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output_dir, prefix=".pandocr-") as folder:
+        staged = Path(folder)
+        resources = []
+        if isinstance(data, dict):
+            markdown, resources = write_result_images(staged, stem, data, markdown)
+        (staged / f"{stem}.json").write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        (staged / f"{stem}.md").write_text(markdown, encoding="utf-8")
+        _publish_files(staged, output_dir, [*resources, f"{stem}.json", f"{stem}.md"])
+    return markdown, resources
 
 
 def write_result(
@@ -258,12 +310,8 @@ def write_result(
     *,
     stem: str | None = None,
 ) -> dict[str, Any]:
-    output_dir.mkdir(parents=True, exist_ok=True)
     stem = stem or output_stem(path, model_id)
-    markdown = result_markdown(result)
-    markdown, resources = write_result_images(output_dir, stem, result, markdown)
-    (output_dir / f"{stem}.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-    (output_dir / f"{stem}.md").write_text(markdown, encoding="utf-8")
+    markdown, resources = _write_document(output_dir, stem, result_markdown(result), result)
     return {
         "status": "success",
         "file": str(path),
@@ -305,11 +353,14 @@ def parse_files(
 
 def compare_file(client: PandOCRClient, path: Path, model_ids: list[str], output_dir: Path, deploy: bool) -> list[dict[str, Any]]:
     summaries = []
+    report_stem = f"{path.stem}.comparison"
+    used_stems = {report_stem.casefold()}
     for model_id in model_ids:
         started = time.monotonic()
         try:
             result = client.parse(path, model_id, deploy=deploy)
-            summary = write_result(output_dir, path, model_id, result, time.monotonic() - started)
+            summary = write_result(output_dir, path, model_id, result, time.monotonic() - started,
+                                   stem=unique_output_stem(path, model_id, used_stems))
         except (httpx.HTTPError, OSError, RuntimeError, ValueError) as err:
             summary = {
                 "status": "error",
@@ -340,13 +391,10 @@ def compare_file(client: PandOCRClient, path: Path, model_ids: list[str], output
             f"| {item['model']} | {item['status']} | {item['elapsedSeconds']}s | {item['outputCharacters']} | "
             f"{markdown_link} | {json_link} |"
         )
+    for item in summaries:
         if item.get("error"):
             report.extend(["", f"> {item['model']}: {item['error']}"])
-    output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / f"{path.stem}.comparison.md").write_text("\n".join(report), encoding="utf-8")
-    (output_dir / f"{path.stem}.comparison.json").write_text(
-        json.dumps(summaries, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    _write_document(output_dir, report_stem, "\n".join(report), summaries)
     return summaries
 
 
@@ -358,23 +406,33 @@ def discover_files(folder: Path, recursive: bool) -> list[Path]:
 def watch_folder(
     client: PandOCRClient,
     folder: Path,
-    model_id: str,
+    model_id: str | None,
     output_dir: Path,
     deploy: bool,
     recursive: bool,
     once: bool,
     interval: float,
-) -> None:
-    processed: set[tuple[str, int, int]] = set()
+) -> int:
+    processed: dict[Path, tuple[int, int]] = {}
     used_stems: set[str] = set()
     stems_by_path: dict[str, str] = {}
+    output_root = output_dir.resolve()
+    nested_output = output_root.is_relative_to(folder.resolve()) and output_root != folder.resolve()
     while True:
+        failures = 0
         for path in discover_files(folder, recursive):
-            stat = path.stat()
-            key = (str(path.resolve()), stat.st_mtime_ns, stat.st_size)
-            if key in processed:
-                continue
             try:
+                source = path.resolve()
+                if source.is_relative_to(output_root):
+                    relative = source.relative_to(output_root)
+                    if nested_output or (len(relative.parts) > 1 and relative.parts[0].endswith(".assets")):
+                        continue
+                stat = path.stat()
+                signature = (stat.st_mtime_ns, stat.st_size)
+                if processed.get(source) == signature:
+                    continue
+                if not model_id:
+                    model_id = client.default_model("pp-ocrv6")
                 parse_files(
                     client,
                     [path],
@@ -384,11 +442,12 @@ def watch_folder(
                     used_stems=used_stems,
                     stems_by_path=stems_by_path,
                 )
-                processed.add(key)
+                processed[source] = signature
             except Exception as err:  # keep watching after one bad file
+                failures += 1
                 print(f"Failed: {path}: {err}", file=sys.stderr)
         if once:
-            return
+            return 1 if failures else 0
         time.sleep(max(interval, 0.5))
 
 
@@ -402,7 +461,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     parse_parser = subparsers.add_parser("parse", help="Parse one or more files")
     parse_parser.add_argument("paths", nargs="+", type=Path)
-    parse_parser.add_argument("--model", default="paddleocr-vl-1.8")
+    parse_parser.add_argument("--model", help="Model ID (managed PaddleOCR-VL 1.8 if available, else server default)")
     parse_parser.add_argument("--output", type=Path, default=Path("output/cli"))
     parse_parser.add_argument("--deploy", action="store_true")
 
@@ -414,7 +473,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     watch_parser = subparsers.add_parser("watch", help="Parse new or changed files in a folder")
     watch_parser.add_argument("folder", type=Path)
-    watch_parser.add_argument("--model", default="pp-ocrv6")
+    watch_parser.add_argument("--model", help="Model ID (managed PP-OCRv6 if available, else server default)")
     watch_parser.add_argument("--output", type=Path, default=Path("output/watch"))
     watch_parser.add_argument("--deploy", action="store_true")
     watch_parser.add_argument("--recursive", action="store_true")
@@ -439,7 +498,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"models": client.models(), "runtime": client.runtime()}, ensure_ascii=False, indent=2))
         elif args.command == "parse":
             validate_paths(args.paths)
-            parse_files(client, args.paths, args.model, args.output, args.deploy)
+            model_id = args.model or client.default_model("paddleocr-vl-1.8")
+            parse_files(client, args.paths, model_id, args.output, args.deploy)
         elif args.command == "compare":
             validate_paths([args.path])
             model_ids = [item.strip() for item in args.models.split(",") if item.strip()]
@@ -453,7 +513,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "watch":
             if not args.folder.is_dir():
                 raise NotADirectoryError(args.folder)
-            watch_folder(client, args.folder, args.model, args.output, args.deploy, args.recursive, args.once, args.interval)
+            return watch_folder(client, args.folder, args.model, args.output, args.deploy, args.recursive, args.once, args.interval)
         return 0
     except (httpx.HTTPError, OSError, RuntimeError, ValueError) as err:
         print(f"pandocr: {err}", file=sys.stderr)

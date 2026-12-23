@@ -22,8 +22,9 @@ if [[ ! -x "$VENV_DIR/bin/python" ]]; then
 fi
 
 "$VENV_DIR/bin/python" -m pip install --upgrade pip setuptools wheel
-"$VENV_DIR/bin/python" -m pip install -r requirements-macos-ovisocr2.txt
-"$VENV_DIR/bin/python" -m pip install -r requirements-ovisocr3-render.txt
+"$VENV_DIR/bin/python" -m pip install -r requirements-macos-ovisocr2.txt -r requirements-ovisocr3-render.txt
+"$VENV_DIR/bin/python" -m pip check
+"$VENV_DIR/bin/python" scripts/check-mlx-runtime.py --model ovisocr2
 "$VENV_DIR/bin/python" -m playwright install chromium
 
 "$VENV_DIR/bin/python" - <<'PY'

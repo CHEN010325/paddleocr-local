@@ -41,17 +41,16 @@ Thumbs.db
 .gitignore
 
 # Project specific
+.env
+.env.*
+logs/
+run/
+config_probe/
+temp/
+backend_config_vllm_titanv.yaml
+model_cache*/
 PaddleOCR-VL_Online_Demo/
 data/
-model_cache/
-model_cache_ocr/
-model_cache_ppocrv6/
-model_cache_ppocrv6_ocr/
-model_cache_unlimited_ocr/
-model_cache_ovisocr3/
-model_cache_ovisocr3_vllm/
-model_cache_hpd_parsing/
-model_cache_navidc_ocr/
 ollama_storage/
 ocr_results_*.md
 ocr_results_*.zip
@@ -79,8 +78,4 @@ package-lock.json
 # Documentation
 README.md
 api.md
-
-
-model_cache_ovisocr3*/
-model_cache_ovisocr2*/
 .codex-remote-attachments/

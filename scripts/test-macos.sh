@@ -35,8 +35,34 @@ curl -fsS "http://${PANDOCR_HOST}:${PANDOCR_PORT}/" >/dev/null
 echo "WebUI OK"
 
 echo "Testing model endpoint..."
-curl -fsS "http://${PANDOCR_HOST}:${PANDOCR_PORT}/api/models"
-echo
+PANDOCR_WEB_PYTHON="${PANDOCR_WEB_PYTHON:-${PANDOCR_WEB_MACOS_VENV:-.venv-web-macos}/bin/python}"
+if [[ ! -x "$PANDOCR_WEB_PYTHON" ]]; then
+  PANDOCR_WEB_PYTHON="${PYTHON_BIN:-python3}"
+fi
+"$PANDOCR_WEB_PYTHON" - "$PANDOCR_HOST" "$PANDOCR_PORT" \
+  "$PANDOCR_ENABLE_PADDLEOCR_VL" "$PANDOCR_ENABLE_PPOCRV6" "$PANDOCR_ENABLE_UNLIMITED_OCR" \
+  "$PANDOCR_ENABLE_HPD_PARSING" "$PANDOCR_ENABLE_OVISOCR2" <<'PY'
+import json
+import os
+import sys
+import urllib.request
+
+host, port, *enabled = sys.argv[1:]
+request = urllib.request.Request(f"http://{host}:{port}/api/models")
+if token := os.environ.get("PANDOCR_API_TOKEN"):
+    request.add_header("Authorization", f"Bearer {token}")
+with urllib.request.urlopen(request, timeout=10) as response:
+    payload = json.load(response)
+ids = {item.get("id") for item in payload.get("data", [])}
+models = [
+    ("paddleocr-vl-1.8", "PaddleOCR-VL"), ("pp-ocrv6", "PP-OCRv6"),
+    ("unlimited-ocr", "Unlimited-OCR-2"), ("hpd-parsing", "HPD-Parsing"), ("ovisocr2", "OvisOCR3"),
+]
+for (model_id, label), flag in zip(models, enabled, strict=True):
+    if flag.lower() in {"1", "true", "yes", "on", "y"} and model_id not in ids:
+        raise SystemExit(f"{label} is missing from /api/models")
+print("WebUI model catalog OK")
+PY
 
 if truthy "$PANDOCR_ENABLE_PADDLEOCR_VL"; then
   echo "Testing PaddleOCR-VL API health..."
@@ -55,20 +81,6 @@ if truthy "$PANDOCR_ENABLE_UNLIMITED_OCR"; then
   curl -fsS "http://${UNLIMITED_OCR_HOST}:${UNLIMITED_OCR_API_PORT}/health"
   echo
 
-  echo "Checking WebUI model catalog includes Unlimited-OCR-2..."
-  python - "$PANDOCR_HOST" "$PANDOCR_PORT" <<'PY'
-import json
-import sys
-import urllib.request
-
-host, port = sys.argv[1:]
-with urllib.request.urlopen(f"http://{host}:{port}/api/models", timeout=5) as response:
-    payload = json.load(response)
-ids = {item.get("id") for item in payload.get("data", [])}
-if "unlimited-ocr" not in ids:
-    raise SystemExit("Unlimited-OCR-2 is missing from /api/models")
-print("Unlimited-OCR-2 model catalog OK")
-PY
 fi
 
 if truthy "$PANDOCR_ENABLE_PADDLEOCR_VL" && [[ "$PANDOCR_MACOS_BACKEND" == "mlx" ]]; then
@@ -82,20 +94,6 @@ if truthy "$PANDOCR_ENABLE_HPD_PARSING"; then
   curl -fsS "http://${HPD_PARSING_HOST}:${HPD_PARSING_API_PORT}/health"
   echo
 
-  echo "Checking WebUI model catalog includes HPD-Parsing..."
-  python - "$PANDOCR_HOST" "$PANDOCR_PORT" <<'PY'
-import json
-import sys
-import urllib.request
-
-host, port = sys.argv[1:]
-with urllib.request.urlopen(f"http://{host}:{port}/api/models", timeout=5) as response:
-    payload = json.load(response)
-ids = {item.get("id") for item in payload.get("data", [])}
-if "hpd-parsing" not in ids:
-    raise SystemExit("HPD-Parsing is missing from /api/models")
-print("HPD-Parsing model catalog OK")
-PY
 fi
 
 if truthy "$PANDOCR_ENABLE_OVISOCR2"; then
@@ -103,20 +101,6 @@ if truthy "$PANDOCR_ENABLE_OVISOCR2"; then
   curl -fsS "http://${OVISOCR2_HOST}:${OVISOCR2_API_PORT}/health"
   echo
 
-  echo "Checking WebUI model catalog includes OvisOCR3..."
-  python - "$PANDOCR_HOST" "$PANDOCR_PORT" <<'PY'
-import json
-import sys
-import urllib.request
-
-host, port = sys.argv[1:]
-with urllib.request.urlopen(f"http://{host}:{port}/api/models", timeout=5) as response:
-    payload = json.load(response)
-ids = {item.get("id") for item in payload.get("data", [])}
-if "ovisocr2" not in ids:
-    raise SystemExit("OvisOCR3 is missing from /api/models")
-print("OvisOCR3 model catalog OK")
-PY
 fi
 
 echo "macOS services OK"

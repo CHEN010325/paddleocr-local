@@ -47,3 +47,8 @@ SubModules:
     model_dir: null
     batch_size: 6
     score_thresh: 0.0
+
+# Keep direct clients consistent with the GPU OCR pipeline.
+Serving:
+  extra:
+    max_num_input_imgs: null

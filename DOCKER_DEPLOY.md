@@ -74,7 +74,9 @@ Unlimited-OCR-2 两条后端镜像使用 digest 固定的 CUDA 13.0.2 基础镜�
 
 RTX 30/40 使用 `env.docker`。两种配置共用 vLLM 0.19.0 离线镜像。升级自 1.6 时，如果自定义过环境文件，请从对应模板同步 API/VLM 镜像标签、摘要和识别模型名称，再运行一键启动。VL 容器直接读取镜像内置权重，已有宿主机缓存可以保留。
 
-新请求使用 `paddleocr-vl-1.8`。旧模型 ID 和 `/api/paddleocr-vl-1.6` 转到 1.8。可在 WebUI 的解析设置中勾选“版面几何矫正”，或在解析请求中传入 `useLayoutDeform=true`。
+新请求使用 `paddleocr-vl-1.8`。托管模式下旧模型 ID 和 `/api/paddleocr-vl-1.6` 转到 1.8。外部引擎保留用户配置的 ID。可在 WebUI 的解析设置中勾选“版面几何矫正”，或在解析请求中传入 `useLayoutDeform=true`。
+
+多页 PDF 可勾选“批内跨页表格与标题整理”，等效于向 `/api/parse` 发送 `restructurePages=true`、`mergeTables=true`、`relevelTitles=true`。默认关闭。每次只处理同一批的页面，跨批边界不会合并。模型根据版面判断是否合表，输出保留原页数。离线镜像自带后处理模型，原生首次使用可能下载。详见[官方 1.8 指南](https://www.paddleocr.ai/main/version3.x/algorithm/PaddleOCR-VL/PaddleOCR-VL-1.8.html)。
 
 下文命令以 `env.txt` 为例；如果你使用 RTX 30/40 系列，请把命令中的 `env.txt` 换成 `env.docker`。
 
@@ -86,7 +88,7 @@ Windows + NVIDIA 用户推荐直接运行一键部署脚本：
 .\windows-one-click.bat
 ```
 
-脚本会自动选择环境文件，只创建选中的模型容器和 WebUI，然后等待所选模型健康。默认产品线包含 PaddleOCR-VL 1.8、PP-OCRv6、OvisOCR3、HPD-Parsing 和 NaviDC-OCR；可使用 `-Model` 直接指定：
+脚本会自动选择环境文件，启动 WebUI、控制器、格式转换和所选模型。默认目录包含 PaddleOCR-VL 1.8、PP-OCRv6、Unlimited-OCR-2、OvisOCR3、HPD-Parsing 和 NaviDC-OCR。Windows 在 Volta/Turing 上预先为 OvisOCR3 选择 CUDA 12.6 Transformers FP16 镜像，稍后从其他模型切换时也会沿用。首次启动的模型可用 `-Model` 指定。
 
 ```powershell
 .\windows-one-click.bat -Model ovisocr2
@@ -142,14 +144,14 @@ curl http://localhost:8081/health
 
 默认情况下只有 `PaddleOCR-VL 1.8` 会启动，`PP-OCRv6` 的健康检查不通是正常的。切到 `PP-OCRv6` 时，控制器先完整停止 VL 的 API/VLM 容器并释放显存，之后才启动 PP-OCRv6；最终 `8082/health` 可用，而 `8081/health` 不可用。解析正在运行时模型切换会返回 `409`，避免长任务中途被停容器打断。
 
-其他默认模型启动后的健康检查端口分别是 OvisOCR3 `8084`、HPD-Parsing `8085` 和 NaviDC-OCR `8086`。
+其他默认模型启动后的健康检查端口分别是 Unlimited-OCR-2 `8083`、OvisOCR3 `8084`、HPD-Parsing `8085` 和 NaviDC-OCR `8086`。
 
 如果要通过反向代理、局域网或公网暴露 WebUI，请设置 `PANDOCR_API_TOKEN`。`PANDOCR_ENFORCE_ORIGIN_CHECK=1` 会拒绝未加入来源白名单的跨站 API 写请求，但它不能替代 token；前端会在 API 返回 401 时提示输入 token。`PANDOCR_ENABLE_API_DOCS=1` 时才启用 `/docs` 和 `/redoc`。
 
-`/api/models` 应返回：
+默认 GPU 部署的 `/api/models` 响应示例如下，省略了能力和版本等字段。
 
 ```json
-{"default":"paddleocr-vl-1.8","data":[{"id":"paddleocr-vl-1.8","name":"PaddleOCR-VL-1.8-0.9B"},{"id":"pp-ocrv6","name":"PP-OCRv6_medium"},{"id":"ovisocr2","name":"ATH-MaaS/OvisOCR3"},{"id":"hpd-parsing","name":"PaddlePaddle/HPD-Parsing"},{"id":"navidc-ocr","name":"StarDoc-AI/NaviDC-OCR"}],"originProtection":true,"maxConcurrentOcr":1}
+{"default":"paddleocr-vl-1.8","data":[{"id":"paddleocr-vl-1.8","name":"PaddleOCR-VL-1.8-0.9B"},{"id":"pp-ocrv6","name":"PP-OCRv6_medium"},{"id":"unlimited-ocr","name":"baidu/Unlimited-OCR-2"},{"id":"ovisocr2","name":"ATH-MaaS/OvisOCR3"},{"id":"hpd-parsing","name":"PaddlePaddle/HPD-Parsing"},{"id":"navidc-ocr","name":"StarDoc-AI/NaviDC-OCR"}],"originProtection":true,"maxConcurrentOcr":1}
 ```
 
 ## 升级或重启 Web 服务

@@ -13,6 +13,8 @@ import os
 import re
 
 import fitz
+from ocr_pages import on_pdf_worker
+from ovisocr3_pdf_order import project_native_pdf_pages, source_page_index
 from ovisocr3_tasks import CATEGORIES, VISUAL_CATEGORIES, valid_bbox, document_content, caption_markdown
 
 
@@ -126,6 +128,7 @@ def _horizontal_overlap(a, b):
     return max(0, min(a.x1, b.x1) - max(a.x0, b.x0)) / max(1, min(a.width, b.width))
 
 
+@on_pdf_worker
 def recover_pdf_figures(pdf_source, *, page_indices=None):
     """Return source figures: pageIndex, normalized bbox, caption, key, imageBase64.
 
@@ -139,7 +142,8 @@ def recover_pdf_figures(pdf_source, *, page_indices=None):
         doc = fitz.open(os.fspath(pdf_source))
     recovered = []
     with doc:
-        indices = range(len(doc)) if page_indices is None else sorted(set(page_indices))
+        indices = (range(len(doc)) if page_indices is None
+                   else sorted({index for index in page_indices if type(index) is int}))
         for page_index in indices:
             if not 0 <= page_index < len(doc):
                 continue
@@ -265,7 +269,7 @@ def _restore_model_layout(result, page_map, pdf_source, merged_tables):
                     images[key] = base64.b64encode(pix.tobytes('png')).decode('ascii')
                     link = f'![{label}]({key})'
                     content = caption_markdown(content)
-                    content = _IMAGE_LINK.sub(lambda _: link, content) if _IMAGE_LINK.search(content) else link + '\n\n' + content
+                    content = _IMAGE_LINK.sub(lambda _, url=link: url, content) if _IMAGE_LINK.search(content) else link + '\n\n' + content
                 blocks.append({'block_label': label, 'block_bbox': list(box), 'block_content': document_content(label, content)})
             page['modelLayoutBlocks'] = blocks
             page['sourceFigureBlocks'] = copy.deepcopy(blocks)
@@ -304,6 +308,7 @@ def _resolve_page_image_aliases(result, page):
     markdown['text'] = _IMAGE_LINK.sub(resolve, markdown.get('text', ''))
 
 
+@on_pdf_worker
 def enrich_ovis_pdf_result(result, pdf_source):
     """Mutate and return an OCR response or persisted task, preserving body text.
 
@@ -314,8 +319,14 @@ def enrich_ovis_pdf_result(result, pdf_source):
     if result.get('manualEditedAt'):
         return result
     pages = result.get('layoutParsingResults') or result.get('ocrResults') or []
-    page_map = {(p['sourcePage'] - 1 if isinstance(p.get('sourcePage'), int) and p['sourcePage'] > 0
-                 else p.get('pageIndex', i)): p for i, p in enumerate(pages)}
+    page_map = {}
+    for position, page in enumerate(pages):
+        index = source_page_index(page, position)
+        # Rebuilding the aggregate from an ambiguous map would overwrite
+        # pages. Leave the persisted result intact when identity is uncertain.
+        if index is None or index in page_map:
+            return result
+        page_map[index] = page
     if not page_map:
         return result
     merged_tables = (result.get('enhancement', {}).get('crossPageTables') or
@@ -376,14 +387,14 @@ def enrich_ovis_pdf_result(result, pdf_source):
                     _overlaps([int(match[i]) for i in range(2, 6)], figure['bbox'])):
                 removed_keys.add(old_key)
         inserted = False
-        def replace_image(match):
+        def replace_image(match, keys=removed_keys, replacement=link):
             nonlocal inserted
-            if _image_key(match) not in removed_keys:
+            if _image_key(match) not in keys:
                 return match.group(0)
             if inserted:
                 return ''
             inserted = True
-            return link
+            return replacement
         text = _IMAGE_LINK.sub(replace_image, text)
         if not inserted:
             text = _insert_by_caption(text, figure, link)
@@ -410,5 +421,4 @@ def enrich_ovis_pdf_result(result, pdf_source):
             inserted = False
             aggregate = _IMAGE_LINK.sub(replace_image, aggregate)
             result['markdown'] = aggregate if inserted else _insert_by_caption(aggregate, figure, link)
-    from ovisocr3_pdf_order import project_native_pdf_pages
     return project_native_pdf_pages(result, pdf_source, figures)

@@ -394,5 +394,91 @@ def test_one_click_and_runtime_include_hpd_parsing():
 
     local_check = (root / "scripts" / "check-local.sh").read_text(encoding="utf-8")
     coverage_check = (root / "scripts" / "check-coverage.sh").read_text(encoding="utf-8")
-    assert "hpd_parsing_adapter.py" in local_check
-    assert "hpd_parsing_adapter.py" in coverage_check
+    assert "-m py_compile ./*.py scripts/*.py" in local_check
+    assert root / "hpd_parsing_adapter.py" in set(root.glob("*.py"))
+    assert "for module in ./*.py scripts/check-mlx-runtime.py" in coverage_check
+    assert '--fail-under=95 "$module"' in coverage_check
+
+
+def test_malformed_ocr_geometry_preserves_text_and_valid_neighbor():
+    for bad in ["..", "-.", "1..2", "9" * 350]:
+        raw = f"<BLOCK>text [{bad},2,3,4]<CHILD>original<BLOCK>text [4,5,6,7]<CHILD>other"
+        blocks = adapter.parse_blocks(raw)
+        assert blocks == [{"type":"text", "text":"original", "bbox":None},
+                          {"type":"text", "text":"other", "bbox":[4,5,6,7]}]
+    assert adapter.parse_blocks("<BLOCK>image [0,0,3]")[0]["bbox"] is None
+    assert adapter.normalized_bbox_to_pixels(None, 100, 100) is None
+    assert adapter.normalized_bbox_to_pixels([0,1,float("nan"),3], 100, 100) is None
+    with Image.new("RGB",(100,100)) as image:
+        assert adapter.crop_visual_region(image, [0,0,0,1]) is None
+
+
+def test_caption_and_structured_text_survive_malformed_image_block():
+    blocks = adapter.parse_blocks("<BLOCK>image [0,0,500,500]<BLOCK>figure_caption [0,500,900,600]"
+                                  "<CHILD>Fig. 2. Accuracy [mean]. Extra details.")
+    assert adapter.image_alt_text(blocks, 0, "image", 1) == "Accuracy mean."
+    assert adapter.remove_block_fork_tags("<BLOCK>text [1,2,3,4]<BLOCK>text <CHILD>ok") == "ok"
+    assert adapter.remove_block_fork_tags("<BLOCK>text <CHILD>[Non-Text]") == ""
+    assert adapter.normalize_prose("  \n") == ""
+    assert adapter.heading_level("title", "References", None) == 2
+    assert adapter.clean_block_text("<table><tr></tr>").endswith("</table>")
+
+
+def test_formula_cleaning_balances_delimiters_without_changing_dates():
+    assert adapter.clean_block_text(r"\[x+y\]") == r"\[x+y\]"
+    assert adapter.clean_block_text(r"\[x+y").endswith(r"\]")
+    assert adapter.display_formula("$$a$$") == "$$\na\n$$"
+    assert adapter.clean_block_text("2026-12-23") == "2026-12-23"
+    assert adapter.clean_block_text("2026/12/23") == "2026/12/23"
+    assert adapter.clean_block_text("3÷2") == r"\( 3\div 2 \)"
+    assert adapter.normalize_arith("sin(x)+2") == r"\( sin(x)+2 \)"
+    assert adapter.normalize_arith("a-test") == "a-test"
+    assert adapter.simplify_left_right(r"\left(x+\left(y\right)\right)") == "(x+(y))"
+    tall = r"\left(\frac{a}{b}\right)"
+    assert adapter.simplify_left_right(tall) == tall
+    assert adapter.simplify_left_right(r"\right) x \left") == r"\right) x \left"
+    assert adapter.clean_formula_tail("") == adapter.normalize_arith("") == ""
+
+
+@pytest.mark.parametrize("html", [
+    "<table></table>",
+    '<table><tr><td colspan="two">X</td></tr></table>',
+    '<table><tr><th rowspan="2">X</th></tr></table>',
+    '<table><tr><td colspan="1200">X</td></tr></table>',
+])
+def test_invalid_or_excessive_spans_retain_original_html(html):
+    assert adapter.html_table_to_gfm(html) == html
+
+
+def test_table_export_handles_line_breaks_empty_trailing_header_and_unmatched_groups():
+    html = "<table><tr><th>A<br>B</th><th></th></tr><tr><td>5</td></tr></table>"
+    assert adapter.format_rag_text_block("table",html,None) == "| A<br>B |\n| --- |\n| 5 |"
+    assert adapter.assign_parent_groups([], [5, 1]) == ["", ""]
+    parents = [{"colspan":1,"text":"A"},{"colspan":5,"text":"B"}]
+    assert adapter.assign_parent_groups(parents,[1,2,3]) == ["A","B","B"]
+
+
+def test_hpd_adapter_rejects_bad_input_and_incomplete_models(monkeypatch):
+    from fastapi.testclient import TestClient
+    buf = io.BytesIO()
+    with Image.new("RGB", (40, 40)) as page:
+        page.save(buf,format="PNG")
+        with pytest.raises(HTTPException, match="page count"):
+            adapter.build_response([page], [])
+    payload = {"image":"data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")}
+    client = TestClient(adapter.app)
+    assert client.post("/ocr",content="{").status_code == 400
+    assert client.post("/ocr",json={"image":"eA=="}).status_code == 400
+    monkeypatch.setattr(adapter,"MAX_RENDER_PIXELS", 1000)
+    assert client.post("/ocr",json=payload).status_code == 413
+    monkeypatch.setattr(adapter,"MAX_RENDER_PIXELS", 2000)
+    with patch.object(adapter, "parse_page", AsyncMock(side_effect=HTTPException(502,"backend offline"))):
+        assert client.post("/ocr", json=payload).status_code == 502
+    with patch.object(adapter, "load_pages", return_value=[]):
+        assert client.post("/ocr", json=payload).status_code == 400
+    response = httpx.Response(200, json={"choices":[{"message":{"content":None}}]})
+    upstream = AsyncMock()
+    upstream.post.return_value = response
+    with Image.new("RGB", (3, 3)) as image:
+        with pytest.raises(HTTPException, match="invalid text"):
+            asyncio.run(adapter.parse_page(upstream,image,asyncio.Semaphore(1)))

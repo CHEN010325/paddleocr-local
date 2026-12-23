@@ -114,6 +114,6 @@ curl http://127.0.0.1:8000/api/parse -F 'modelId=ovisocr3' -F 'file=@document.pd
 
 历史第二代模型、缓存和任务保留。新服务会拒绝把旧模型适配器忽略任务参数后的结果当成任务执行成功。
 
-本机 TITAN V 12GB / 驱动 560.94 已启动 Docker、重建模型与工作台镜像，使用 PyTorch 2.7.0 CUDA 12.6、Transformers 5.14.1、FP16/SDPA。兼容镜像独立命名为 `pandocr-ovisocr3-transformers-cu126:latest`，避免误用 CUDA 12.9 的现代显卡镜像。默认图像预算 1,048,576 像素，每次推理后释放空闲 CUDA 缓存。
+TITAN V 兼容镜像 `pandocr-ovisocr3-transformers-cu126:latest` 使用 PyTorch 2.14.0 CUDA 12.6、Transformers 5.27.1 和 FP16/SDPA。默认图像预算 1,048,576 像素，每次推理后释放空闲 CUDA 缓存。该组合已通过 [Windows 原生推理验收](docs/project-review-2026-12-23.md)，新镜像仍需构建复验。早期 Docker 记录使用 PyTorch 2.7.0 和 Transformers 5.14.1。
 
 18个底层工具均通过真实权重 HTTP 样本测试，包含中文、公式、图表数值、票据抽取、Mermaid 和跨页表格。这些是已知样本验收，不代表任意文档准确率；Apple Silicon 未进行真机验收。自动文档流程的最新浏览器、导出和重启验证见[验收记录](docs/ovisocr3-validation.md)。

@@ -6,6 +6,8 @@ The default Windows one-click and Linux/Docker deployments show six models for o
 
 [简体中文](README.md) · [Quick start](QUICKSTART.md) · [CLI](CLI.md) · [Compatibility](docs/compatibility.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md)
 
+The managed document pipeline uses [PaddleOCR-VL 1.8](https://www.paddleocr.ai/main/en/version3.x/algorithm/PaddleOCR-VL/PaddleOCR-VL-1.8.html) with `PaddleOCR-VL-1.8-0.9B` and `PP-DocLayoutV4`. The previous `paddleocr-vl-1.6` ID resolves to 1.8 in managed mode. For multipage PDFs, the parsing settings can enable table merging and heading recovery within each batch. See the [validation report and outstanding dependency advisories](docs/project-review-2026-12-23.md) (Chinese).
+
 ![CI](https://github.com/CHEN010325/paddleocr-local/actions/workflows/ci.yml/badge.svg)
 ![License](https://img.shields.io/github/license/CHEN010325/paddleocr-local)
 ![Release](https://img.shields.io/github/v/release/CHEN010325/paddleocr-local?include_prereleases)

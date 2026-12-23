@@ -94,8 +94,8 @@ class OvisRuntimeTests(unittest.TestCase):
             ("custom", False, False, "custom"),
         ):
             torch = SimpleNamespace(
-                backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: mps)),
-                cuda=SimpleNamespace(is_available=lambda: cuda),
+                backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda value=mps: value)),
+                cuda=SimpleNamespace(is_available=lambda value=cuda: value),
                 float16="torch.float16",
                 bfloat16="torch.bfloat16",
                 float32="torch.float32",
@@ -159,6 +159,28 @@ class OvisRuntimeTests(unittest.TestCase):
         with patch.dict(sys.modules, {"torch": torch, "transformers": transformers}):
             self.assertEqual(parser.parse([Image.new("RGB", (2, 2))]), ["plain final"])
 
+    def test_saved_stop_criteria_keep_each_images_own_prompt_length(self):
+        criteria = []
+        def generate(**kwargs):
+            criteria.append(kwargs["stopping_criteria"][0])
+            return Tensor(12)
+
+        parser = object.__new__(adapter.TransformersOvisOCR3Parser)
+        parser.device = "cpu"
+        parser.processor = SimpleNamespace(
+            apply_chat_template=MagicMock(side_effect=[{"input_ids": Tensor(4)}, {"input_ids": Tensor(9)}]),
+            decode=MagicMock(return_value="Document title\none\ntwo\nDocument title"),
+        )
+        parser.model = SimpleNamespace(generate=generate)
+        with patch.dict(sys.modules, {
+            "torch": SimpleNamespace(inference_mode=lambda: _SyncContext()),
+            "transformers": SimpleNamespace(StoppingCriteria=object, StoppingCriteriaList=list),
+        }), patch.object(adapter, "OUTPUT_FORMAT", "markdown"), Image.new("RGB", (10, 10)) as image:
+            parser.parse([image, image])
+            tokens = Tensor(4 + adapter.RESTART_CHECK_INTERVAL)
+            self.assertTrue(criteria[0](tokens, None))
+            self.assertFalse(criteria[1](tokens, None))
+
     def test_mlx_initialization_and_parse(self):
         processor = object()
         model = SimpleNamespace(config="config")
@@ -218,7 +240,7 @@ class OvisRuntimeTests(unittest.TestCase):
         fake_document.__enter__.return_value = fake_document
         fake_document.__exit__.return_value = False
         fake_document.__len__.return_value = adapter.MAX_PAGES + 1
-        with patch.object(adapter.fitz, "open", return_value=fake_document), self.assertRaises(HTTPException):
+        with patch.object(fitz, "open", return_value=fake_document), self.assertRaises(HTTPException):
             adapter.render_pdf(pdf)
 
     def test_read_input_all_paths(self):
@@ -229,7 +251,7 @@ class OvisRuntimeTests(unittest.TestCase):
                 self.payload = payload
                 self.error = error
 
-            async def form(self):
+            async def form(self, **limits):
                 return self._form
 
             async def json(self):

@@ -28,6 +28,34 @@ curl http://127.0.0.1:8000/api/model-runtime
 
 接口只调用已经启用并就绪的模型；部署和启动可通过 WebUI、CLI 或 `/api/model-runtime/deploy`、`/api/model-runtime/switch` 完成。仓库内的完整 OpenAPI 快照见 `webui-openapi.json`，运行服务后始终可从 `/api/openapi.json` 获取同一份契约。交互式 `/docs` 和 `/redoc` 默认关闭，仅在设置 `PANDOCR_ENABLE_API_DOCS=1` 后启用；`/api/models` 的 `apiDocsEnabled` 字段可用于确认当前开关状态。
 
+## PaddleOCR-VL 1.8
+
+托管模式的 `modelId=paddleocr-vl-1.8` 对应 `PaddleOCR-VL-1.8-0.9B` 和 `PP-DocLayoutV4`，仍兼容 `paddleocr-vl-1.6`。外部模式的模型 ID 以用户配置为准。
+
+```bash
+curl http://127.0.0.1:8000/api/parse \
+  -H "Authorization: Bearer $PANDOCR_API_TOKEN" \
+  -F "modelId=paddleocr-vl-1.8" -F "file=@document.pdf" \
+  -F "useLayoutDeform=true" -F "visualize=false" \
+  -F "restructurePages=true" -F "mergeTables=true" -F "relevelTitles=true"
+```
+
+`useLayoutDeform` 控制几何矫正。`restructurePages` 默认关闭。开启后，`mergeTables`、`relevelTitles` 分别控制合表和标题分级，默认均为 `true`。整理范围限于同一次 1.8 多页 PDF 请求，分批提交的页面之间不会自动合并。
+
+托管服务先调用一次 `/layout-parsing` 取得原始版面，再将结构和 Markdown 图片交给同路径前缀的 `/restructure-pages`。第二次调用不重复识别 PDF。两步都校验页数，`layoutParsingResults` 保持逐页返回。
+
+- `prunedResult.parsing_res_list` 和 `markdown` 用于阅读和结构化导出。合并表格可能只在第一页保留内容，后续页保留定位框。
+- 开启多页整理时，`layoutParsingResults[i].sourceTextBlocks` 保存该页整理前的文字块。构建可搜索 PDF 时按此定位，避免续页文字被写到表格首页。
+- 服务不支持 `/restructure-pages`、缺页或返回无效版面结构会收到 HTTP 502，连接或读取超时返回 504。使用自建后端时请先确认支持该接口。
+
+PP-OCRv6 单独按每次最多 10 页拆分 PDF，并按原页序汇总。旧的 `/api/paddleocr-vl-1.6` 路由仍可使用，新调用建议使用 `/api/parse` 和明确的 `modelId`。
+
+## Unlimited-OCR-2 多页结果
+
+`modelId=unlimited-ocr` 时，顶层 `markdown` 是整份文档。`layoutParsingResults[i].markdown` 仅包含该页的正文和图片。模型显式返回 `<PAGE>` 时，分段的原始内容按页保留。多页请求中显式标记数量与输入页数不符会返回 HTTP 502。流式客户端需检查最终事件，不能把部分预览当作完成结果。
+
+没有显式标记时，适配器用版面位置和可用的原文定位文字块。对于缺少标记和版面块的纯文本，整段文字仅出现在首页，后续页保留空结果。此时请使用顶层 `markdown`，避免把正文当作已精确分页的内容。
+
 ## OvisOCR3 自动文档解析
 
 `POST /api/parse` 选择 `modelId=ovisocr3`，或使用 `POST /api/ovisocr3`。

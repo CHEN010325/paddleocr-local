@@ -1,4 +1,4 @@
-FROM python:3.12-slim@sha256:12316debbfb86890f6b2d825820612741ba527ad5a44e3902759141d572bfe8f
+FROM python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14
 
 WORKDIR /app
 
@@ -9,11 +9,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fonts-noto-cjk \
     && rm -rf /var/lib/apt/lists/*
 
+COPY requirements-bootstrap.txt ./
+RUN python -m pip install --no-cache-dir --require-hashes -r requirements-bootstrap.txt
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN python -m pip install --no-cache-dir -r requirements.txt && python -m pip check
 
 COPY server.py .
 COPY ocr_engines.py .
+COPY ocr_assets.py .
+COPY ocr_pages.py .
+COPY office_conversion.py .
+COPY upload_io.py .
+COPY ocr_text_layer.py .
 COPY exporters.py .
 COPY controller.py .
 COPY unlimited_ocr_adapter.py .

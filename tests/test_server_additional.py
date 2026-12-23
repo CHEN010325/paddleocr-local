@@ -261,7 +261,7 @@ class ServerAdditionalCoverageTests(unittest.TestCase):
                 files={"file": ("sample.txt", b"text", "text/plain")},
             )
 
-        self.assertEqual(missing_runtime.status_code, 500)
+        self.assertEqual(missing_runtime.status_code, 503)
         self.assertIn("LibreOffice", missing_runtime.json()["detail"])
         self.assertEqual(unsupported.status_code, 400)
 
@@ -281,7 +281,7 @@ class ServerAdditionalCoverageTests(unittest.TestCase):
     def test_ppocr_upstream_success_and_failure_always_release_slot(self):
         success_response = httpx.Response(
             200,
-            json={"result": {"ocrResults": []}},
+            json={"result": {"ocrResults": [{"prunedResult": {"rec_texts": []}}]}},
         )
         acquire = AsyncMock()
         release = AsyncMock()
@@ -301,7 +301,8 @@ class ServerAdditionalCoverageTests(unittest.TestCase):
                 )
             )
 
-        self.assertEqual(result["layoutParsingResults"], [])
+        self.assertEqual(len(result["layoutParsingResults"]), 1)
+        self.assertEqual(result["layoutParsingResults"][0]["ocrLines"], [])
         acquire.assert_awaited_once()
         release.assert_awaited_once()
 

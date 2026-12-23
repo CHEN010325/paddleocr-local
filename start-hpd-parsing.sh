@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-MODEL_PATH="$(hf download "${HPD_PARSING_MODEL_NAME:-PaddlePaddle/HPD-Parsing}" --quiet)"
+MODEL_NAME="${HPD_PARSING_MODEL_NAME:-PaddlePaddle/HPD-Parsing}"
+MODEL_REVISION="${HPD_PARSING_MODEL_REVISION:-91de80054c23ab4238e3d7073fa2b83c2a7e301e}"
+if [[ -d "$MODEL_NAME" ]]; then
+  MODEL_PATH="$MODEL_NAME"
+else
+  MODEL_PATH="$(hf download "$MODEL_NAME" --revision "$MODEL_REVISION" --quiet)"
+fi
 export MAX_PATCHES_WITH_RESIZE=true
 
 GPU_MEMORY_UTILIZATION="${HPD_PARSING_GPU_MEMORY_UTILIZATION:-auto}"

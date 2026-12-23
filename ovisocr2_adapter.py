@@ -3,16 +3,16 @@ import base64
 import io
 import json
 import logging
-import os
 import re
 import time
 from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
 from typing import Any
 
-import fitz
 from fastapi import FastAPI, HTTPException, Request
 from PIL import Image
+from ocr_pages import input_file_type, page_count as pdf_page_count, render_pages, run_inference
 from ovisocr3_config import resolve_model_settings, ovis_env
 from ovisocr3_tasks import (CATEGORIES, TASKS, DOCUMENT_TASKS, JSON_TASKS, PairRequest,
                            task_prompt, validate_options, decode_result, caption_markdown,
@@ -40,6 +40,7 @@ MAX_TOKENS = int(ovis_env("MAX_TOKENS", "16384"))
 PDF_DPI = int(ovis_env("PDF_DPI", "200"))
 MAX_PAGES = int(ovis_env("MAX_PAGES_PER_REQUEST", "50"))
 MAX_DOCUMENT_PAGES = int(ovis_env('MAX_DOCUMENT_PAGES', '400'))
+MAX_RENDER_PIXELS = max(1, int(ovis_env("MAX_RENDER_PIXELS", "60000000")))
 MIN_PIXELS = int(ovis_env("MIN_PIXELS", str(448 * 448)))
 MAX_PIXELS = int(ovis_env("MAX_PIXELS", str(2880 * 2880)))
 GDN_PREFILL_BACKEND = ovis_env("GDN_PREFILL_BACKEND", "triton")
@@ -196,6 +197,24 @@ class TransformersOvisOCR3Parser:
         import torch
         from transformers import StoppingCriteria, StoppingCriteriaList
 
+        processor = self.processor
+        clean_restarted_document = self.clean_restarted_document
+
+        class DocumentRestartStoppingCriteria(StoppingCriteria):
+            def __init__(self, prompt_length):
+                super().__init__()
+                self.prompt_length = prompt_length
+
+            def __call__(self, input_ids, scores, **kwargs):
+                if OUTPUT_FORMAT != 'markdown':
+                    return False
+                generated_length = input_ids.shape[-1] - self.prompt_length
+                if generated_length < RESTART_CHECK_INTERVAL or generated_length % RESTART_CHECK_INTERVAL:
+                    return False
+                text = processor.decode(input_ids[0][self.prompt_length:], skip_special_tokens=True)
+                text = re.sub(r"(?:(?<!\n)\n+)?<think>\s*</think>\n*", "\n\n", text).strip()
+                return clean_restarted_document(text) != text
+
         markdowns = []
         for image_index, image in enumerate(images):
             started_at = time.monotonic()
@@ -250,33 +269,13 @@ class TransformersOvisOCR3Parser:
                 input_length,
             )
 
-            processor = self.processor
-            clean_restarted_document = self.clean_restarted_document
-
-            class DocumentRestartStoppingCriteria(StoppingCriteria):
-                def __call__(self, input_ids, scores, **kwargs):
-                    if OUTPUT_FORMAT != 'markdown':
-                        return False
-                    generated_length = input_ids.shape[-1] - input_length
-                    if (
-                        generated_length < RESTART_CHECK_INTERVAL
-                        or generated_length % RESTART_CHECK_INTERVAL
-                    ):
-                        return False
-                    partial = processor.decode(
-                        input_ids[0][input_length:],
-                        skip_special_tokens=True,
-                    )
-                    partial = re.sub(r"(?:(?<!\n)\n+)?<think>\s*</think>\n*", "\n\n", partial).strip()
-                    return clean_restarted_document(partial) != partial
-
             with torch.inference_mode():
                 output_ids = self.model.generate(
                     **inputs,
                     max_new_tokens=MAX_TOKENS,
                     do_sample=False,
                     no_repeat_ngram_size=64 if OUTPUT_FORMAT == 'markdown' else 0,
-                    stopping_criteria=StoppingCriteriaList([DocumentRestartStoppingCriteria()]),
+                    stopping_criteria=StoppingCriteriaList([DocumentRestartStoppingCriteria(input_length)]),
                     use_cache=True,
                 )
             text = self.processor.decode(
@@ -406,16 +405,9 @@ def decode_file_payload(value: str) -> bytes:
         raise HTTPException(status_code=400, detail="Invalid base64 file payload") from error
 
 
-def render_pdf(file_bytes: bytes) -> list[Image.Image]:
-    scale = PDF_DPI / 72
-    with fitz.open(stream=file_bytes, filetype="pdf") as document:
-        if len(document) > MAX_PAGES:
-            raise HTTPException(status_code=400, detail=f"PDF exceeds the {MAX_PAGES}-page request limit")
-        return [
-            Image.open(io.BytesIO(page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False).tobytes("png")))
-            .convert("RGB")
-            for page in document
-        ]
+def render_pdf(file_bytes: bytes, start_page=0, page_limit=None) -> list[Image.Image]:
+    return render_pages(file_bytes, dpi=PDF_DPI, max_pages=MAX_PAGES, max_pixels=MAX_RENDER_PIXELS,
+                        start=start_page, limit=page_limit)
 
 
 def prepare_images(file_bytes: bytes, file_type: int | None) -> tuple[list[Image.Image], int]:
@@ -423,29 +415,55 @@ def prepare_images(file_bytes: bytes, file_type: int | None) -> tuple[list[Image
     if resolved_type == 0:
         return render_pdf(file_bytes), resolved_type
     try:
-        return [Image.open(io.BytesIO(file_bytes)).convert("RGB")], resolved_type
-    except Exception as error:
+        with Image.open(io.BytesIO(file_bytes)) as source:
+            if source.width * source.height > MAX_RENDER_PIXELS:
+                raise HTTPException(413, "Image exceeds the OvisOCR3 pixel limit")
+            return [source.convert("RGB")], resolved_type
+    except (OSError, ValueError, Image.DecompressionBombError) as error:
         raise HTTPException(status_code=400, detail="Unsupported or corrupt image") from error
+
+
+async def source_pages(file_bytes, kind):
+    if kind == 0:
+        count = await asyncio.to_thread(pdf_page_count, file_bytes, MAX_PAGES)
+        for index in range(count):
+            page, = await asyncio.to_thread(render_pdf, file_bytes, index, 1)
+            yield index, page
+    else:
+        pages, _ = await asyncio.to_thread(prepare_images, file_bytes, 1)
+        if not pages:
+            raise HTTPException(400, "No images were produced for OCR")
+        yield 0, pages[0]
 
 
 async def read_input(request: Request) -> tuple[bytes, int | None]:
     content_type = request.headers.get("content-type", "")
     if "multipart/form-data" in content_type:
-        form = await request.form()
-        upload = form.get("file")
-        if not upload or not hasattr(upload, "read"):
-            raise HTTPException(status_code=400, detail="Missing multipart field: file")
-        value = form.get("fileType")
-        return await upload.read(), int(value) if value not in (None, "") else None
-    try:
-        payload = await request.json()
-    except Exception as error:
-        raise HTTPException(status_code=400, detail="Invalid JSON payload") from error
-    raw_file = payload.get("file") or payload.get("image")
-    if not raw_file:
-        raise HTTPException(status_code=400, detail="Missing JSON field: file")
-    value = payload.get("fileType")
-    return decode_file_payload(str(raw_file)), int(value) if value is not None else None
+        form = await request.form(max_part_size=32 * 1024 * 1024, max_files=1)
+        try:
+            upload = form.get("file")
+            if not upload or not hasattr(upload, "read"):
+                raise HTTPException(status_code=400, detail="Missing multipart field: file")
+            kind = input_file_type(form.get("fileType"))
+            content = await upload.read()
+        finally:
+            if hasattr(form, "close"):
+                await form.close()
+    else:
+        try:
+            payload = await request.json()
+        except Exception as error:
+            raise HTTPException(status_code=400, detail="Invalid JSON payload") from error
+        if not isinstance(payload, dict):
+            raise HTTPException(422, "Expected an OCR request object")
+        raw_file = payload.get("file") or payload.get("image")
+        if not raw_file or not isinstance(raw_file, str):
+            raise HTTPException(status_code=400, detail="Missing JSON field: file")
+        kind = input_file_type(payload.get("fileType"))
+        content = decode_file_payload(raw_file)
+    if not content:
+        raise HTTPException(400, "The OCR input is empty")
+    return content, kind
 
 
 def crop_visual_regions(markdown: str, page: Image.Image, page_index: int) -> tuple[str, dict[str, str], list[dict]]:
@@ -505,7 +523,7 @@ def build_response(
         raise HTTPException(status_code=502, detail='OvisOCR3 page result count does not match input')
     results = []
     rendered_pages = []
-    for index, (markdown, page) in enumerate(zip(markdowns, pages)):
+    for index, (markdown, page) in enumerate(zip(markdowns, pages, strict=True)):
         page_index = page_offset + index
         structured_blocks = None
         if output_format == 'structured':
@@ -515,7 +533,7 @@ def build_response(
             crop_markdown = {tuple(b['block_bbox']): b['block_content'] for b in blocks}
             for block in structured_blocks:
                 block['block_content'] = BBOX_IMAGE_RE.sub(
-                    lambda m: crop_markdown.get(tuple(int(v) for v in m.groups()), ''),
+                    lambda m, crops=crop_markdown: crops.get(tuple(int(v) for v in m.groups()), ''),
                     block['block_content'],
                 )
             blocks = structured_blocks
@@ -577,7 +595,7 @@ def infer_task(parser, images, prompt, *, max_tokens=None):
                     logger.warning('Could not release inactive CUDA cache after inference', exc_info=True)
 
 
-def build_task_response(task, options, raws, pages, file_type):
+def build_task_response(task, options, raws, pages, file_type, *, page_offset=0):
     outputs = [decode_result(task, raw, options) for raw in raws]
     if task in {'document_structured', 'document_markdown', 'figure_captioning'}:
         projected = raws
@@ -593,7 +611,7 @@ def build_task_response(task, options, raws, pages, file_type):
                         content = f'<img src="images/bbox_{box}.jpg" />\n\n' + content
                     blocks.append(dict(block, content=content))
                 projected.append(json.dumps(blocks, ensure_ascii=False))
-        response = build_response(projected, pages, file_type,
+        response = build_response(projected, pages, file_type, page_offset=page_offset,
                                   output_format='markdown' if task == 'document_markdown' else 'structured')
     else:
         results, texts = [], []
@@ -607,7 +625,7 @@ def build_task_response(task, options, raws, pages, file_type):
                 blocks = [{'block_bbox': box, 'block_label': 'text', 'block_content': value['answer']}]
             text = '```json\n' + json.dumps(value, ensure_ascii=False, indent=2) + '\n```' if task in JSON_TASKS else str(value)
             texts.append(text)
-            results.append({'parser': 'ovisocr3', 'pageIndex': index, 'width': 1000, 'height': 1000,
+            results.append({'parser': 'ovisocr3', 'pageIndex': page_offset + index, 'width': 1000, 'height': 1000,
                             'parsing_res_list': blocks, 'markdown': {'text': text, 'images': {}}})
         response = {'markdown': '\n\n---\n\n'.join(texts), 'images': {}, 'layoutParsingResults': results,
                     'model': MODEL_NAME, 'fileType': file_type}
@@ -658,7 +676,7 @@ async def run_task_request(request, file_bytes, file_type):
         pages = PDFPages(file_bytes, cached, stage1_task, dpi=PDF_DPI, max_pages=MAX_DOCUMENT_PAGES)
         parser = await get_parser()
         async with INFERENCE_LOCK:
-            enhanced = await asyncio.to_thread(enhance_document, pages, [record['rawOutput'] for record in cached],
+            enhanced = await run_inference(enhance_document, pages, [record['rawOutput'] for record in cached],
                                               stage1_task, lambda images, prompt: infer_task(parser, images, prompt))
         markdown = enhanced.pop('markdown')
         if task == 'document_auto':
@@ -676,56 +694,57 @@ async def run_task_request(request, file_bytes, file_type):
             await recover_document_figures(response, file_bytes)
             response['layoutParsingResults'] = []
         return response
-    pages, resolved_type = prepare_images(file_bytes, file_type)
-    if not pages:
-        raise HTTPException(400, 'No source pages')
-    try:
-        prompt = task_prompt(stage1_task, options)
-        parser = await get_parser()
-        raws = []
-        document_extras = []
-        for page in pages:
+    resolved_type = file_type if file_type is not None else (0 if file_bytes.startswith(b"%PDF-") else 1)
+    prompt = task_prompt(stage1_task, options)
+    raws, outputs, results, markdowns = [], [], [], []
+    images = {}
+    async for index, page in source_pages(file_bytes, resolved_type):
+        try:
+            parser = await get_parser()
             async with INFERENCE_LOCK:
                 if task == 'document_auto':
-                    from ovisocr3_document import parse_document_page
-                    raw, extras, source_blocks = await asyncio.to_thread(
-                        parse_document_page, page, lambda images, prompt: infer_task(parser, images, prompt),
-                        refine=lambda images, prompt: infer_task(parser, images, prompt,
+                    from ovisocr3_document import parse_document_page, document_supplement
+                    raw, extras, source_blocks = await run_inference(
+                        parse_document_page, page, partial(infer_task, parser),
+                        refine=partial(infer_task, parser,
                             max_tokens=max(256, int(ovis_env('DOCUMENT_TOOL_MAX_TOKENS', '2048')))))
-                    raws.append(raw)
-                    document_extras.append((extras, source_blocks))
                 else:
-                    raws.append(await asyncio.to_thread(infer_task, parser, [page], prompt))
-        response = build_task_response(stage1_task, options, raws, pages, resolved_type)
-        if task == 'document_auto':
-            for result, (extras, source_blocks) in zip(response['layoutParsingResults'], document_extras):
-                from ovisocr3_document import document_supplement
+                    raw = await run_inference(infer_task, parser, [page], prompt)
+            part = build_task_response(stage1_task, options, [raw], [page], resolved_type, page_offset=index)
+            result = part["layoutParsingResults"][0]
+            if task == 'document_auto':
                 result.update(documentExtras=extras, sourceTextBlocks=source_blocks, searchableText=True)
                 supplement = document_supplement(extras)
                 if supplement:
                     result['markdown']['text'] += '\n\n' + supplement
-        if cross_page and len(pages) > 1:
-            from ovisocr3_crosspage import enhance_document
-            parser = await get_parser()
-            async with INFERENCE_LOCK:
-                enhanced = await asyncio.to_thread(enhance_document, pages, raws, stage1_task,
-                                                  lambda images, prompt: infer_task(parser, images, prompt))
-            response['originalMarkdown'] = response['markdown']
-            response['markdown'] = enhanced.pop('markdown')
-            response['images'].update(enhanced.pop('images'))
-            response['enhancement'] = enhanced
-        if task == 'document_auto':
-            from ovisocr3_document import append_document_supplements
-            response['markdown'] = append_document_supplements(response['markdown'], response['layoutParsingResults'])
-            if 'originalMarkdown' in response:
-                response['originalMarkdown'] = append_document_supplements(response['originalMarkdown'], response['layoutParsingResults'])
-        response['task'] = task
-        if task == 'document_auto' and resolved_type == 0:
-            await recover_document_figures(response, file_bytes)
-        return response
-    finally:
-        for page in pages:
+            raws.append(raw)
+            outputs.extend(part["taskResults"])
+            results.append(result)
+            markdowns.append(part["markdown"])
+            images.update(part["images"])
+        finally:
             page.close()
+    response = {"task": task, "markdown": "\n\n---\n\n".join(markdowns), "images": images,
+                "layoutParsingResults": results, "model": MODEL_NAME, "fileType": resolved_type,
+                "taskResults": outputs, "rawOutputs": raws}
+    if cross_page and len(results) > 1:
+        from ovisocr3_crosspage import PDFPages, enhance_document
+        pages = PDFPages(file_bytes, results, stage1_task, dpi=PDF_DPI, max_pages=MAX_PAGES)
+        async with INFERENCE_LOCK:
+            enhanced = await run_inference(enhance_document, pages, raws, stage1_task,
+                                           lambda images, prompt: infer_task(parser, images, prompt))
+        response['originalMarkdown'] = response['markdown']
+        response['markdown'] = enhanced.pop('markdown')
+        response['images'].update(enhanced.pop('images'))
+        response['enhancement'] = enhanced
+    if task == 'document_auto':
+        from ovisocr3_document import append_document_supplements
+        response['markdown'] = append_document_supplements(response['markdown'], results)
+        if 'originalMarkdown' in response:
+            response['originalMarkdown'] = append_document_supplements(response['originalMarkdown'], results)
+        if resolved_type == 0:
+            await recover_document_figures(response, file_bytes)
+    return response
 
 
 @app.post('/crosspage')
@@ -743,7 +762,7 @@ async def crosspage_pair(payload: PairRequest):
         prompt = task_prompt('crosspage_table') + '\n\nInput Markdown:\n\n' + context
         parser = await get_parser()
         async with INFERENCE_LOCK:
-            raw = await asyncio.to_thread(infer_task, parser, images, prompt)
+            raw = await run_inference(infer_task, parser, images, prompt)
         return {'task':'crosspage_table', 'taskResult':decode_result('crosspage_table', raw), 'rawOutput':raw}
     finally:
         for image in images:
@@ -757,37 +776,18 @@ async def ocr(request: Request):
     if any(key in payload for key in ('task', 'enhanceOnly', 'crossPageTables')):
         return await run_task_request(request, file_bytes, file_type)
     resolved_type = file_type if file_type is not None else (0 if file_bytes.startswith(b"%PDF-") else 1)
-    if resolved_type != 0:
-        pages, resolved_type = prepare_images(file_bytes, resolved_type)
-        if not pages:
-            raise HTTPException(status_code=400, detail="No images were produced for OCR")
-        parser = await get_parser()
-        async with INFERENCE_LOCK:
-            markdowns = await asyncio.to_thread(parser.parse, pages)
-        return build_response(markdowns, pages, resolved_type)
-
-    parser = await get_parser()
-    scale = PDF_DPI / 72
-    markdown_pages: list[str] = []
-    all_images: dict[str, str] = {}
-    all_results: list[dict] = []
-    with fitz.open(stream=file_bytes, filetype="pdf") as document:
-        if len(document) < 1:
-            raise HTTPException(status_code=400, detail="PDF contains no pages")
-        if len(document) > MAX_PAGES:
-            raise HTTPException(status_code=400, detail=f"PDF exceeds the {MAX_PAGES}-page request limit")
-        for page_index in range(len(document)):
-            pixmap = document[page_index].get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
-            page = Image.open(io.BytesIO(pixmap.tobytes("png"))).convert("RGB")
-            try:
-                async with INFERENCE_LOCK:
-                    markdown = (await asyncio.to_thread(parser.parse, [page]))[0]
-                chunk = build_response([markdown], [page], resolved_type, page_offset=page_index)
-                markdown_pages.append(chunk["markdown"])
-                all_images.update(chunk["images"])
-                all_results.extend(chunk["layoutParsingResults"])
-            finally:
-                page.close()
+    markdown_pages, all_results, all_images = [], [], {}
+    async for page_index, page in source_pages(file_bytes, resolved_type):
+        try:
+            parser = await get_parser()
+            async with INFERENCE_LOCK:
+                markdowns = await run_inference(parser.parse, [page])
+            chunk = build_response(markdowns, [page], resolved_type, page_offset=page_index)
+            markdown_pages.append(chunk["markdown"])
+            all_images.update(chunk["images"])
+            all_results.extend(chunk["layoutParsingResults"])
+        finally:
+            page.close()
     return {
         "markdown": "\n\n---\n\n".join(markdown_pages),
         "images": all_images,

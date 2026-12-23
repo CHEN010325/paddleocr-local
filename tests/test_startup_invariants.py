@@ -269,7 +269,8 @@ def test_macos_launcher_requires_exactly_one_model():
     assert 'PANDOCR_ENABLE_UNLIMITED_OCR="${PANDOCR_ENABLE_UNLIMITED_OCR:-0}"' in test_macos
     assert 'Testing Unlimited-OCR-2 adapter health' in test_macos
     assert 'http://${UNLIMITED_OCR_HOST}:${UNLIMITED_OCR_API_PORT}/health' in test_macos
-    assert 'Unlimited-OCR-2 is missing from /api/models' in test_macos
+    assert '("unlimited-ocr", "Unlimited-OCR-2")' in test_macos
+    assert '{label} is missing from /api/models' in test_macos
     assert 'PANDOCR_MACOS_BACKEND="$PANDOCR_MACOS_BACKEND"' in one_click
     assert 'PANDOCR_ENABLE_UNLIMITED_OCR=1' in one_click
     assert 'unlimited-ocr' in controller.split('MODEL_IDS =', 1)[1].split('\n', 1)[0]

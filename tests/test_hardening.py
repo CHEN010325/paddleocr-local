@@ -1,4 +1,5 @@
 import asyncio
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -323,28 +324,26 @@ def test_office_converter_limit_health_and_conversion_paths(tmp_path):
             run(office_converter.convert(unsupported))
         assert error.value.status_code == 400
 
-        async def successful_run(*args, **kwargs):
-            command = args[1]
-            out_dir = Path(command[command.index("--outdir") + 1])
-            (out_dir / "sample.pdf").write_bytes(b"%PDF-result")
+        def successful_run(command, **kwargs):
+            Path(command[-1]).with_suffix(".pdf").write_bytes(b"%PDF-result")
             return SimpleNamespace(returncode=0)
 
-        with patch.object(office_converter, "run_in_threadpool", successful_run):
+        with patch.object(subprocess, "run", successful_run):
             response = run(office_converter.convert(FakeUpload([b"doc", b""])))
             assert response.body == b"%PDF-result"
 
-        async def failed_run(*args, **kwargs):
+        def failed_run(*args, **kwargs):
             return SimpleNamespace(returncode=1)
 
-        with patch.object(office_converter, "run_in_threadpool", failed_run):
+        with patch.object(subprocess, "run", failed_run):
             with pytest.raises(HTTPException) as error:
                 run(office_converter.convert(FakeUpload([b"doc", b""])))
             assert error.value.status_code == 500
 
-        async def timed_out(*args, **kwargs):
-            raise office_converter.subprocess.TimeoutExpired("soffice", 180)
+        def timed_out(*args, **kwargs):
+            raise subprocess.TimeoutExpired("soffice", 180)
 
-        with patch.object(office_converter, "run_in_threadpool", timed_out):
+        with patch.object(subprocess, "run", timed_out):
             with pytest.raises(HTTPException) as error:
                 run(office_converter.convert(FakeUpload([b"doc", b""])))
             assert error.value.status_code == 504

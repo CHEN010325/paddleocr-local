@@ -2,11 +2,24 @@
 
 ## Unreleased
 
+### PaddleOCR-VL 1.8 与多模型适配
+
+- 托管模式兼容旧版 1.6 ID，保留外部引擎的自定义 ID。打通 1.8 几何矫正和可选的批内跨页表格、标题整理。合表后保留每一页的原文定位与 PDF 搜索文字。
+- PP-OCRv6 按 10 页分段，校验总页数，避免长 PDF 少页仍返回成功。改进 PDF 资源回收、同名 Office 文件并发转换和上传取消清理。
+- 修复任务保存中断、重新识别失败导致的结果丢失，统一 PP-OCRv6 校对与导出。修复移动端设置被遮挡、跨页表格多余占位、公式编号与原文定位问题。
+- 只改任务状态时保留旧版内嵌结果，缺少已声明的结果文件时拒绝覆盖。导出可搜索 PDF 期间保护对应的原件。旧任务未填写名称时可按原文件名搜索。
+- CLI 按服务实际开放的模型选择默认值。修复同名图片引用冲突，写入失败时恢复已有导出文件，避免比较报告覆盖同名文档。
+- Office 镜像加入 LibreOffice Math，修复 DOCX 转 PDF 后只剩公式编号的问题。改进可编辑公式的根式、重音和多行对齐，修复并发首次导出可能错误使用降级渲染的问题。
+- PP-OCRv6 的图片校对区跟随原图缩放，点击区域和无障碍名称同步更新。完整且页序一致的 PDF 支持双向同步滚动。
+- 修复 HPD 缓存回退、Unlimited-OCR-2 设备与精度不一致、OvisOCR3 旧显卡选择和 macOS 启动预检问题。验证范围及待解决事项见[审查报告](docs/project-review-2026-12-23.md)。
+- macOS 重复启动时检查控制器端口、解释器和服务地址。更换 API 或控制器令牌后使新配置生效，服务状态文件不记录令牌明文。
+
 ### CI 与依赖审计
 
-- 更新 DOMPurify 和 brace-expansion 的安全版本，同步浏览器使用的 DOMPurify 文件。
-- 更新 Pillow 至 13.0.0、pypdf 至 6.21.3；需要 Pillow 的独立 Python 适配镜像改用 Python 3.12。
-- macOS Unlimited-OCR 环境恢复安全的 Transformers 5.14.1 pin；官方 CUDA 环境保持隔离，原生 MPS 仍未验收。
+- 更新前端锁文件与本地 DOMPurify 资源。增加 Ruff、逐模块覆盖率、真实浏览器和并发 Office 验证。
+- Web 环境使用 Pillow 13.0.0、pypdf 7.4.2。CI 审计解析后的 Python 依赖，保留未解决告警。
+- macOS MLX、Ovis、HPD 和 Unlimited-OCR-2 使用 Transformers 5.27.1。为固定版本的 Unlimited-OCR-2 增加专用加载兼容处理，保留分页位置编码，修复流式预览与保存内容不一致。MPS 尚未验收。
+- CPU 和 Office 部署采用只读根目录、临时写入区和独立数据卷。Python slim 镜像安装带哈希校验的 pip，并在构建期间检查依赖。
 - 字体回退测试显式模拟损坏字体，避免 macOS 缺少预设系统字体时错误拦截 Pillow 的内置回退。
 
 ### Unlimited-OCR-2
@@ -23,7 +36,6 @@
 - 加入独立外部 OCR 引擎协议层，支持 OpenAI vision、Paddle layout-parsing、统一 API，UI 根据服务目录选择，模型生命周期由部署者管理（#12）。
 - 记录 Unlimited-OCR 实验目录的按需启用方式（#6）和低显存预检限制（#7）。
 - 修复自定义 WebUI 端口导致本机上传被来源检查拒绝的问题。
-- pypdf 升级至 6.16.1，修复依赖审计报告的已知漏洞。
 - OvisOCR2 和实验性 HPD macOS 单设备加载移除不需要的 Accelerate 显式依赖，避免引入未修复的 checkpoint 路径漏洞；Transformers 5 已不使用旧 `low_cpu_mem_usage` 参数。
 - CI 增加 Windows/macOS/Linux 检查矩阵及无 GPU 的真实 CPU 图片/PDF smoke 作业。
 

@@ -1,7 +1,6 @@
 from unittest.mock import MagicMock, patch
 from types import SimpleNamespace as NS
 import sys
-import pytest
 
 
 def test_volta_auto_dtype_uses_fp16_instead_of_unsupported_bf16():

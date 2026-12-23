@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import bisect
+from collections import Counter
 import html
 import io
 import os
@@ -30,8 +31,7 @@ from openpyxl.utils import get_column_letter
 from pypdf import PdfReader, PdfWriter
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.utils import ImageReader
-from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+from ocr_text_layer import SearchLine, coordinate_size, page_transform, relative_box, render_text_layers, split_block
 from reportlab.pdfgen import canvas
 
 try:
@@ -115,7 +115,6 @@ LATEX_COMMAND_NAMES = frozenset(
         "tag",
         "displaystyle",
         "textstyle",
-        "scriptstyle",
         "scriptstyle",
         "ldots",
         "cdots",
@@ -698,8 +697,8 @@ def _layout_html_table(
     values: dict[tuple[int, int], str] = {}
     merges: list[tuple[int, int, int, int]] = []
     row_has_span: list[bool] = []
-    max_row = len(raw_rows) - 1
     max_column = -1
+    expanded_cells = 0
     for row_index, cells in enumerate(raw_rows):
         column_index = 0
         row_has_span.append(False)
@@ -708,9 +707,15 @@ def _layout_html_table(
                 column_index += 1
             rowspan = max(1, int(rowspan or 1))
             colspan = max(1, int(colspan or 1))
+            expanded_cells += rowspan * colspan
+            if (row_index + rowspan > len(raw_rows) or column_index + colspan > 16_384
+                    or expanded_cells > 1_048_576 or (column_index + colspan) * len(raw_rows) > 1_048_576):
+                raise ExportError("Invalid or excessive table span. Check the source HTML or split the table.")
             values[(row_index, column_index)] = value
             for target_row in range(row_index, row_index + rowspan):
                 for target_column in range(column_index, column_index + colspan):
+                    if (target_row, target_column) in occupied:
+                        raise ExportError("Table cells overlap. Check the source HTML row and column spans.")
                     occupied.add((target_row, target_column))
             if rowspan > 1 or colspan > 1:
                 merges.append(
@@ -722,21 +727,21 @@ def _layout_html_table(
                     )
                 )
                 row_has_span[-1] = True
-            max_row = max(max_row, row_index + rowspan - 1)
             max_column = max(max_column, column_index + colspan - 1)
             column_index += colspan
     if max_column < 0:
         return None
     rows = [
         [values.get((row, column), "") for column in range(max_column + 1)]
-        for row in range(max_row + 1)
+        for row in range(len(raw_rows))
     ]
     header_rows = 0
     for has_span in row_has_span:
         if not has_span:
             break
         header_rows += 1
-    header_rows = min(max(1, header_rows), len(rows))
+    top_span = max((cell[1] for cell in raw_rows[0]), default=1)
+    header_rows = min(max(1, header_rows, top_span), len(rows))
     return HtmlTableSpec(rows=rows, merges=merges, header_rows=header_rows)
 
 
@@ -751,6 +756,7 @@ class _HtmlTableParser(HTMLParser):
         self.current_cell: list[str] | None = None
         self.current_rowspan = 1
         self.current_colspan = 1
+        self.rows_in_span = 0
 
     def handle_starttag(self, tag: str, attrs) -> None:
         tag = tag.lower()
@@ -788,17 +794,21 @@ class _HtmlTableParser(HTMLParser):
                 )
             )
             self.current_cell = None
+            self.rows_in_span = max(self.rows_in_span, self.current_rowspan)
             self.current_rowspan = 1
             self.current_colspan = 1
         elif tag == "tr" and self.current_row is not None:
-            if self.current_row:
+            # Ignore stray empty rows, but retain rows covered by earlier cells.
+            if self.current_row or self.rows_in_span:
                 self.rows.append(self.current_row)
+                self.rows_in_span -= 1
             self.current_row = None
         elif tag == "table":
             table = _layout_html_table(self.rows)
             if table is not None:
                 self.tables.append(table)
             self.rows = []
+            self.rows_in_span = 0
 
 
 def _iter_html_elements(
@@ -1096,7 +1106,6 @@ def _load_formula_rasterizer():
     with _MATH_RENDER_LOCK:
         if _MATH_RENDERER_READY:
             return _MATH_TO_IMAGE, _MATH_FONT_PROPERTIES
-        _MATH_RENDERER_READY = True
         try:
             cache_dir = Path(tempfile.gettempdir()) / "pandocr-matplotlib"
             cache_dir.mkdir(parents=True, exist_ok=True)
@@ -1115,6 +1124,9 @@ def _load_formula_rasterizer():
             # callers then fall back to OMML/plain text below.
             _MATH_TO_IMAGE = None
             _MATH_FONT_PROPERTIES = None
+        # Publish readiness only once both references are stable. A concurrent
+        # export must wait here instead of caching a text fallback on first use.
+        _MATH_RENDERER_READY = True
     return _MATH_TO_IMAGE, _MATH_FONT_PROPERTIES
 
 
@@ -1236,12 +1248,15 @@ def _render_formula_text_image(text: str, *, font_size: int = 24) -> Image.Image
 def _render_mathtext_piece(source: str, *, font_size: float = 12.0) -> Image.Image:
     """Render one non-array math fragment to a transparent PNG image."""
 
+    value = _mathtext_source(source)
+    # A space-only math box has zero glyph height. Keep an empty array cell
+    # transparent and sized without asking mathtext to divide by that height.
+    if not value or re.fullmatch(r"(?:\\(?:[,;:! ]|q?quad)|\s)+", value):
+        em = max(1, round(font_size * FORMULA_IMAGE_DPI / 72))
+        return Image.new("RGBA", (em if "quad" in value else max(1, em // 4), em), (255, 255, 255, 0))
     math_to_image, font_properties = _load_formula_rasterizer()
     if math_to_image is None or font_properties is None:
         return _render_formula_text_image(source)
-    value = _mathtext_source(source)
-    if not value:
-        value = r"\;"
     try:
         stream = io.BytesIO()
         prop = font_properties(size=font_size)
@@ -1279,7 +1294,7 @@ def _compose_array_formula(source: str, *, font_size: float = 12.0) -> Image.Ima
         if not row:
             continue
         cells = _split_formula_cells(row)
-        cell_images = [_render_mathtext_piece(cell or r"\;", font_size=font_size) for cell in cells]
+        cell_images = [_render_mathtext_piece(cell, font_size=font_size) for cell in cells]
         row_height = max(image.height for image in cell_images)
         row_width = sum(image.width for image in cell_images) + max(0, len(cell_images) - 1) * 24
         row_image = Image.new("RGBA", (row_width, row_height), (255, 255, 255, 0))
@@ -1394,6 +1409,67 @@ def _append_formula_image(
         return False
 
 
+_OMML_ACCENTS = {"^": "\u0302", "~": "\u0303", "˙": "\u0307", "¨": "\u0308"}
+
+
+def _normalize_native_equations(root, body: str) -> None:
+    """Keep editable equations intact when read by Word and LibreOffice Math."""
+    for radical in root.iter(qn("m:rad")):
+        if radical.find(qn("m:deg")) is None:
+            # An omitted degree makes Writer consume the radicand as the index.
+            properties = OxmlElement("m:radPr")
+            hidden = OxmlElement("m:degHide")
+            hidden.set(qn("m:val"), "1")
+            properties.append(hidden)
+            radical.insert(0, properties)
+            radical.insert(1, OxmlElement("m:deg"))
+
+    # The converter encodes accents as separate upper limits, leaving a
+    # line-sized gap between the base and the mark in Office applications.
+    for upper in root.iter(qn("m:limUpp")):
+        limit = upper.find(qn("m:lim"))
+        if limit is None or not (accent := _OMML_ACCENTS.get("".join(limit.itertext()))):
+            continue
+        upper.tag = qn("m:acc")
+        upper.remove(limit)
+        properties = OxmlElement("m:accPr")
+        char = OxmlElement("m:chr")
+        char.set(qn("m:val"), accent)
+        properties.append(char)
+        upper.insert(0, properties)
+
+    if not re.search(r"\\begin\{(?:array|align\*?)\}", body):
+        return
+    # mathml2omml represents aligned equations as a matrix. A cell starting
+    # with '=' has no left operand in StarMath. Only join complete equation
+    # rows, preserving optional automatic numbering and ordinary data matrices.
+    for matrix in list(root.iter(qn("m:m"))):
+        operators = []
+        for row in matrix:
+            if row.tag != qn("m:mr") or len(row) not in (2, 3):
+                break
+            if len(row) == 3 and not re.fullmatch(r"\(\d+\)", "".join(row[2].itertext())):
+                break
+            operator = next((t for t in row[1].iter(qn("m:t")) if t.text), None)
+            if operator is None or operator.text not in {"=", "≤", "≥", "≠", "≈", "<", ">"}:
+                break
+            operators.append(operator)
+        if not operators or len(operators) != len(matrix):
+            continue
+        matrix.tag = qn("m:eqArr")
+        for row, operator in zip(list(matrix), operators, strict=True):
+            run = operator.getparent()
+            props = run.find(qn("m:rPr"))
+            if props is None:
+                props = OxmlElement("m:rPr")
+                run.insert(0, props)
+            props.append(OxmlElement("m:aln"))
+            line = row[0]
+            for cell in row[1:]:
+                line.extend(list(cell))
+            matrix.replace(row, line)
+
+
 def _formula_omml(source: str, *, display: bool = False):
     """Build a real Word math object from a LaTeX formula, if supported."""
     if not (_latex_to_mathml and _mathml_to_omml):
@@ -1424,12 +1500,13 @@ def _formula_omml(source: str, *, display: bool = False):
             box = root[0]
             if len(box) == 1 and box[0].tag == f"{{{MATH_NS}}}e":
                 root[:] = list(box[0])
+        _normalize_native_equations(root, body)
         if display:
             wrapper = OxmlElement("m:oMathPara")
             wrapper.append(root)
             return wrapper
         return root
-    except (Exception,):
+    except Exception:
         return None
 
 
@@ -1630,7 +1707,6 @@ def _configure_table_geometry(
     *,
     total_width: int = 9360,
 ) -> None:
-    column_count = len(rows[0])
     table.alignment = WD_TABLE_ALIGNMENT.LEFT
     table.autofit = False
     column_widths = _table_column_widths(rows, total_width)
@@ -1897,19 +1973,14 @@ def _add_docx_table(
         and header_text[0] in {"name", "parameter", "key"}
         and header_text[1] in {"value", "setting", "result"}
     )
-    for row_index, values in enumerate(rows):
-        for column_index, value in enumerate(values):
-            cell = table.cell(row_index, column_index)
+    for row_index, (row, values) in enumerate(zip(table.rows, rows, strict=True)):
+        for column_index, (cell, value) in enumerate(zip(row.cells, values, strict=True)):
             paragraph = cell.paragraphs[0]
             _add_inline_markdown(
                 paragraph,
-                str(value)
-                .replace("<br>", "\n")
-                .replace("<br/>", "\n")
-                # PaddleOCR-VL serializes line breaks inside HTML table cells
-                # as the two literal characters ``\\n``.  Turn those back
-                # into real paragraph breaks before writing DOCX runs.
-                .replace(r"\n", "\n"),
+                # Preserve Windows paths and LaTeX commands beginning with \n.
+                re.sub(r"(?<!\\)\\n(?![a-zA-Z])", "\n", str(value))
+                .replace("<br>", "\n").replace("<br/>", "\n"),
                 table_cell=True,
             )
             paragraph.paragraph_format.space_after = Pt(0)
@@ -2176,30 +2247,54 @@ def build_docx(task: dict) -> bytes:
 def _safe_excel_value(value: object) -> str:
     text = plain_markdown_text(value).replace("<br>", "\n").replace("<br/>", "\n")
     if text.startswith(FORMULA_PREFIXES):
-        return "'" + text
+        text = "'" + text
+    if len(text) > 32_767:
+        raise ExportError("An Excel cell exceeds 32,767 characters. Split the cell or export Markdown.")
     return text
+
+
+def _spreadsheet_tables(markdown: str) -> Iterable[HtmlTableSpec]:
+    """Emit both syntaxes in source order, ignoring examples in fenced code."""
+    source = _without_fenced_code(normalize_markdown(markdown))
+    cursor = 0
+    for match in _iter_html_tables(source):
+        for rows in extract_markdown_tables(source[cursor:match.start()]):
+            yield HtmlTableSpec(rows=rows, merges=[])
+        parser = _HtmlTableParser()
+        parser.feed(match.group())
+        yield from parser.tables
+        cursor = match.end()
+    for rows in extract_markdown_tables(source[cursor:]):
+        yield HtmlTableSpec(rows=rows, merges=[])
 
 
 def build_xlsx(task: dict) -> bytes:
     markdown = str(task.get("markdown") or "")
-    tables = extract_markdown_tables(markdown) + extract_html_tables(markdown)
+    tables = list(_spreadsheet_tables(markdown))
     if not tables:
         raise ExportError("Task has no Markdown tables")
     workbook = Workbook()
     workbook.remove(workbook.active)
     header_fill = PatternFill("solid", fgColor="E8EEF5")
     header_font = Font(bold=True, color="0B2545")
-    for table_index, rows in enumerate(tables, start=1):
+    for table_index, table in enumerate(tables, start=1):
+        rows = table.rows
+        if len(rows) > 1_048_576 or len(rows[0]) > 16_384:
+            raise ExportError("Table exceeds the Excel worksheet dimensions. Split the table before exporting.")
         sheet = workbook.create_sheet(f"Table {table_index}")
         for row_index, values in enumerate(rows, start=1):
             for column_index, value in enumerate(values, start=1):
                 cell = sheet.cell(row_index, column_index, _safe_excel_value(value))
                 cell.alignment = Alignment(vertical="top", wrap_text=True)
-                if row_index == 1:
+                if row_index <= table.header_rows:
                     cell.fill = header_fill
                     cell.font = header_font
-        sheet.freeze_panes = "A2"
-        sheet.auto_filter.ref = sheet.dimensions
+        for start_row, start_col, end_row, end_col in table.merges:
+            sheet.merge_cells(start_row=start_row + 1, start_column=start_col + 1,
+                              end_row=end_row + 1, end_column=end_col + 1)
+        sheet.freeze_panes = f"A{table.header_rows + 1}"
+        if not table.merges and table.header_rows == 1:
+            sheet.auto_filter.ref = sheet.dimensions
         for column_index in range(1, len(rows[0]) + 1):
             values = [str(sheet.cell(row, column_index).value or "") for row in range(1, len(rows) + 1)]
             width = min(60, max(10, max((len(part) for value in values for part in value.split("\n")), default=10) + 2))
@@ -2250,96 +2345,141 @@ def _page_number(result: dict, fallback: int) -> int:
     return fallback
 
 
-def _result_text_lines(result: dict) -> list[str]:
-    if isinstance(result.get('sourceTextBlocks'), list):
-        # Automatic document parsing also contains generated captions and KIE.
-        # Only actual source transcription belongs in the searchable source PDF.
-        return [clean for block in result['sourceTextBlocks'] if isinstance(block, dict)
-                for clean in [plain_markdown_text(str(block.get('block_content') or ''))] if clean]
-    lines: list[str] = []
-    ocr_lines = result.get("ocrLines")
-    if isinstance(ocr_lines, list):
-        lines.extend(str(line.get("text") or "") for line in ocr_lines if isinstance(line, dict))
-    blocks = result.get("parsing_res_list") or result.get("parsingResList")
+def _clean_lines(text: str) -> list[str]:
+    """Convert formatted OCR blocks into search text with separate table rows."""
+    lines = []
+    opened = None
+    table = False
+    source = text.splitlines()
+    for index, line in enumerate(source):
+        fence = _code_fence(line)
+        if opened:
+            if fence and _closes_code_fence(fence, opened):
+                opened = None
+            elif line.strip():
+                lines.append(line.strip())
+            continue
+        if fence:
+            opened = (fence[1][0], len(fence[1]))
+            table = False
+            continue
+        if "|" not in line:
+            table = False
+        elif not table and index + 1 < len(source):
+            separator = source[index + 1]
+            table = "|" in separator and is_markdown_table_separator(separator)
+        if table:
+            if is_markdown_table_separator(line):
+                continue
+            line = " ".join(split_markdown_table_row(line))
+        line = re.sub(r"^ {0,3}#{1,6}[ \t]+", "", line).strip()
+        if MARKDOWN_IMAGE_RE.fullmatch(line):
+            continue
+        line = re.sub(r"<img\b[^<>]*>", "", line, flags=re.IGNORECASE)
+        line = re.sub(r"</t[dh]\s*>", " ", line, flags=re.IGNORECASE)
+        line = re.sub(r"</tr\s*>", "\n", line, flags=re.IGNORECASE)
+        for fragment in line.splitlines():
+            lines.extend(item.strip() for item in plain_markdown_text(fragment).splitlines() if item.strip())
+    return lines
+
+
+def _result_lines(result: dict) -> list[SearchLine]:
+    size = coordinate_size(result)
+    # Automatic document parsing also contains generated captions and KIE.
+    # An explicitly empty source list forbids substituting generated content.
+    source_only = isinstance(result.get("sourceTextBlocks"), list)
+    lines = []
+    if not source_only:
+        for line in result.get("ocrLines") or []:
+            if isinstance(line, dict):
+                box = relative_box(line.get("box"), size) or relative_box(line.get("poly"), size)
+                # Raw or corrected PP-OCR transcriptions are literal text.
+                raw = str(line.get("text") or "")
+                lines.extend(split_block([s.strip() for s in raw.splitlines() if s.strip()], box))
+
+    pruned = result.get("prunedResult")
+    detail = pruned if isinstance(pruned, dict) else {}
+    blocks = result["sourceTextBlocks"] if source_only else (
+        result.get("parsing_res_list") or result.get("parsingResList") or detail.get("parsing_res_list")
+    )
+    # Some adapters publish both line and block views. Suppress each redundant
+    # representation once without removing genuinely repeated OCR rows.
+    represented = Counter(line.text for line in lines)
     if isinstance(blocks, list):
         for block in blocks:
             if not isinstance(block, dict):
                 continue
-            value = block.get("block_content") or block.get("blockContent") or block.get("text")
-            if value:
-                lines.extend(str(value).splitlines())
+            value = block.get("block_content") or block.get("blockContent") or block.get("text") or ""
+            box = relative_box(block.get("block_bbox") or block.get("bbox") or block.get("blockBbox"), size)
+            for line in split_block(_clean_lines(str(value)), box):
+                if represented[line.text]:
+                    represented[line.text] -= 1
+                else:
+                    lines.append(line)
+    if lines or source_only:
+        return lines
     markdown = result.get("markdown")
     if isinstance(markdown, dict):
         markdown = markdown.get("text")
-    if not lines and isinstance(markdown, str):
-        lines.extend(markdown.splitlines())
-    if not lines and isinstance(result.get("text"), str):
-        lines.extend(result["text"].splitlines())
-    output: list[str] = []
-    seen: set[str] = set()
-    for line in lines:
-        clean = plain_markdown_text(line)
-        if clean and clean not in seen:
-            output.append(clean)
-            seen.add(clean)
-    return output
+    return [SearchLine(text) for text in _clean_lines(str(markdown or result.get("text") or ""))]
+
+
+def _result_text_lines(result: dict) -> list[str]:
+    return [line.text for line in _result_lines(result)]
 
 
 def _markdown_page_text(task: dict, page_count: int) -> list[list[str]]:
     pages: list[list[str]] = [[] for _ in range(page_count)]
     markdown = normalize_markdown(task.get("markdown"))
-    if not markdown:
+    if not markdown or not page_count:
         return pages
-    fragments = re.split(r"\n\s*---\s*\n", markdown)
-    for index, fragment in enumerate(fragments[:page_count]):
-        pages[index] = [plain_markdown_text(line) for line in fragment.splitlines() if plain_markdown_text(line)]
-    if len(fragments) == 1:
-        pages[0] = [plain_markdown_text(line) for line in markdown.splitlines() if plain_markdown_text(line)]
+    # A thematic break inside the last source page must not discard later text.
+    for index, fragment in enumerate(re.split(r"\n\s*---\s*\n", markdown)):
+        pages[min(index, page_count - 1)].extend(_clean_lines(fragment))
     return pages
 
 
+def _task_lines(task: dict, page_count: int) -> list[list[SearchLine]]:
+    if not task.get("manualEditedAt"):
+        pages: list[list[SearchLine]] = [[] for _ in range(page_count)]
+        has_source = False
+        for fallback, result in enumerate(task.get("ocrResults") or [], start=1):
+            if not isinstance(result, dict):
+                continue
+            number = _page_number(result, fallback)
+            if number > page_count:
+                raise ExportError(f"OCR page {number} is outside the {page_count}-page source document")
+            has_source |= "sourceTextBlocks" in result
+            pages[number - 1].extend(_result_lines(result))
+        if has_source or any(pages):
+            return pages
+    return [[SearchLine(line) for line in page] for page in _markdown_page_text(task, page_count)]
+
+
 def _task_page_text(task: dict, page_count: int) -> list[list[str]]:
-    if task.get("manualEditedAt") and normalize_markdown(task.get("markdown")):
-        return _markdown_page_text(task, page_count)
-    pages: list[list[str]] = [[] for _ in range(page_count)]
-    for fallback, result in enumerate(task.get("ocrResults") or [], start=1):
-        if not isinstance(result, dict):
-            continue
-        page = min(page_count, _page_number(result, fallback))
-        pages[page - 1].extend(_result_text_lines(result))
-    if any(pages):
-        return pages
-    if any(isinstance(result, dict) and 'sourceTextBlocks' in result for result in task.get('ocrResults') or []):
-        return pages
-    return _markdown_page_text(task, page_count)
-
-
-def _register_search_font() -> str:
-    name = "STSong-Light"
-    if name not in pdfmetrics.getRegisteredFontNames():
-        pdfmetrics.registerFont(UnicodeCIDFont(name))
-    return name
+    return [[line.text for line in page] for page in _task_lines(task, page_count)]
 
 
 def _invisible_overlay(page_size: tuple[float, float], lines: Iterable[str]) -> bytes:
-    width, height = page_size
-    output = io.BytesIO()
-    pdf = canvas.Canvas(output, pagesize=page_size, pageCompression=1)
-    text = pdf.beginText(4, max(4, height - 8))
-    text.setFont(_register_search_font(), 1)
-    text.setLeading(1.2)
-    text.setTextRenderMode(3)
-    max_characters = max(80, int(width / 1.1))
-    for value in lines:
-        clean = "".join(character for character in str(value) if character >= " " or character == "\t")
-        for offset in range(0, len(clean), max_characters):
-            text.textLine(clean[offset : offset + max_characters])
-            if text.getY() < 2:
-                text.setTextOrigin(4, max(4, height - 8))
-    pdf.drawText(text)
-    pdf.showPage()
-    pdf.save()
-    return output.getvalue()
+    return render_text_layers([page_size], [[SearchLine(value) for value in lines]])
+
+
+def _missing_lines(page, lines: list[SearchLine]) -> list[SearchLine]:
+    if not lines:
+        return []
+    try:
+        native = Counter(" ".join(value.split()) for value in page.extract_text().splitlines())
+    except Exception:
+        # An unreadable font map must not prevent adding usable OCR text.
+        return lines
+    missing = []
+    for line in lines:
+        key = " ".join(line.text.split())
+        if native[key]:
+            native[key] -= 1
+        else:
+            missing.append(line)
+    return missing
 
 
 def build_searchable_pdf(task: dict, source_path: Path) -> bytes:
@@ -2356,18 +2496,17 @@ def build_searchable_pdf(task: dict, source_path: Path) -> bytes:
             raise ExportError("Source PDF is encrypted") from error
         if not decrypted:
             raise ExportError("Source PDF is encrypted")
-    pages = _task_page_text(task, len(reader.pages))
+    pages = _task_lines(task, len(reader.pages))
     if not any(pages):
         raise ExportError("Task has no OCR text to add")
-    writer = PdfWriter()
-    for index, page in enumerate(reader.pages):
-        writer.add_page(page)
-        output_page = writer.pages[-1]
-        width = float(page.mediabox.width)
-        height = float(page.mediabox.height)
-        if pages[index]:
-            overlay = PdfReader(io.BytesIO(_invisible_overlay((width, height), pages[index]))).pages[0]
-            output_page.merge_page(overlay, over=True)
+    writer = PdfWriter(clone_from=reader)
+    missing = [_missing_lines(page, lines) for page, lines in zip(reader.pages, pages, strict=True)]
+    if any(missing):
+        sizes, transforms = zip(*(page_transform(page) for page in reader.pages), strict=True)
+        overlays = PdfReader(io.BytesIO(render_text_layers(sizes, missing)))
+        for index, page in enumerate(writer.pages):
+            if missing[index]:
+                page.merge_transformed_page(overlays.pages[index], transforms[index], over=True)
     metadata = dict(reader.metadata or {})
     metadata["/Producer"] = "PaddleOCR Local"
     metadata["/Subject"] = "Searchable offline OCR export"

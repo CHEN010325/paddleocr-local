@@ -42,3 +42,4 @@ RUN python -m venv /opt/venv && \
 
 WORKDIR /app
 COPY unlimited_ocr_adapter.py /app/unlimited_ocr_adapter.py
+COPY ocr_pages.py /app/ocr_pages.py

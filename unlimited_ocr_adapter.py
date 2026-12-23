@@ -1,6 +1,7 @@
 import base64
 import asyncio
 import contextlib
+import copy
 import io
 import json
 import logging
@@ -10,7 +11,9 @@ import re
 import tempfile
 import threading
 import time
+from itertools import pairwise
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -18,6 +21,8 @@ import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from PIL import Image
+
+from ocr_pages import input_file_type, on_pdf_worker, render_pngs
 
 logger = logging.getLogger("pandocr.unlimited_ocr")
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
@@ -252,11 +257,6 @@ class DegenerateGenerationError(RuntimeError):
     pass
 
 
-def parse_optional_int(value: Any) -> int | None:
-    if value in (None, ""):
-        return None
-    return int(value)
-
 
 def decode_base64_payload(value: str) -> bytes:
     payload = value.split("base64,", 1)[1] if "base64," in value else value
@@ -275,78 +275,54 @@ def infer_file_type(file_bytes: bytes, file_type: int | None) -> int:
 async def read_input(request: Request) -> tuple[bytes, int, str]:
     content_type = request.headers.get("content-type", "")
     if "multipart/form-data" in content_type:
-        form = await request.form()
-        upload = form.get("file")
-        if not upload or not hasattr(upload, "read"):
-            raise HTTPException(status_code=400, detail="Missing multipart field: file")
-        file_bytes = await upload.read()
-        file_type = parse_optional_int(form.get("fileType"))
-        backend = normalize_backend(form.get("backend") or form.get("unlimitedOcrBackend"), DEFAULT_BACKEND)
-        return file_bytes, infer_file_type(file_bytes, file_type), backend
+        async with request.form(max_files=1) as form:
+            upload = form.get("file")
+            if not upload or not hasattr(upload, "read"):
+                raise HTTPException(status_code=400, detail="Missing multipart field: file")
+            file_type = input_file_type(form.get("fileType"))
+            backend = normalize_backend(form.get("backend") or form.get("unlimitedOcrBackend"), DEFAULT_BACKEND)
+            file_bytes = await upload.read()
+            return file_bytes, infer_file_type(file_bytes, file_type), backend
 
     try:
         payload = await request.json()
     except Exception as err:
         raise HTTPException(status_code=400, detail="Invalid JSON payload") from err
 
+    if not isinstance(payload, dict):
+        raise HTTPException(422, "Expected an OCR request object")
     raw_file = payload.get("file") or payload.get("image")
-    if not raw_file:
+    if not isinstance(raw_file, str) or not raw_file:
         raise HTTPException(status_code=400, detail="Missing JSON field: file")
-    file_bytes = decode_base64_payload(str(raw_file))
+    file_bytes = decode_base64_payload(raw_file)
     backend = normalize_backend(payload.get("backend") or payload.get("unlimitedOcrBackend"), DEFAULT_BACKEND)
-    return file_bytes, infer_file_type(file_bytes, parse_optional_int(payload.get("fileType"))), backend
+    return file_bytes, infer_file_type(file_bytes, input_file_type(payload.get("fileType"))), backend
 
 
 def image_bytes_to_png(file_bytes: bytes) -> bytes:
     try:
-        image = Image.open(io.BytesIO(file_bytes))
-        if getattr(image, "is_animated", False):
-            image.seek(0)
-        if image.mode not in {"RGB", "L"}:
-            image = image.convert("RGB")
-        output = io.BytesIO()
-        image.save(output, format="PNG")
-        return output.getvalue()
-    except Exception:
-        return file_bytes
+        with Image.open(io.BytesIO(file_bytes)) as image:
+            if MAX_RENDER_PIXELS > 0 and image.width * image.height > MAX_RENDER_PIXELS:
+                raise HTTPException(413, "Image exceeds the Unlimited-OCR-2 pixel limit")
+            if getattr(image, "is_animated", False):
+                image.seek(0)
+            output = io.BytesIO()
+            if image.mode in {"RGB", "L"}:
+                image.save(output, format="PNG")
+            else:
+                with image.convert("RGB") as rgb:
+                    rgb.save(output, format="PNG")
+            return output.getvalue()
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise HTTPException(400, "Unsupported or corrupt image") from exc
 
 
 def pdf_to_png_pages(file_bytes: bytes, dpi: int) -> list[bytes]:
-    import fitz
-
-    document = fitz.open(stream=file_bytes, filetype="pdf")
-    try:
-        if document.page_count > MAX_PAGES_PER_REQUEST:
-            raise HTTPException(
-                status_code=413,
-                detail=f"Unlimited-OCR-2 request has {document.page_count} pages; max is {MAX_PAGES_PER_REQUEST}.",
-            )
-        scales = [
-            min(dpi / 72, PDF_MAX_DIMENSION / max(page.rect.width, page.rect.height))
-            if PDF_MAX_DIMENSION > 0 else dpi / 72
-            for page in document
-        ]
-        estimated_pixels = sum(
-            (int(page.rect.width * scale) + 1) * (int(page.rect.height * scale) + 1)
-            for page, scale in zip(document, scales)
-        )
-        if MAX_RENDER_PIXELS > 0 and estimated_pixels > MAX_RENDER_PIXELS:
-            raise HTTPException(
-                status_code=413,
-                detail=(
-                    f"Rendered PDF would contain about {estimated_pixels:,} pixels; "
-                    f"the request limit is {MAX_RENDER_PIXELS:,}. Reduce the PDF batch size or DPI."
-                ),
-            )
-        pages: list[bytes] = []
-        for page, scale in zip(document, scales):
-            pixmap = page.get_pixmap(matrix=fitz.Matrix(scale, scale))
-            pages.append(pixmap.tobytes("png"))
-        return pages
-    finally:
-        document.close()
+    return render_pngs(file_bytes, dpi=dpi, max_pages=MAX_PAGES_PER_REQUEST,
+                       max_pixels=MAX_RENDER_PIXELS, max_edge=PDF_MAX_DIMENSION)
 
 
+@on_pdf_worker
 def extract_pdf_page_texts(file_bytes: bytes) -> list[str]:
     if not file_bytes.startswith(b"%PDF-"):
         return []
@@ -368,8 +344,8 @@ def prepare_image_pages_and_texts(
     pdf_dpi: int | None = None,
 ) -> tuple[list[bytes], list[str]]:
     if file_type == 0:
-        page_texts = extract_pdf_page_texts(file_bytes)
-        return pdf_to_png_pages(file_bytes, int(pdf_dpi or PDF_DPI)), page_texts
+        pages = pdf_to_png_pages(file_bytes, int(pdf_dpi or PDF_DPI))
+        return pages, extract_pdf_page_texts(file_bytes)
     if file_type == 1:
         return [image_bytes_to_png(file_bytes)], []
     raise HTTPException(status_code=400, detail="Unsupported fileType. Use 0 for PDF or 1 for image.")
@@ -442,7 +418,137 @@ def select_transformers_dtype(torch_module, device: str):
         return dtype_by_name[requested]
     if requested not in {"", "auto"}:
         raise RuntimeError("UNLIMITED_OCR_TRANSFORMERS_DTYPE must be auto, float32, bfloat16, or float16.")
-    return torch_module.bfloat16 if device == "cuda" else torch_module.float32
+    if device != "cuda":
+        return torch_module.float32
+    if torch_module.cuda.is_bf16_supported(including_emulation=False):
+        return torch_module.bfloat16
+    return torch_module.float16
+
+
+class _NativeImageMask:
+    """Keep the pinned OCR-2 mask on the device chosen by _uocr_generate.
+
+    The two masked_scatter_ calls append .cuda() to an already placed mask.
+    Wrap only that argument, leaving PyTorch and other models untouched.
+    """
+
+    def __init__(self, tensor):
+        self.tensor = tensor
+
+    def __getitem__(self, index):
+        return _NativeImageMask(self.tensor[index])
+
+    def unsqueeze(self, axis):
+        return _NativeImageMask(self.tensor.unsqueeze(axis))
+
+    def cuda(self):
+        return self.tensor
+
+
+def configure_ocr2_inputs(model, device: str, dtype) -> None:
+    """Align OCR-2's hard-coded BF16 image tensors with its vision weights."""
+    if not hasattr(model, "_uocr_generate"):
+        return
+
+    def align_prefill(_module, args, kwargs):
+        if not kwargs.get("images"):
+            return None  # Per-token decoding has no image tensors.
+        images = [
+            (crops.to(dtype=dtype), pages.to(dtype=dtype), spatial)
+            for crops, pages, spatial in kwargs["images"]
+        ]
+        inputs = {**kwargs, "images": images}
+        if device != "cuda" and MODEL_REVISION == DEFAULT_MODEL_REVISIONS["baidu/Unlimited-OCR-2"]:
+            inputs["images_seq_mask"] = _NativeImageMask(kwargs["images_seq_mask"])
+        return args, inputs
+
+    model.model.register_forward_pre_hook(align_prefill, with_kwargs=True)
+
+
+def load_ocr2_transformers(dtype):
+    import transformers
+
+    logger.info("Loading Unlimited-OCR-2 checkpoint %s at %s", MODEL_NAME, MODEL_REVISION)
+    options = {"revision": MODEL_REVISION, "use_safetensors": True}
+    if TRANSFORMERS_ATTENTION_IMPLEMENTATION:
+        options["attn_implementation"] = TRANSFORMERS_ATTENTION_IMPLEMENTATION
+    if (MODEL_REVISION == DEFAULT_MODEL_REVISIONS["baidu/Unlimited-OCR-2"]
+            and str(getattr(transformers, "__version__", "")).startswith("5.")):
+        return _load_pinned_ocr2_v5(dtype, options)
+    tokenizer = transformers.AutoTokenizer.from_pretrained(
+        MODEL_NAME, trust_remote_code=True, revision=MODEL_REVISION
+    )
+    model = transformers.AutoModel.from_pretrained(
+        MODEL_NAME, trust_remote_code=True, torch_dtype=dtype, **options
+    )
+    return tokenizer, model
+
+
+def _load_pinned_ocr2_v5(dtype, options):
+    """Load the pinned Transformers 4 OCR-2 code in the dedicated v5 environment."""
+    import torch
+    from transformers import AutoTokenizer, initialization
+    from transformers.dynamic_module_utils import get_class_from_dynamic_module
+    from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
+    from transformers.utils import import_utils
+
+    # The upstream module conditionally registers an FX trace helper. Generation
+    # never traces the model. Scope the removed symbol to that import only.
+    needs_fx = not hasattr(import_utils, "is_torch_fx_available")
+    if needs_fx:
+        import_utils.is_torch_fx_available = lambda: False
+    try:
+        remote = get_class_from_dynamic_module(
+            "modeling_unlimitedocr.UnlimitedOCRForCausalLM", MODEL_NAME, revision=MODEL_REVISION
+        )
+    finally:
+        if needs_fx:
+            del import_utils.is_torch_fx_available
+
+    class Config(remote.config_class):
+        # The generated v5 initializer on UnlimitedOCRConfig hides the required
+        # DeepseekV2Config initializer. It must set max_position_embeddings first.
+        __init__ = remote.config_class.__base__.__init__
+
+    class Model(remote):
+        @classmethod
+        def get_init_context(cls, *args, **kwargs):
+            # Page RoPE evaluates its frequencies during construction. A meta
+            # tensor has no data, so initialize the buffers on the CPU.
+            contexts = super().get_init_context(*args, **kwargs)
+            return [initialization.no_init_weights()] + [
+                ctx for ctx in contexts if not isinstance(ctx, torch.device) or ctx.type != "meta"
+            ]
+
+        def _move_missing_keys_from_meta_to_device(self, missing_keys, *args, **kwargs):
+            # v5 otherwise replaces non-persistent buffers with torch.empty_like.
+            # OCR-2 never reconstructs them and will silently output repeated text.
+            if missing_keys:
+                raise RuntimeError(f"Unlimited-OCR-2 checkpoint has {len(missing_keys)} missing weights")
+
+    config = Config.from_pretrained(MODEL_NAME, revision=MODEL_REVISION)
+    tokenizer = AutoTokenizer.from_pretrained(
+        MODEL_NAME, config=config, trust_remote_code=True, revision=MODEL_REVISION
+    )
+    yarn = ROPE_INIT_FUNCTIONS["yarn"]
+
+    def ocr_yarn(params, *args, **kwargs):
+        # Only the pinned model passes a legacy SimpleNamespace instead of a config.
+        if isinstance(params, SimpleNamespace) and hasattr(params, "rope_scaling"):
+            converted = copy.copy(config)
+            for attr in ("head_dim", "hidden_size", "num_attention_heads", "max_position_embeddings"):
+                setattr(converted, attr, getattr(params, attr))
+            converted.rope_parameters = {**params.rope_scaling, "rope_theta": params.rope_theta}
+            params = converted
+        return yarn(params, *args, **kwargs)
+
+    # Model initialization is serialized by TRANSFORMERS_MODEL_LOCK.
+    ROPE_INIT_FUNCTIONS["yarn"] = ocr_yarn
+    try:
+        model = Model.from_pretrained(MODEL_NAME, config=config, dtype=dtype, **options)
+    finally:
+        ROPE_INIT_FUNCTIONS["yarn"] = yarn
+    return tokenizer, model
 
 
 async def get_transformers_components():
@@ -459,30 +565,17 @@ async def get_transformers_components():
         def load_model():
             global TRANSFORMERS_RUNTIME
             import torch
-            from transformers import AutoModel, AutoTokenizer
 
             device = select_transformers_device(torch)
             dtype = select_transformers_dtype(torch, device)
-            model_kwargs = {
-                "trust_remote_code": True,
-                "revision": MODEL_REVISION,
-                "use_safetensors": True,
-                "torch_dtype": dtype,
-            }
-            if TRANSFORMERS_ATTENTION_IMPLEMENTATION:
-                model_kwargs["attn_implementation"] = TRANSFORMERS_ATTENTION_IMPLEMENTATION
-
-            tokenizer = AutoTokenizer.from_pretrained(
-                MODEL_NAME, trust_remote_code=True, revision=MODEL_REVISION
-            )
-            logger.info("Loading Unlimited-OCR-2 checkpoint %s at %s", MODEL_NAME, MODEL_REVISION)
-            model = AutoModel.from_pretrained(MODEL_NAME, **model_kwargs)
+            tokenizer, model = load_ocr2_transformers(dtype)
             model = model.eval()
             logger.info("Moving Unlimited-OCR-2 weights to %s (%s)", device, dtype)
             if device == "cuda":
                 model = model.cuda()
             elif device != "cpu":
                 model = model.to(device)
+            configure_ocr2_inputs(model, device, dtype)
             TRANSFORMERS_RUNTIME = {
                 "device": device,
                 "dtype": str(dtype).replace("torch.", ""),
@@ -740,19 +833,27 @@ def run_transformers_inference_sync(
             capture = stdout_writer or QueueTextWriter()
             with contextlib.redirect_stdout(capture):
                 if is_multi_page:
-                    result = model.infer_multi(
-                        tokenizer,
-                        prompt=MULTI_PROMPT,
-                        image_files=image_paths,
-                        output_path=output_dir,
-                        image_size=1024,
-                        max_length=CONTEXT_LENGTH,
-                        max_new_tokens=MAX_TOKENS,
-                        max_page_tokens=MAX_PAGE_TOKENS,
-                        no_repeat_ngram_size=NO_REPEAT_NGRAM_SIZE,
-                        ngram_window=MULTI_NGRAM_WINDOW,
-                        save_results=True,
-                    )
+                    options = {
+                        "prompt": MULTI_PROMPT,
+                        "output_path": output_dir,
+                        "image_size": 1024,
+                        "max_length": CONTEXT_LENGTH,
+                        "max_new_tokens": MAX_TOKENS,
+                        "max_page_tokens": MAX_PAGE_TOKENS,
+                        "no_repeat_ngram_size": NO_REPEAT_NGRAM_SIZE,
+                        "ngram_window": MULTI_NGRAM_WINDOW,
+                        "save_results": True,
+                    }
+                    if hasattr(model, "_uocr_generate"):
+                        # infer_multi is a legacy wrapper that drops finish_reason,
+                        # including context exhaustion before max_new_tokens.
+                        if MULTI_PROMPT.count("<image>") == 1:
+                            options["prompt"] = MULTI_PROMPT.replace("<image>", "")
+                        result = model.infer(
+                            tokenizer, image_file=image_paths, crop_mode=False, return_dict=True, **options
+                        )
+                    else:
+                        result = model.infer_multi(tokenizer, image_files=image_paths, **options)
                     images_config = {"image_mode": "base", "backend": "transformers"}
                 else:
                     last_error: BaseException | None = None
@@ -1334,25 +1435,40 @@ def parse_bbox(raw_bbox: str | None) -> list[float] | None:
     return [float(value) for value in values[:4]]
 
 
+def _marked_pages(text: str) -> list[str]:
+    """Split once at explicit boundaries and keep the original marker in each fragment."""
+    prefix, marker, rest = text.partition("<PAGE>")
+    if not marker:
+        return []
+    pages = [marker + part for part in rest.split(marker)]
+    pages[0] = prefix + pages[0]
+    return pages
+
+
 def parse_layout_blocks(markdown: str) -> list[dict]:
     text = normalize_newlines(normalize_layout_syntax(markdown))
-    matches = list(DET_BLOCK_RE.finditer(text))
+    if not DET_BLOCK_RE.search(text):
+        return []
     blocks: list[dict] = []
-    boundaries = [match.start() for match in re.finditer(re.escape("<PAGE>"), text)]
-    for index, match in enumerate(matches):
-        next_start = matches[index + 1].start() if index + 1 < len(matches) else len(text)
-        page_index = sum(position < match.start() for position in boundaries) - 1
-        blocks.append(
-            {
+    pages = _marked_pages(text)
+    for page_index, source in enumerate(pages or [text]):
+        # A new page terminates the previous block even if this page has
+        # plain text only. Splitting first avoids rescanning every boundary.
+        matches = list(DET_BLOCK_RE.finditer(source))
+        page_info = {"explicit_page_index": page_index} if pages else {}
+        prefix = compact_block_text(source[:matches[0].start()] if matches else source)
+        if prefix:
+            blocks.append({"label": "text", "bbox": None, "text": prefix, **page_info})
+        for index, match in enumerate(matches):
+            end = matches[index + 1].start() if index + 1 < len(matches) else len(source)
+            blocks.append({
                 "label": match.group(1),
                 "bbox": parse_bbox(match.group(2)),
-                "text": text[match.end() : next_start],
+                "text": source[match.end():end],
                 **({"heading_level": int(match.group(3))} if match.group(3) else {}),
-                **({"explicit_page_index": max(0, page_index)} if boundaries else {}),
-            }
-        )
+                **page_info,
+            })
     return blocks
-
 
 def normalize_anchor_text(text: str) -> str:
     words = ANCHOR_WORD_RE.findall(str(text).lower())
@@ -1444,7 +1560,7 @@ def has_repeat_position_run(positions: list[int], max_gap: int, min_count: int) 
     if len(positions) < min_count:
         return False
     run_length = 1
-    for previous, current in zip(positions, positions[1:]):
+    for previous, current in pairwise(positions):
         if current - previous <= max_gap:
             run_length += 1
             if run_length >= min_count:
@@ -1654,46 +1770,53 @@ def format_unlimited_ocr_block(label: str, content: str, *, seen_title: bool,
     return text, seen_title
 
 
+def _render_layout(
+    markdown: str,
+    page_count: int,
+    image_pages: list[bytes] | None,
+    page_texts: list[str] | None,
+) -> tuple[str, dict, list[dict]]:
+    if "<|det|>" not in markdown and "<BLOCK>" not in markdown:
+        # Literal XML tags in plain Markdown must survive preview and storage alike.
+        return sanitize_unlimited_ocr_fallback(markdown), {}, []
+    layout = parse_layout_blocks(markdown)
+    if not layout:
+        return sanitize_unlimited_ocr_fallback(normalize_layout_syntax(markdown)), {}, []
+
+    assign_block_pages(layout, page_count, page_texts)
+    images: dict[str, str] = {}
+    seen_title = False
+    for block in layout:
+        parts = []
+        label = str(block.get("label") or "")
+        normalized_label = label.lower().strip()
+        visual_label = re.sub(r"^(?:cross_|append_)", "", normalized_label)
+        if image_pages and visual_label in IMAGE_LABELS:
+            cropped = crop_block_image(block, image_pages, len(images) + 1)
+            if cropped:
+                path, images_data = cropped
+                images[path] = images_data
+                block["image_path"] = path
+                parts.append(f"![{normalized_label.replace('_', ' ')}]({path})")
+        content, seen_title = format_unlimited_ocr_block(
+            label, str(block.get("text") or ""), seen_title=seen_title,
+            preserve_labels=True, heading_level=block.get("heading_level"),
+        )
+        if content:
+            parts.append(content)
+        block["markdown"] = compact_block_text(re.sub(r"<\|/?det\|>", "", "\n\n".join(parts)))
+
+    rendered = "\n\n".join(block["markdown"] for block in layout if block["markdown"])
+    return rendered, images, layout
+
+
 def render_unlimited_ocr_document(
     markdown: str,
     image_pages: list[bytes] | None = None,
     page_texts: list[str] | None = None,
 ) -> tuple[str, dict]:
-    text = normalize_newlines(normalize_layout_syntax(markdown))
-    matches = list(DET_BLOCK_RE.finditer(text))
-    if not matches:
-        return sanitize_unlimited_ocr_fallback(text), {}
-
-    blocks: list[str] = []
-    images: dict[str, str] = {}
-    prefix = compact_block_text(text[: matches[0].start()])
-    if prefix:
-        blocks.append(prefix)
-
-    layout_blocks = parse_layout_blocks(text)
-    assign_block_pages(layout_blocks, len(image_pages or []) or 1, page_texts)
-    seen_title = False
-    image_number = 1
-    for block_info in layout_blocks:
-        label = str(block_info.get("label") or "")
-        normalized_label = label.lower().strip()
-        visual_label = re.sub(r"^(?:cross_|append_)", "", normalized_label)
-        if image_pages and visual_label in IMAGE_LABELS:
-            cropped = crop_block_image(block_info, image_pages, image_number)
-            if cropped:
-                path, data = cropped
-                images[path] = data
-                blocks.append(f"![{normalized_label.replace('_', ' ')}]({path})")
-                image_number += 1
-        block, seen_title = format_unlimited_ocr_block(label, str(block_info.get("text") or ""),
-                                                      seen_title=seen_title, preserve_labels=True,
-                                                      heading_level=block_info.get("heading_level"))
-        if block:
-            blocks.append(block)
-
-    rendered = "\n\n".join(blocks)
-    rendered = re.sub(r"<\|/?det\|>", "", rendered)
-    return compact_block_text(rendered), images
+    text, images, _ = _render_layout(markdown, len(image_pages or []) or 1, image_pages, page_texts)
+    return text, images
 
 
 def build_layout_parsing_results(
@@ -1704,68 +1827,69 @@ def build_layout_parsing_results(
     file_type: int,
     images_config: dict,
     page_texts: list[str] | None = None,
+    *,
+    layout: list[dict] | None = None,
 ) -> list[dict]:
     page_count = max(1, int(image_count or 1))
-    metadata = {
-        "fileType": file_type,
-        "imagesConfig": images_config,
-    }
-    if raw_text != rendered_text:
-        metadata["rawMarkdown"] = raw_text
-
-    pages = [
-        {
+    sources = _marked_pages(raw_text) if page_count > 1 else []
+    pages = []
+    for index in range(page_count):
+        metadata = {"fileType": file_type, "imagesConfig": images_config}
+        # Without reliable separators retain the original once, on page one.
+        if raw_text != rendered_text:
+            if sources and index < len(sources):
+                metadata["rawMarkdown"] = sources[index]
+            elif index == 0:
+                metadata["rawMarkdown"] = raw_text
+        pages.append({
             "model": SERVED_MODEL_NAME,
             "parser": "unlimited-ocr",
             "page_count": page_count,
-            "page_index": page_index + 1,
+            "page_index": index + 1,
             "width": UNLIMITED_OCR_COORDINATE_SIZE,
             "height": UNLIMITED_OCR_COORDINATE_SIZE,
-            "markdown": {
-                "text": rendered_text if page_count == 1 else "",
-                "images": images if page_count == 1 else {},
-            },
+            "markdown": {"text": "", "images": {}},
             "metadata": metadata,
             "parsing_res_list": [],
-        }
-        for page_index in range(page_count)
-    ]
+        })
 
-    layout_blocks = parse_layout_blocks(raw_text)
-    if not layout_blocks:
-        if "<PAGE>" in raw_text:
-            for page_index, page_text in enumerate(raw_text.split("<PAGE>")[1:page_count + 1]):
-                pages[page_index]["markdown"] = {"text": normalize_markdown(page_text), "images": {}}
-            return pages
-        pages[0]["markdown"] = {"text": rendered_text, "images": images}
+    if layout is None:
+        _, _, layout = _render_layout(raw_text, page_count, None, page_texts)
+    if not layout:
+        if sources:
+            for index, source in enumerate(sources[:page_count]):
+                pages[index]["markdown"]["text"] = normalize_markdown(source)
+        else:
+            pages[0]["markdown"] = {"text": rendered_text, "images": images}
         return pages
 
-    assign_block_pages(layout_blocks, page_count, page_texts)
-    for block_order, block in enumerate(layout_blocks):
-        page_index = max(0, min(int(block.get("page_index") or 0), page_count - 1))
-        bbox = block.get("bbox")
-        label = str(block.get("label") or "")
-        content = compact_block_text(str(block.get("text") or ""))
+    parts = [[] for _ in pages]
+    for order, block in enumerate(layout):
+        index = max(0, min(int(block.get("page_index") or 0), page_count - 1))
+        page = pages[index]
+        if block["markdown"]:
+            parts[index].append(block["markdown"])
+        if path := block.get("image_path"):
+            page["markdown"]["images"][path] = images[path]
         parsing_block = {
-            "block_label": label,
-            "block_order": block_order,
-            "block_content": content,
+            "block_label": block["label"],
+            "block_order": order,
+            "block_content": compact_block_text(block["text"]),
         }
         if block.get("heading_level") is not None:
             parsing_block["heading_level"] = block["heading_level"]
-        if bbox:
-            parsing_block["block_bbox"] = [float(value) for value in bbox[:4]]
-        pages[page_index]["parsing_res_list"].append(parsing_block)
+        if block.get("bbox"):
+            parsing_block["block_bbox"] = [float(value) for value in block["bbox"][:4]]
+        page["parsing_res_list"].append(parsing_block)
 
+    for page, lines in zip(pages, parts, strict=True):
+        page["markdown"]["text"] = "\n\n".join(lines)
+    if page_count == 1:
+        pages[0]["markdown"] = {"text": rendered_text, "images": images}
     return pages
 
-
 def normalize_markdown(markdown: str) -> str:
-    text = str(markdown)
-    if "<|det|>" in text or "<BLOCK>" in text:
-        rendered, _ = render_unlimited_ocr_document(text)
-        return rendered
-    return sanitize_unlimited_ocr_fallback(text)
+    return render_unlimited_ocr_document(str(markdown))[0]
 
 
 def render_streaming_markdown(
@@ -1773,10 +1897,7 @@ def render_streaming_markdown(
     image_pages: list[bytes] | None = None,
     page_texts: list[str] | None = None,
 ) -> tuple[str, dict]:
-    text = str(markdown)
-    if "<|det|>" in text or "<BLOCK>" in text:
-        return render_unlimited_ocr_document(text, image_pages, page_texts)
-    return sanitize_unlimited_ocr_fallback(text), {}
+    return render_unlimited_ocr_document(str(markdown), image_pages, page_texts)
 
 
 def unsent_images(images: dict[str, str], sent_images: dict[str, str]) -> dict[str, str]:
@@ -1801,12 +1922,10 @@ def build_adapter_response(
             f"Unlimited-OCR-2 returned {page_markers} page boundaries for {image_count} input pages. "
             "The incomplete document was not accepted; retry with a smaller PDF batch size."
         ))
-    if "<|det|>" in raw_text or "<BLOCK>" in raw_text:
-        text, images = render_unlimited_ocr_document(raw_text, image_pages, page_texts)
-    else:
-        text = normalize_markdown(raw_text)
-        images = {}
-    layout_results = build_layout_parsing_results(raw_text, text, images, image_count, file_type, images_config, page_texts)
+    text, images, layout = _render_layout(raw_text, image_count, image_pages, page_texts)
+    layout_results = build_layout_parsing_results(
+        raw_text, text, images, image_count, file_type, images_config, page_texts, layout=layout,
+    )
     return {
         "markdown": text,
         "images": images,

@@ -1,5 +1,9 @@
 # OvisOCR3 upgrade validation
 
+This page records historical runs. See the [December review](project-review-2026-12-23.md)
+for the latest Windows CUDA checks and the outstanding release checks. The current
+Volta image uses the versions pinned in [Dockerfile.ovisocr3-transformers](../Dockerfile.ovisocr3-transformers).
+
 ## Automatic document workflow and TITAN V acceptance, 2026-11-01
 
 The workbench now offers one automatic document parsing workflow. Task selectors and

@@ -53,6 +53,7 @@ let activeFilter = 'all';
 let activeResultView = 'markdown';
 let isProcessing = false;
 let processingTaskId = null;
+let processingDone = null;
 let currentPdf = null;
 const pdfSourceTextIndexes = new WeakMap();
 let currentPage = 1;
@@ -70,6 +71,7 @@ let cachedMarkdownTableSource = null;
 let cachedMarkdownTables = [];
 let jsonRenderToken = 0;
 let ppocrScrollSyncFrame = 0;
+const ppocrSourceHotspots = new WeakMap();
 let sourceScrollSyncFrame = 0;
 let layoutResultScrollSyncFrame = 0;
 let layoutSourceScrollSyncFrame = 0;
@@ -144,6 +146,7 @@ const els = {
     chartRecognitionSwitch: document.getElementById('chart-recognition-switch'),
     docUnwarpingSwitch: document.getElementById('doc-unwarping-switch'),
     layoutDeformSwitch: document.getElementById('layout-deform-switch'),
+    restructurePagesSwitch: document.getElementById('restructure-pages-switch'),
     docOrientationSwitch: document.getElementById('doc-orientation-switch'),
     sealRecognitionSwitch: document.getElementById('seal-recognition-switch'),
     formulaNumberSwitch: document.getElementById('formula-number-switch'),
@@ -208,7 +211,8 @@ function setupEventListeners() {
     });
 
     els.sidebarToggle.addEventListener('click', () => {
-        document.body.classList.toggle('sidebar-collapsed');
+        const collapsed = document.body.classList.toggle('sidebar-collapsed');
+        els.sidebarToggle.setAttribute('aria-expanded', String(!collapsed));
     });
 
     els.taskSearch.addEventListener('input', renderTaskList);
@@ -236,6 +240,9 @@ function setupEventListeners() {
     els.resetZoomBtn?.addEventListener('click', resetZoom);
     els.sourceViewer.addEventListener('scroll', handleSourceViewerScroll);
     els.markdownView.addEventListener('scroll', handlePPOCRMarkdownScroll);
+    if (window.ResizeObserver) {
+        new ResizeObserver(resizePPOCRImage).observe(els.sourceViewer);
+    }
     els.jsonView.addEventListener('scroll', renderVisibleJsonLines);
     els.modelSelect?.addEventListener('change', handleModelSelectionChange);
     els.unlimitedBackendSelect?.addEventListener('change', handleUnlimitedOcrBackendChange);
@@ -256,8 +263,10 @@ function setupEventListeners() {
 
     document.querySelectorAll('.task-tab').forEach((button) => {
         button.addEventListener('click', () => {
-            document.querySelectorAll('.task-tab').forEach((tab) => tab.classList.remove('active'));
-            button.classList.add('active');
+            document.querySelectorAll('.task-tab').forEach(tab => {
+                tab.classList.toggle('active', tab === button);
+                tab.setAttribute('aria-pressed', String(tab === button));
+            });
             activeFilter = button.dataset.filter;
             renderTaskList();
         });
@@ -337,12 +346,12 @@ function updateLanguageToggle() {
     if (!els.languageToggle) return;
     els.languageToggle.dataset.lang = currentLanguage === 'en' ? 'en' : 'zh-CN';
     const labelSource = currentLanguage === 'en' ? '切换到中文' : '切换到英文';
-    const label = t(labelSource);
-    els.languageToggle.setAttribute('title', label);
-    els.languageToggle.setAttribute('aria-label', label);
+    const accessibleName = '中 EN · ' + labelSource;
+    els.languageToggle.setAttribute('title', t(labelSource));
+    els.languageToggle.setAttribute('aria-label', t(accessibleName));
     const sources = getI18nAttributeSources(els.languageToggle);
     sources.set('title', labelSource);
-    sources.set('aria-label', labelSource);
+    sources.set('aria-label', accessibleName);
 }
 
 function translateElementTree(root) {
@@ -1272,17 +1281,17 @@ async function loadTasks() {
 
 function reconcileTaskStatus(task) {
     if (task?.status !== 'processing') return task;
-    if (task.ovisOptions?.crossPageTables && task.ovisEnhancementStatus && task.ovisEnhancementStatus !== 'complete') {
-        return {...task, status:'pending', error:'上次文档解析或跨页增强中断，可继续处理。'};
-    }
-
     const batches = Array.isArray(task.batches) ? task.batches : [];
-    const allBatchesCompleted = batches.length > 0 && batches.every((batch) => batch.status === 'completed');
-    const hasAllOcrResults = Array.isArray(task.ocrResults) && task.ocrResults.length >= batches.length;
-    if (task.status === 'processing' && allBatchesCompleted && hasAllOcrResults) {
-        return { ...task, status: 'completed', updatedAt: task.updatedAt || Date.now() };
-    }
-    if (!isTaskDetailLoaded(task) && Number(task.completedPages || 0) >= Number(task.pageCount || Infinity)) {
+    // Enhancement can still be pending after all page batches have finished.
+    // Always reset interrupted batches before deciding where to resume.
+    const pendingEnhancement = task.ovisOptions?.crossPageTables && task.ovisEnhancementStatus
+        && task.ovisEnhancementStatus !== 'complete';
+    const allBatchesCompleted = batches.length > 0 && batches.every(batch => batch.status === 'completed');
+    const completeDetail = allBatchesCompleted && Array.isArray(task.ocrResults)
+        && task.ocrResults.length >= batches.length;
+    const completeSummary = !isTaskDetailLoaded(task)
+        && Number(task.completedPages || 0) >= Number(task.pageCount || Infinity);
+    if (!pendingEnhancement && (completeDetail || completeSummary)) {
         return { ...task, status: 'completed', updatedAt: task.updatedAt || Date.now() };
     }
     const reconciled = {
@@ -1302,22 +1311,16 @@ function reconcileTaskStatus(task) {
 }
 
 function dedupeTasks(taskItems) {
-    const byFingerprint = new Map();
+    const byId = new Map();
     taskItems.forEach((task) => {
-        const fingerprint = [
-            task.name,
-            task.originalName || '',
-            task.sourceKind || '',
-            task.size || 0,
-            task.pageCount || 0,
-            task.modelId || '',
-        ].join('|');
-        const existing = byFingerprint.get(fingerprint);
+        // Identically named files can have the same byte length and different contents.
+        const key = task.id || task;
+        const existing = byId.get(key);
         if (!existing || (task.updatedAt || 0) > (existing.updatedAt || 0)) {
-            byFingerprint.set(fingerprint, task);
+            byId.set(key, task);
         }
     });
-    return Array.from(byFingerprint.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    return Array.from(byId.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 }
 
 async function loadServerTasks() {
@@ -1390,7 +1393,7 @@ async function handleFiles(files) {
     const previousActiveTaskId = activeTaskId;
     const fileList = Array.from(files);
     showIncomingFileState(fileList);
-    const results = await Promise.allSettled(fileList.map((file) => createTaskFromFile(file)));
+    const results = await settleUploads(fileList, createTaskFromFile);
     const newTasks = results
         .filter((result) => result.status === 'fulfilled')
         .map((result) => result.value);
@@ -1415,15 +1418,28 @@ async function handleFiles(files) {
     tasks = [...newTasks, ...tasks];
     renderTaskList();
     await selectTask(newTasks[0].id);
-    const saveResults = await Promise.allSettled(newTasks.map((task) => saveTask(task)));
+    const saveResults = await settleUploads(newTasks, saveTask);
     const saveFailures = saveResults.filter((result) => result.status === 'rejected');
     if (saveFailures.length > 0) {
         console.warn('Some tasks could not be saved before processing', saveFailures.map((result) => result.reason));
     }
 
     for (const task of newTasks) {
+        // Uploads remain enabled during OCR, including a manually started reparse.
+        while (processingDone) await processingDone;
+        if (!tasks.includes(task) || task.status !== 'pending') continue;
         await processTask(task, { confirmCompleted: false });
     }
+}
+
+async function settleUploads(items, operation) {
+    // PDF decoding and Office conversion can each hold several full file copies.
+    const results = [];
+    for (let offset = 0; offset < items.length; offset += 2) {
+        const group = items.slice(offset, offset + 2);
+        results.push(...await Promise.allSettled(group.map(item => operation(item))));
+    }
+    return results;
 }
 
 function showIncomingFileState(fileList) {
@@ -1439,9 +1455,6 @@ function showIncomingFileState(fileList) {
     resetResultRenderCache();
     resetResultScrollPositions();
     activeResultView = 'markdown';
-    document.querySelectorAll('.view-tab').forEach((tab) => {
-        tab.classList.toggle('active', tab.dataset.view === 'markdown');
-    });
     showResultView('markdown');
     updateActionState(null);
 
@@ -1594,19 +1607,27 @@ async function convertOfficeToPdf(file) {
     return { blob: await response.blob() };
 }
 
+function taskDisplayName(task) {
+    return String(task.name || task.originalName || task.id || '');
+}
+
 function renderTaskList() {
     const keyword = els.taskSearch.value.trim().toLowerCase();
+    const focused = document.activeElement;
+    const priorRow = focused?.closest('.task-item');
     els.taskList.innerHTML = '';
     const visibleTasks = tasks.filter((task) => {
         if (activeFilter === 'done' && task.status !== 'completed') return false;
-        return !keyword || task.name.toLowerCase().includes(keyword);
+        return !keyword || taskDisplayName(task).toLowerCase().includes(keyword);
     });
 
     if (visibleTasks.length === 0) {
         els.taskList.innerHTML = `<div class="task-empty">${escapeHtml(t('暂无任务'))}</div>`;
+        if (priorRow) els.taskSearch.focus();
         return;
     }
 
+    let restoreFocus;
     for (const task of visibleTasks) {
         const clone = els.taskTemplate.content.cloneNode(true);
         const item = clone.querySelector('.task-item');
@@ -1614,26 +1635,23 @@ function renderTaskList() {
         item.classList.toggle('active', task.id === activeTaskId);
         item.classList.add(`status-${taskVisualStatus(task)}`);
         item.querySelector('.task-icon').innerHTML = taskIcon(task);
-        item.querySelector('.task-name').textContent = task.name;
+        item.querySelector('.task-name').textContent = taskDisplayName(task);
         item.querySelector('.task-meta').textContent = `${formatDate(task.updatedAt)} · ${formatPageCount(task.pageCount || 1)}`;
         item.querySelector('.task-state').textContent = statusText(task);
+        const openButton = item.querySelector('.task-open');
+        if (task.id === activeTaskId) openButton.setAttribute('aria-current', 'true');
+        openButton.addEventListener('click', () => selectTask(task.id));
         const deleteButton = item.querySelector('.task-delete');
         deleteButton.setAttribute('title', t('删除任务'));
-        deleteButton.setAttribute('aria-label', t('删除任务'));
+        deleteButton.setAttribute('aria-label', t('删除任务') + ' ' + taskDisplayName(task));
         deleteButton.disabled = historyMutationsLocked();
-        item.addEventListener('click', () => selectTask(task.id));
-        item.addEventListener('keydown', (event) => {
-            if (event.key === 'Enter' || event.key === ' ') {
-                event.preventDefault();
-                selectTask(task.id);
-            }
-        });
-        deleteButton.addEventListener('click', async (event) => {
-            event.stopPropagation();
-            await deleteTask(task.id);
-        });
+        deleteButton.addEventListener('click', () => deleteTask(task.id));
+        if (priorRow?.dataset.taskId === task.id) {
+            restoreFocus = focused.matches('.task-delete') && !deleteButton.disabled ? deleteButton : openButton;
+        }
         els.taskList.appendChild(item);
     }
+    if (priorRow) (restoreFocus || els.taskList.querySelector('.task-open')).focus();
 }
 
 async function deleteTask(taskId) {
@@ -1647,7 +1665,7 @@ async function deleteTask(taskId) {
         alert(t('当前文件正在解析中，完成后再删除。'));
         return;
     }
-    if (!confirm(t('确定要删除“{name}”吗？当前操作不可回撤。', { name: task.name }))) return;
+    if (!confirm(t('确定要删除“{name}”吗？当前操作不可回撤。', { name: taskDisplayName(task) }))) return;
 
     const wasActive = activeTaskId === taskId;
     try {
@@ -1735,6 +1753,7 @@ async function renderSource(task) {
         imageBox.className = 'source-image-box';
         const img = document.createElement('img');
         img.className = 'source-image';
+        img.alt = task.name || t('源文件');
         img.src = task.sourceDataUrl || task.sourceUrl;
         imageBox.appendChild(img);
         const highlightLayer = document.createElement('div');
@@ -1831,9 +1850,6 @@ async function renderPdfDocument(renderToken = sourceRenderToken, scrollAnchor =
 function setActiveResultView(view) {
     if (!view || view === activeResultView) return;
     activeResultView = view;
-    document.querySelectorAll('.view-tab').forEach((tab) => {
-        tab.classList.toggle('active', tab.dataset.view === view);
-    });
     renderResultPane(getActiveTask(), { deferJson: true });
     updateActionState(getActiveTask());
 }
@@ -1910,6 +1926,10 @@ function restoreResultScrollState(state) {
 
 function showResultView(view) {
     const showJson = view === 'json';
+    document.querySelectorAll('.view-tab').forEach(tab => {
+        tab.classList.toggle('active', tab.dataset.view === view);
+        tab.setAttribute('aria-pressed', String(tab.dataset.view === view));
+    });
     els.markdownView.classList.toggle('hidden', showJson);
     els.jsonView.classList.toggle('hidden', !showJson);
 }
@@ -1920,6 +1940,7 @@ function renderResultPane(task, { deferJson = false, preserveScroll = true } = {
         resetResultScrollPositions();
         updateResultViewLabels(null);
         syncResultMode(null);
+        activeResultView = 'markdown';
         showResultView('markdown');
         els.resultTitle.textContent = t('解析结果');
         els.markdownView.innerHTML = `<div class="empty-result">${escapeHtml(t('选择左侧任务，或上传一个新文件开始解析。'))}</div>`;
@@ -2434,8 +2455,11 @@ function openPPOCRCorrectionEditor(toolbar) {
         event.preventDefault();
         const nextText = input.value.trim();
         if (!nextText) return;
-        await applyPPOCRCorrection(active.element, active.line, nextText, toolbar);
-        popover.remove();
+        const submit = popover.querySelector('[type="submit"]');
+        if (submit.disabled) return;
+        submit.disabled = true;
+        if (await applyPPOCRCorrection(active.element, active.line, nextText, toolbar)) popover.remove();
+        else submit.disabled = false;
     });
     popover.querySelector('[data-action="cancel"]').addEventListener('click', () => popover.remove());
     stage.appendChild(popover);
@@ -2462,16 +2486,33 @@ function openPPOCRCorrectionEditor(toolbar) {
 }
 
 async function applyPPOCRCorrection(element, line, nextText, toolbar) {
-    const previousText = line.text || '';
-    if (nextText === previousText) return;
+    if (nextText === line.text) return true;
+    const task = getActiveTask();
+    const page = task?.ocrResults?.[line.pageResultIndex];
+    if (!page || task.manualEditedAt || isTaskActivelyProcessing(task)) return false;
 
+    // Only publish the correction after persistence succeeds. Copy the edited
+    // page and batch descriptors, never duplicate the document's image data.
+    const draft = {...task, ocrResults: [...task.ocrResults], batches: (task.batches || []).map(b => ({...b}))};
+    const edited = {...page};
+    draft.ocrResults[line.pageResultIndex] = edited;
+    if (page.ocrLines) edited.ocrLines = page.ocrLines.map(item => ({...item}));
+    if (page.prunedResult) edited.prunedResult = {...page.prunedResult};
+    const pruned = edited.prunedResult || edited;
+    if (pruned.rec_texts) pruned.rec_texts = [...pruned.rec_texts];
+    updateStoredPPOCRLineText(line, nextText, draft);
+    if (!await saveCorrectedPPOCRTask(draft)) return false;
+    Object.assign(task, draft);
     line.text = nextText;
     updatePPOCRLineElementText(element, nextText);
     element.classList.toggle('ocr-text-line-code', isPPOCRCodeToken(nextText));
     toolbar.dataset.text = nextText;
-    updateStoredPPOCRLineText(line, nextText);
     fitPPOCRLineElement(element, line);
-    await saveCorrectedPPOCRTask();
+    if (getActiveTask() === task) {
+        renderedJsonKey = '';
+        warmJsonResultCache(task);
+    }
+    return true;
 }
 
 function updatePPOCRLineElementText(element, text) {
@@ -2479,33 +2520,50 @@ function updatePPOCRLineElementText(element, text) {
     if (label) label.textContent = text;
     element.title = text;
     element.setAttribute('aria-label', text);
+    ppocrSourceHotspots.get(element)?.setAttribute('aria-label', text);
 }
 
-function updateStoredPPOCRLineText(line, text) {
-    const task = getActiveTask();
+function updateStoredPPOCRLineText(line, text, task = getActiveTask()) {
     const pageResult = task?.ocrResults?.[line.pageResultIndex];
     if (!pageResult) return;
 
     if (Array.isArray(pageResult.ocrLines) && pageResult.ocrLines[line.index]) {
-        pageResult.ocrLines[line.index].text = text;
+        const storedLine = pageResult.ocrLines[line.index];
+        storedLine.originalText ??= storedLine.text;
+        storedLine.text = text;
     }
     const pruned = pageResult.prunedResult || pageResult;
     if (Array.isArray(pruned?.rec_texts) && pruned.rec_texts[line.index] !== undefined) {
         pruned.rec_texts[line.index] = text;
     }
-    task.updatedAt = Date.now();
+    const lines = pageResult.ocrLines?.map(item => item.text) || pruned.rec_texts || [];
+    pageResult.markdown = {...pageResult.markdown, text: lines.filter(Boolean).join('\n')};
+    const pageNumber = Number(pageResult.sourcePage || line.pageResultIndex + 1);
+    const batch = task.batches?.find(item => pageResult.batchId
+        ? item.id === pageResult.batchId
+        : pageNumber >= (item.startPage || 1) && pageNumber <= (item.endPage || 1));
+    if (batch) {
+        batch.markdown = task.ocrResults.filter((item, index) => {
+            if (item.batchId) return item.batchId === batch.id;
+            const number = Number(item.sourcePage || index + 1);
+            return number >= (batch.startPage || 1) && number <= (batch.endPage || 1);
+        }).map(item => item.markdown?.text).filter(Boolean).join('\n\n');
+        rebuildTaskMarkdownFromBatches(task);
+    } else {
+        task.markdown = task.ocrResults.map(item => item.markdown?.text).filter(Boolean).join('\n\n');
+    }
+    task.lineCorrectedAt = task.updatedAt = Date.now();
 }
 
-async function saveCorrectedPPOCRTask() {
-    const task = getActiveTask();
-    if (!task) return;
-    renderedJsonKey = '';
-    warmJsonResultCache(task);
+async function saveCorrectedPPOCRTask(task = getActiveTask()) {
+    if (!task) return false;
     try {
         await saveTask(task);
+        return true;
     } catch (error) {
         console.error(error);
         alert(error.message || '\u4fdd\u5b58\u7ea0\u6b63\u5931\u8d25');
+        return false;
     }
 }
 
@@ -2526,12 +2584,7 @@ function layoutPPOCRTextLayer(stage, page, width, height, toolbar, imageElement 
     if (imageElement) {
         renderWidth = renderWidth || imageElement.clientWidth || imageElement.naturalWidth || width || 1;
         renderHeight = renderHeight || imageElement.clientHeight || imageElement.naturalHeight || height || 1;
-        stage.style.width = `${renderWidth}px`;
-        stage.style.height = `${renderHeight}px`;
-        layer.style.width = `${renderWidth}px`;
-        layer.style.height = `${renderHeight}px`;
-        imageElement.style.width = `${renderWidth}px`;
-        imageElement.style.height = `${renderHeight}px`;
+        applyPPOCRStageDisplaySize(stage, renderWidth, renderHeight, imageElement);
     }
 
     const bounds = inferPPOCRCoordinateBounds(lines, width, height);
@@ -2555,13 +2608,31 @@ function layoutPPOCRTextLayer(stage, page, width, height, toolbar, imageElement 
 }
 
 function getSourcePageDisplaySize(pageNumber) {
-    const pageWrap = els.sourceViewer.querySelector(`.pdf-page-wrap[data-page="${pageNumber}"]`);
-    const canvas = pageWrap?.querySelector('canvas');
-    if (!canvas) return null;
+    const surface = els.sourceViewer.querySelector(`.pdf-page-wrap[data-page="${pageNumber}"] canvas`)
+        || els.sourceViewer.querySelector(`.source-image-wrap[data-page="${pageNumber}"] .source-image`);
+    if (!surface) return null;
     return {
-        width: canvas.clientWidth || canvas.width,
-        height: canvas.clientHeight || canvas.height
+        width: surface.clientWidth || surface.width,
+        height: surface.clientHeight || surface.height
     };
+}
+
+function resizePPOCRImage() {
+    // Image previews fit their pane. PDF canvases have an explicit zoom.
+    const source = els.sourceViewer.querySelector('.source-image');
+    if (!source?.clientWidth || !source.clientHeight) return;
+    const stage = els.markdownView.querySelector('.ocr-page-stage');
+    const image = stage?.querySelector('.ocr-page-image');
+    if (!image || (stage.style.width === `${source.clientWidth}px`
+        && stage.style.height === `${source.clientHeight}px`)) return;
+    applyPPOCRStageDisplaySize(stage, source.clientWidth, source.clientHeight, image);
+    // Preserve the focused line and any pending correction during a resize.
+    stage.querySelectorAll('.ocr-text-line').forEach((element) => {
+        const width = parseFloat(element.style.width) * source.clientWidth / 100;
+        const height = parseFloat(element.style.height) * source.clientHeight / 100;
+        element.style.fontSize = `${fittedPPOCRFontSize(element.title, width, height)}px`;
+        fitPPOCRLineElement(element, { text: element.title });
+    });
 }
 
 function hydratePPOCRLineGeometry(line, page, bounds) {
@@ -2621,9 +2692,6 @@ function positionPPOCRLine(element, line, bounds, renderWidth, renderHeight) {
     if (isCodeToken) {
         element.classList.add('ocr-text-line-code');
     }
-    if (!isCodeToken && (boxHeight < 6 || boxWidth < 6)) {
-        element.classList.add('ocr-text-line-compact');
-    }
 }
 
 function fittedPPOCRFontSize(text, boxWidth, boxHeight) {
@@ -2633,8 +2701,8 @@ function fittedPPOCRFontSize(text, boxWidth, boxHeight) {
         return Math.round(Math.max(4.2, Math.min(12, byHeight)) * 10) / 10;
     }
     const minReadable = boxWidth >= 120 ? 9.4 : 6;
-    const byNarrowWidth = boxWidth < 18 ? Math.max(5, boxWidth * 0.72) : 14;
-    return Math.round(Math.max(minReadable, Math.min(14, byHeight, byNarrowWidth)) * 10) / 10;
+    const widthLimit = boxWidth < 18 ? Math.max(5, boxWidth * 0.72) : 64;
+    return Math.round(Math.max(minReadable, Math.min(byHeight, widthLimit)) * 10) / 10;
 }
 
 function isPPOCRCodeToken(text) {
@@ -2739,7 +2807,9 @@ function schedulePPOCRSourceScrollSync() {
 
 function handlePPOCRMarkdownScroll() {
     const task = getActiveTask();
-    if (isUnlimitedOCRTask(task)) {
+    if (shouldSyncPPOCRVisualScroll(task)) {
+        schedulePPOCRSourceScrollSync();
+    } else if (isUnlimitedOCRTask(task)) {
         scheduleLayoutSourceScrollSync();
     }
 }
@@ -2759,8 +2829,12 @@ function syncPPOCRVisualScrollFromSource() {
     syncPairedPPOCRScroll(els.sourceViewer, els.markdownView);
 }
 
-function shouldSyncPPOCRVisualScroll(_task) {
-    return false;
+function shouldSyncPPOCRVisualScroll(task) {
+    return Boolean(currentPdf && activeResultView === 'markdown' && isPPOCRVisualTask(task)
+        && !task.manualEditedAt && Array.isArray(task.ocrResults) && task.ocrResults.length
+        && task.ocrResults.length === currentPdf.numPages
+        && task.ocrResults.every((page, index) => (page?.pageImage || page?.inputImage)
+            && Number(page.sourcePage || page.page_index || index + 1) === index + 1));
 }
 
 function scheduleLayoutSourceScrollSync() {
@@ -2888,11 +2962,20 @@ function startMarkdownEdit() {
         renderResultPane(task, { preserveScroll: false });
     });
     save.addEventListener('click', async () => {
-        task.markdown = editor.value;
-        task.manualEditedAt = Date.now();
-        task.updatedAt = Date.now();
-        await saveTask(task);
+        const now = Date.now();
+        const draft = {...task, markdown: editor.value, manualEditedAt: now, updatedAt: now};
+        save.disabled = cancel.disabled = editor.disabled = true;
+        try {
+            await saveTask(draft);
+        } catch (error) {
+            alert(error.message);
+            save.disabled = cancel.disabled = editor.disabled = false;
+            editor.focus();
+            return;
+        }
+        Object.assign(task, draft);
         resetResultRenderCache(task.id);
+        if (getActiveTask() !== task) return;
         renderResultPane(task, { preserveScroll: false });
         updateActionState(task);
     });
@@ -2914,6 +2997,7 @@ function currentParsingSettingsSnapshot() {
         useChartRecognition: Boolean(els.chartRecognitionSwitch?.checked),
         useDocUnwarping: Boolean(els.docUnwarpingSwitch?.checked),
         useLayoutDeform: Boolean(els.layoutDeformSwitch?.checked),
+        restructurePages: Boolean(els.restructurePagesSwitch?.checked),
         useDocOrientationClassify: Boolean(els.docOrientationSwitch?.checked),
         useSealRecognition: Boolean(els.sealRecognitionSwitch?.checked),
         formatBlockContent: true,
@@ -2966,6 +3050,8 @@ async function processTask(task, { confirmCompleted = true } = {}) {
         && ['pending', 'error'].includes(task.status)
     );
     processingTaskId = task.id;
+    let finishProcessing;
+    processingDone = new Promise(resolve => { finishProcessing = resolve; });
     updateActionState(getActiveTask());
     try {
         const modelReady = await ensureModelRuntimeReadyForTask(task, targetModel);
@@ -2973,6 +3059,12 @@ async function processTask(task, { confirmCompleted = true } = {}) {
         if (abortController.signal.aborted) return false;
 
         isProcessing = true;
+        // A reparse must leave the last completed document available until its
+        // replacement is fully built and saved, including Ovis enhancement.
+        const previous = task.status === 'completed' ? {...task} : null;
+        if (previous) task.batches = task.batches.map(batch => ({...batch}));
+        const checkpoint = previous ? async () => {} : saveTask;
+        let checkpointSaved = false;
         const benchmarkStartedAt = Date.now();
         const frozenParsingSettings = preserveAttemptSnapshot ? task.benchmark?.parsingSettings : null;
         task.benchmark = {
@@ -3015,6 +3107,7 @@ async function processTask(task, { confirmCompleted = true } = {}) {
             } else {
                 applySelectedModelToTask(task, targetModel);
                 delete task.manualEditedAt;
+                delete task.lineCorrectedAt;
                 task.markdown = '';
                 task.images = {};
                 task.ocrResults = [];
@@ -3031,14 +3124,15 @@ async function processTask(task, { confirmCompleted = true } = {}) {
             task.status = 'processing';
             task.error = null;
             task.updatedAt = Date.now();
-            await saveTask(task);
+            await checkpoint(task);
+            checkpointSaved = true;
             refreshTaskUi(task);
 
             for (const batch of task.batches) {
                 if (batch.status === 'completed') continue;
                 batch.status = 'processing';
                 task.updatedAt = Date.now();
-                await saveTask(task, { includeResults: false });
+                await checkpoint(task, { includeResults: false });
                 refreshTaskUi(task);
 
                 let result;
@@ -3057,21 +3151,34 @@ async function processTask(task, { confirmCompleted = true } = {}) {
                     delete batch._progressStartedAt;
                     releaseBatchPayload(batch);
                 }
+                const pageResults = normalizeOCRJsonResults(result);
+                if (batch.fileType === 0 && Number(batch.pageCount) > 0 &&
+                    pageResults.length !== Number(batch.pageCount)) {
+                    throw new Error(t('本批应有 {expected} 页，实际收到 {actual} 页。请重试或减小批次。', {
+                        expected: batch.pageCount, actual: pageResults.length
+                    }));
+                }
                 const prepared = prepareBatchResult(result, batch.id, {}, task);
-                batch.status = 'completed';
-                batch.markdown = prepared.markdown;
-                rebuildTaskMarkdownFromBatches(task);
-                Object.assign(task.images, prepared.images);
-                archiveOvisOriginalResult(task, result, batch.id);
-                task.ocrResults.push(...normalizeOCRJsonResults(result).map((pageResult, pageIndex) => (
-                    compactOCRJsonResult(pageResult, batch, pageIndex)
-                )));
-                task.updatedAt = Date.now();
-                await saveTask(task);
+                const completed = {...batch, status:'completed', markdown:prepared.markdown};
+                const pages = pageResults.map((pageResult, pageIndex) => (
+                    compactOCRJsonResult(pageResult, batch, pageIndex, prepared.imagePathMap)
+                ));
+                const draft = {
+                    ...task,
+                    batches: task.batches.map(item => item === batch ? completed : item),
+                    images: {...task.images, ...prepared.images},
+                    ocrResults: [...task.ocrResults, ...pages],
+                    updatedAt: Date.now()
+                };
+                rebuildTaskMarkdownFromBatches(draft);
+                archiveOvisOriginalResult(draft, result, batch.id);
+                await checkpoint(draft);
+                Object.assign(batch, completed);
+                Object.assign(task, draft, {batches:task.batches});
                 refreshTaskUi(task);
             }
             if (needsOvisDocumentEnhancement(task)) {
-                await enhanceOvisDocument(task, abortController.signal);
+                await enhanceOvisDocument(task, abortController.signal, checkpoint);
             }
             task.status = 'completed';
         } catch (error) {
@@ -3092,14 +3199,30 @@ async function processTask(task, { confirmCompleted = true } = {}) {
                     failedBatch.error = error.message;
                 }
             }
-        } finally {
-            isProcessing = false;
-            task.benchmark.completedAt = Date.now();
-            task.benchmark.durationMs = task.benchmark.completedAt - benchmarkStartedAt;
-            task.updatedAt = Date.now();
-            await saveTask(task, { includeResults: false });
-            refreshTaskUi(task);
         }
+        task.benchmark.completedAt = Date.now();
+        task.benchmark.durationMs = task.benchmark.completedAt - benchmarkStartedAt;
+        task.updatedAt = Date.now();
+        try {
+            if (previous) {
+                if (task.status === 'completed') await saveTask(task);
+            } else if (checkpointSaved) {
+                await saveTask(task, { includeResults: false });
+            }
+        } catch (error) {
+            task.status = 'error';
+            task.error = error.message;
+        }
+        isProcessing = false;
+        if (previous && task.status !== 'completed') {
+            const message = task.error;
+            for (const key of Object.keys(task)) delete task[key];
+            Object.assign(task, previous);
+            refreshTaskUi(task);
+            if (message) alert(message);
+            return false;
+        }
+        refreshTaskUi(task);
         return task.status === 'completed';
     } finally {
         if (activeOcrAbortController === abortController) {
@@ -3109,6 +3232,8 @@ async function processTask(task, { confirmCompleted = true } = {}) {
             isProcessing = false;
             processingTaskId = null;
         }
+        processingDone = null;
+        finishProcessing();
         updateActionState(getActiveTask());
     }
 }
@@ -3309,6 +3434,15 @@ async function callOCR(batch, task, signal = activeOcrAbortController?.signal) {
     formData.append('useLayoutDetection', String(parsingSettings.useLayoutDetection !== false));
     if (model.id === DEFAULT_MODEL_ID && model.managed !== false) {
         formData.append('useLayoutDeform', String(Boolean(parsingSettings.useLayoutDeform)));
+        // A saved task predating this option keeps its original per-page output.
+        const restructure = task?.benchmark?.parsingSettings
+            ? task.benchmark.parsingSettings.restructurePages
+            : parsingSettings.restructurePages;
+        if (restructure === true && batch.fileType === 0 && batch.pageCount > 1) {
+            formData.append('restructurePages', 'true');
+            formData.append('mergeTables', 'true');
+            formData.append('relevelTitles', 'true');
+        }
     }
     if (model.id === DEFAULT_MODEL_ID) {
         // The pipeline otherwise renders ~1.6 MB of layout/input images per page,
@@ -3373,7 +3507,7 @@ async function callStreamingUnlimitedOCR(batch, task, formData, model, signal = 
         throw new Error(await responseErrorText(response));
     }
     if (!response.body) {
-        return callOCRWithoutStreaming(formData, model);
+        return callOCRWithoutStreaming(formData, model, signal);
     }
 
     const reader = response.body.getReader();
@@ -3381,7 +3515,6 @@ async function callStreamingUnlimitedOCR(batch, task, formData, model, signal = 
     let buffer = '';
     let finalResult = null;
     let lastMarkdown = '';
-    let lastMarkdownWasPlaceholder = false;
     let pendingStreamPosition = null;
     let streamRenderTimer = null;
     let lastStreamRenderAt = 0;
@@ -3410,77 +3543,54 @@ async function callStreamingUnlimitedOCR(batch, task, formData, model, signal = 
         streamRenderTimer = window.setTimeout(flushStreamRender, delay);
     };
 
-    while (true) {
-        if (signal?.aborted) throw new DOMException('The OCR request was cancelled.', 'AbortError');
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-        for (const line of lines) {
-            const event = parseStreamingOCREvent(line);
-            if (!event) continue;
-            if (event.type === 'status') {
-                batch._streamStatus = event.message || '';
-                continue;
-            }
-            if (event.type === 'error') {
-                throw new Error(event.detail || 'Unlimited-OCR-2 stream failed');
-            }
-            if (event.type === 'progress' && typeof event.markdown === 'string') {
-                const isPlaceholder = event.placeholder === true;
-                if (isPlaceholder) {
-                    batch._streamStatus = event.markdown;
-                    continue;
-                }
-                const prepared = prepareBatchResult(
-                    { markdown: event.markdown, images: event.images || {} },
-                    batch.id,
-                    batch._streamImagePathMap || {},
-                    task
-                );
-                batch._streamImagePathMap = prepared.imagePathMap;
-                if (!task.images || typeof task.images !== 'object') task.images = {};
-                const hasNewImages = Object.entries(prepared.images).some(([path, base64]) => task.images[path] !== base64);
-                if (hasNewImages) {
-                    Object.assign(task.images, prepared.images);
-                }
-                if (prepared.markdown && (prepared.markdown !== lastMarkdown || hasNewImages)) {
-                    lastMarkdown = prepared.markdown;
-                    lastMarkdownWasPlaceholder = isPlaceholder;
-                    batch.markdown = prepared.markdown;
-                    scheduleStreamRender(streamingSourcePosition(event, batch));
-                }
-            }
-            if (event.type === 'final' && event.result) {
-                finalResult = event.result;
-            }
+    const previous = {markdown: task.markdown, images: task.images, batchMarkdown: batch.markdown};
+    let previewPaths = {};
+    const handleEvent = line => {
+        const event = parseStreamingOCREvent(line);
+        if (!event) return;
+        if (event.type === 'error') throw new Error(event.detail || 'Unlimited-OCR-2 stream failed');
+        if (event.type === 'final' && event.result) finalResult = event.result;
+        if (event.type === 'status') batch._streamStatus = event.message || '';
+        if (event.type !== 'progress' || typeof event.markdown !== 'string') return;
+        if (event.placeholder === true) {
+            batch._streamStatus = event.markdown;
+            return;
         }
-    }
+        const prepared = prepareBatchResult(event, batch.id, previewPaths, task);
+        previewPaths = prepared.imagePathMap;
+        const hasNewImages = Object.entries(prepared.images).some(([path, data]) => task.images?.[path] !== data);
+        if (hasNewImages) task.images = {...task.images, ...prepared.images};
+        if (prepared.markdown && (prepared.markdown !== lastMarkdown || hasNewImages)) {
+            lastMarkdown = batch.markdown = prepared.markdown;
+            scheduleStreamRender(streamingSourcePosition(event, batch));
+        }
+    };
 
-    const tail = buffer.trim();
-    if (tail) {
-        const event = parseStreamingOCREvent(tail);
-        if (event?.type === 'status') {
-            batch._streamStatus = event.message || '';
+    try {
+        while (true) {
+            if (signal?.aborted) throw new DOMException('The OCR request was cancelled.', 'AbortError');
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split('\n');
+            buffer = lines.pop() || '';
+            lines.forEach(handleEvent);
         }
-        if (event?.type === 'error') {
-            throw new Error(event.detail || 'Unlimited-OCR-2 stream failed');
-        }
-        if (event?.type === 'final' && event.result) {
-            finalResult = event.result;
-        }
+        handleEvent(buffer + decoder.decode());
+        if (!finalResult) throw new Error(t('识别流缺少最终结果（final），请重试当前批次。'));
+        flushStreamRender();
+        return finalResult;
+    } catch (error) {
+        await reader.cancel().catch(() => {});
+        throw error;
+    } finally {
+        if (streamRenderTimer) window.clearTimeout(streamRenderTimer);
+        reader.releaseLock();
+        delete batch._streamStatus;
+        batch.markdown = previous.batchMarkdown;
+        task.markdown = previous.markdown;
+        task.images = previous.images;
     }
-
-    flushStreamRender();
-
-    if (!finalResult) {
-        if (lastMarkdown && !lastMarkdownWasPlaceholder) {
-            return { markdown: lastMarkdown, images: {}, layoutParsingResults: [] };
-        }
-        throw new Error(t('OCR 服务返回了空响应，请降低每批页数后重试：{label}', { label: batch.label || '' }));
-    }
-    return finalResult;
 }
 
 function streamingSourcePosition(event, batch) {
@@ -3505,10 +3615,11 @@ function streamingSourcePosition(event, batch) {
     return position;
 }
 
-async function callOCRWithoutStreaming(formData, model) {
+async function callOCRWithoutStreaming(formData, model, signal) {
     const response = await apiFetch(modelApiUrl(model), {
         method: 'POST',
-        body: formData
+        body: formData,
+        signal
     });
     if (!response.ok) {
         throw new Error(await responseErrorText(response));
@@ -3589,10 +3700,10 @@ function updateActionState(task) {
     const canDeployMissingModel = task && !modelReady && isModelRuntimeMissing(taskModel.id);
     const modelStarting = task && !modelReady && isModelRuntimeSwitching(taskModel.id);
     const parsingSettingsLocked = isProcessing || Boolean(processingTaskId);
-    if (els.layoutDeformSwitch) {
-        const selected = getSelectedModel();
-        els.layoutDeformSwitch.disabled = parsingSettingsLocked || selected.id !== DEFAULT_MODEL_ID || selected.managed === false;
-    }
+    const selected = getSelectedModel();
+    const vlLocked = parsingSettingsLocked || selected.id !== DEFAULT_MODEL_ID || selected.managed === false;
+    if (els.layoutDeformSwitch) els.layoutDeformSwitch.disabled = vlLocked;
+    if (els.restructurePagesSwitch) els.restructurePagesSwitch.disabled = vlLocked;
     if (els.fileInput) els.fileInput.disabled = false;
     [els.browseBtn, els.newTaskBtn].forEach((button) => {
         if (button) button.disabled = false;
@@ -3815,14 +3926,14 @@ async function downloadActiveTask() {
     }
 
     const zip = new JSZip();
-    let rewritten = markdown;
+    const paths = new Map();
     const folder = zip.folder('ocr_images');
     for (const [path, base64] of imageEntries) {
         const filename = path.split('/').pop();
-        rewritten = rewritten.split(path).join(`ocr_images/${filename}`);
+        paths.set(path, `ocr_images/${filename}`);
         folder.file(filename, base64ToBytes(base64));
     }
-    zip.file('README.md', rewritten);
+    zip.file('README.md', rewriteImageReferences(markdown, paths));
     const blob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE', compressionOptions: { level: 6 } });
     downloadBlob(blob, safeDownloadName(task.name, 'zip'));
 }
@@ -3839,16 +3950,28 @@ function imageMimeTypeForPath(path) {
     })[extension] || 'application/octet-stream';
 }
 
+function rewriteImageReferences(markdown, paths) {
+    if (!paths.size) return markdown;
+    // Replace a complete destination in one pass. An image path is not a
+    // global text substitution, and may be a suffix of another image name.
+    return markdown.replace(/(\[[^\[\]\n]*\]\(<?)((?:[^()<>\n]|\([^()\n]*\))+)(>?\))|(<img\b[^<>]*?\ssrc\s*=\s*)(["'])([^<>]*?)\5/gi,
+        (match, prefix, destination, suffix, tag, quote, src) => {
+            const mapped = paths.get(destination?.trim() ?? src);
+            if (!mapped) return match;
+            return tag ? tag + quote + mapped + quote : prefix + mapped + suffix;
+        });
+}
+
 function embedTaskImagesInMarkdown(task, markdown = visibleTaskMarkdown(task)) {
-    let embedded = normalizeOCRMarkdown(markdown || '', task);
+    const paths = new Map();
     Object.entries(task?.images || {}).forEach(([path, payload]) => {
         const value = String(payload || '');
         const dataUri = value.startsWith('data:')
             ? value
             : `data:${imageMimeTypeForPath(path)};base64,${value}`;
-        embedded = embedded.split(path).join(dataUri);
+        paths.set(path, dataUri);
     });
-    return embedded;
+    return rewriteImageReferences(normalizeOCRMarkdown(markdown || '', task), paths);
 }
 
 function standaloneHtmlForTask(task) {
@@ -4084,7 +4207,9 @@ function scrollPdfPageIntoView(pageNumber, behavior = 'smooth') {
 function handleSourceViewerScroll() {
     updateCurrentPageFromScroll();
     const task = getActiveTask();
-    if (isUnlimitedOCRTask(task)) {
+    if (shouldSyncPPOCRVisualScroll(task)) {
+        scheduleSourceToPPOCRScrollSync();
+    } else if (isUnlimitedOCRTask(task)) {
         scheduleLayoutResultScrollSync();
     }
 }
@@ -4552,6 +4677,7 @@ function createOfficialLayoutBlockElement(block, blockKey, task) {
     element.innerHTML = renderMarkdownHtml(content);
 
     addSourceHotspot(block, element);
+    block.continuations?.forEach(part => addSourceHotspot(part, element));
     registerLinkedLayoutBlock(element, block);
     bindLinkedBlockEvents(element, block);
     return element;
@@ -4577,7 +4703,8 @@ function officialLayoutBlockKey(block) {
         block.blockIndex,
         String(block.label || '').toLowerCase(),
         Array.isArray(block.bbox) ? block.bbox.join(',') : '',
-        shortHash(block.content || fallbackBlockContent(block))
+        shortHash(block.content || fallbackBlockContent(block)),
+        block.continuations?.map(part => officialLayoutBlockKey(part)).join(';')
     ].join(':');
 }
 
@@ -4653,6 +4780,7 @@ function unlimitedOCRSourceBoundsForBox(bbox, pageWidth, pageHeight) {
 
 function collectOfficialRenderBlocks(task) {
     const blocks = [];
+    const mergedTables = new Map();
     if (!Array.isArray(task?.ocrResults)) return blocks;
 
     task.ocrResults.forEach((pageResult, pageIndex) => {
@@ -4672,7 +4800,7 @@ function collectOfficialRenderBlocks(task) {
             if (isIgnoredLayoutLabel(label)) return;
             if (!String(content || '').trim() && !isVisualLayoutLabel(label)) return;
 
-            blocks.push({
+            const block = {
                 page: Number(pageResult?.sourcePage || pageResult?.page_index || pageIndex + 1),
                 blockIndex,
                 label,
@@ -4684,7 +4812,22 @@ function collectOfficialRenderBlocks(task) {
                 content: String(content || ''),
                 pageResult,
                 sourceBlock
-            });
+            };
+            // PaddleX retains empty continuation boxes after a table merge. Group IDs
+            // restart at zero in each request, so only link to a confirmed batch owner.
+            const group = sourceBlock.global_group_id;
+            if (label === 'table' && Array.isArray(pageResult.sourceTextBlocks)
+                    && pageResult.batchId && Number.isInteger(group) && group >= 0) {
+                const key = JSON.stringify([pageResult.batchId, group]);
+                const owner = mergedTables.get(key);
+                if (sourceBlock.global_block_id === group && block.content.trim()) {
+                    mergedTables.set(key, block);
+                } else if (owner && owner.page < block.page && sourceBlock.global_block_id > group && !block.content.trim()) {
+                    (owner.continuations ??= []).push(block);
+                    return;
+                }
+            }
+            blocks.push(block);
         });
     });
 
@@ -4731,10 +4874,12 @@ function rewriteBlockImageSources(content, pageResult, task) {
 
     imageMaps.forEach((images) => {
         if (!images || typeof images !== 'object') return;
+        const paths = new Map();
         Object.entries(images).forEach(([path, value]) => {
             if (!path || value == null) return;
-            output = output.split(path).join(imageValueToSrc(value));
+            paths.set(path, imageValueToSrc(value));
         });
+        output = rewriteImageReferences(output, paths);
     });
 
     return output;
@@ -5234,15 +5379,16 @@ function addPPOCRSourceHotspot(line, markdownElement, toolbar) {
     const hotspot = document.createElement('button');
     hotspot.type = 'button';
     hotspot.className = 'source-link-hotspot source-ocr-hotspot';
+    ppocrSourceHotspots.set(markdownElement, hotspot);
     hotspot.setAttribute('aria-label', line.text || 'OCR');
     hotspot.dataset.page = String(line.sourcePage || '');
     hotspot.dataset.pageResultIndex = String(line.pageResultIndex ?? '');
     hotspot.dataset.lineIndex = String(line.index ?? '');
-    positionSourceOverlayBox(hotspot, {
-        bbox: line.box,
-        pageWidth: line.pageWidth,
-        pageHeight: line.pageHeight
-    }, surface.element);
+    // Both layers cover the entire page. Reuse normalized coordinates so a
+    // responsive source image never leaves stale, pixel-sized click targets.
+    for (const key of ['left', 'top', 'width', 'height']) {
+        hotspot.style[key] = markdownElement.style[key];
+    }
 
     const preview = () => {
         activatePPOCRLine(markdownElement, toolbar, line, { scrollSource: false });
@@ -5454,18 +5600,30 @@ function layoutLabelText(label, context = null) {
 }
 
 function prepareBatchResult(result, batchId, existingImagePathMap = {}, context = null) {
-    let markdown = normalizeOCRMarkdown(result.markdown || '', context);
+    const imagePathMap = batchImagePaths(result.images, batchId, existingImagePathMap);
+    const markdown = rewriteImageReferences(normalizeOCRMarkdown(result.markdown || '', context),
+        new Map(Object.entries(imagePathMap)));
     const images = {};
-    const imagePathMap = { ...(existingImagePathMap || {}) };
     Object.entries(result.images || {}).forEach(([path, base64]) => {
-        const safePath = imagePathMap[path] || safeImagePath(batchId, path);
-        imagePathMap[path] = safePath;
-        images[safePath] = base64;
-    });
-    Object.entries(imagePathMap).forEach(([path, safePath]) => {
-        markdown = markdown.split(path).join(safePath);
+        images[imagePathMap[path]] = base64;
     });
     return { markdown, images, imagePathMap };
+}
+
+function batchImagePaths(images, batchId, existing) {
+    const paths = new Map(Object.entries(existing || {}));
+    const used = new Set(Array.from(paths.values(), path => path.toLowerCase()));
+    for (const path of Object.keys(images || {})) {
+        if (paths.has(path)) continue;
+        let target = safeImagePath(batchId, path);
+        let index = 1;
+        while (used.has(target.toLowerCase())) {
+            target = safeImagePath(`${batchId}_${++index}`, path);
+        }
+        paths.set(path, target);
+        used.add(target.toLowerCase());
+    }
+    return Object.fromEntries(paths);
 }
 
 function safeImagePath(batchId, path) {
@@ -5475,7 +5633,7 @@ function safeImagePath(batchId, path) {
     return `ocr_images/${batchId}_${filename}`;
 }
 
-function compactOCRJsonResult(pageResult, batchOrId, pageIndex = 0) {
+function compactOCRJsonResult(pageResult, batchOrId, pageIndex = 0, paths = null) {
     const batch = typeof batchOrId === 'object' ? batchOrId : null;
     const batchId = batch?.id || batchOrId;
     const compact = stripLargeOCRFields(pageResult);
@@ -5483,7 +5641,7 @@ function compactOCRJsonResult(pageResult, batchOrId, pageIndex = 0) {
         compact.sourcePage = Number(batch.startPage || 1) + pageIndex;
         compact.batchId = batch.id;
     }
-    rewriteMarkdownImageMaps(compact, batchId);
+    rewriteMarkdownImageMaps(compact, batchId, paths);
     return compact;
 }
 
@@ -5503,14 +5661,14 @@ function stripLargeOCRFields(value) {
     return output;
 }
 
-function rewriteMarkdownImageMaps(value, batchId) {
+function rewriteMarkdownImageMaps(value, batchId, paths) {
     if (!value || typeof value !== 'object') return;
     if (value.images && typeof value.images === 'object' && typeof value.text === 'string') {
-        value.images = Object.fromEntries(
-            Object.keys(value.images).map((path) => [path, safeImagePath(batchId, path)])
-        );
+        const mapped = paths || batchImagePaths(value.images, batchId);
+        value.images = Object.fromEntries(Object.keys(value.images).map(path =>
+            [path, Object.hasOwn(mapped, path) ? mapped[path] : safeImagePath(batchId, path)]));
     }
-    Object.values(value).forEach((nestedValue) => rewriteMarkdownImageMaps(nestedValue, batchId));
+    Object.values(value).forEach((nestedValue) => rewriteMarkdownImageMaps(nestedValue, batchId, paths));
 }
 
 function normalizeOCRJsonResults(result) {
@@ -5812,26 +5970,26 @@ function needsOvisDocumentEnhancement(task) {
 
 function archiveOvisOriginalResult(task, result, batchId) {
     if (!isOvisOCR3Task(task) || (!result.originalImages && result.originalMarkdown == null)) return;
-    task.ovisResult ||= {};
+    task.ovisResult = {...task.ovisResult};
     if (result.originalImages) {
-        task.ovisResult.originalImages ||= {};
+        task.ovisResult.originalImages = {...task.ovisResult.originalImages};
         for (const [path, payload] of Object.entries(result.originalImages)) {
             task.ovisResult.originalImages[`${batchId}/${path}`] = payload;
         }
     }
     if (result.originalMarkdown != null) {
-        task.ovisResult.originalBatchMarkdown ||= {};
+        task.ovisResult.originalBatchMarkdown = {...task.ovisResult.originalBatchMarkdown};
         task.ovisResult.originalBatchMarkdown[batchId] = result.originalMarkdown;
     }
 }
 
-async function enhanceOvisDocument(task, signal = activeOcrAbortController?.signal) {
+async function enhanceOvisDocument(task, signal = activeOcrAbortController?.signal, checkpoint = saveTask) {
     const options = task.ovisOptions;
     const originalMarkdown = task.ovisResult?.originalMarkdown ?? task.markdown;
     task.ovisResult = {...(task.ovisResult || {}), originalMarkdown,
         enhancement: {status:'processing', warnings:[]}};
     task.ovisEnhancementStatus = 'processing';
-    await saveTask(task);
+    await checkpoint(task);
     refreshTaskUi(task);
     try {
         const pageResults = [...task.ocrResults].sort((a,b) => a.sourcePage-b.sourcePage).map((page) => ({
@@ -5857,13 +6015,13 @@ async function enhanceOvisDocument(task, signal = activeOcrAbortController?.sign
         task.ovisResult.enhancement = result.enhancement;
         task.ovisEnhancementStatus = result.enhancement.status;
         task.updatedAt = Date.now();
-        await saveTask(task);
+        await checkpoint(task);
         if (result.enhancement.status !== 'complete') throw new Error('跨页表格重建部分完成，原始逐页结果已保留，可单独重试增强阶段');
     } catch (error) {
         task.ovisResult.enhancement = {...task.ovisResult.enhancement, status:'partial',
             warnings:[...(task.ovisResult.enhancement.warnings || []), {message:error.message}]};
         task.ovisEnhancementStatus = 'partial';
-        await saveTask(task);
+        await checkpoint(task);
         throw error;
     }
 }

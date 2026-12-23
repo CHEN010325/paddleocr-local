@@ -4,7 +4,6 @@ import io
 
 import pytest
 from docx import Document
-from lxml import etree
 from PIL import Image
 from pypdf import PdfReader
 
@@ -245,3 +244,57 @@ def test_formula_fallback_skips_unreadable_font(monkeypatch):
     assert ex._render_formula_text_image('x+y').width > 8
     assert calls[0] == str(candidate)
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("blank", ["", " ", r"\;", r"\,", r"\quad"])
+def test_empty_array_cells_are_transparent_without_invoking_mathtext(monkeypatch, blank):
+    def unexpected():
+        pytest.fail("space-only cells have no mathtext glyph height")
+    monkeypatch.setattr(ex, "_load_formula_rasterizer", unexpected)
+    image = ex._render_mathtext_piece(blank)
+    assert image.width > 0 and image.height > 0
+    assert image.getchannel("A").getbbox() is None
+
+
+def test_concurrent_first_formula_requests_share_the_initialized_renderer(monkeypatch):
+    import builtins
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, RLock
+
+    loading, second_attempt = Event(), Event()
+    lock = RLock()
+    original = builtins.__import__
+
+    class Gate:
+        def __enter__(self):
+            if loading.is_set():
+                second_attempt.set()
+            lock.acquire()
+
+        def __exit__(self, *_):
+            lock.release()
+
+    def delayed_import(name, *args, **kwargs):
+        if name == 'matplotlib' and not loading.is_set():
+            loading.set()
+            assert second_attempt.wait(5)
+        return original(name, *args, **kwargs)
+
+    def second():
+        try:
+            return ex._load_formula_rasterizer()
+        finally:
+            second_attempt.set()
+
+    monkeypatch.setattr(ex, '_MATH_RENDER_LOCK', Gate())
+    monkeypatch.setattr(ex, '_MATH_RENDERER_READY', False)
+    monkeypatch.setattr(ex, '_MATH_TO_IMAGE', None)
+    monkeypatch.setattr(ex, '_MATH_FONT_PROPERTIES', None)
+    monkeypatch.setattr(builtins, '__import__', delayed_import)
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        first = threads.submit(ex._load_formula_rasterizer)
+        assert loading.wait(5)
+        other = threads.submit(second)
+        actual = first.result(timeout=10)
+        assert all(actual)
+        assert other.result(timeout=10) == actual

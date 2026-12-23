@@ -18,18 +18,11 @@ step() {
 }
 
 step "Checking Python syntax"
-"$PYTHON" -m py_compile \
-  server.py \
-  ocr_engines.py \
-  exporters.py \
-  pandocr_cli.py \
-  controller.py \
-  office_converter.py \
-  hpd_parsing_adapter.py \
-  unlimited_ocr_adapter.py \
-  ovisocr2_adapter.py \
-  navidc_ocr_adapter.py \
-  scripts/check-mlx-runtime.py
+"$PYTHON" -m py_compile ./*.py scripts/*.py
+
+step "Checking application, launcher and test code with Ruff"
+"$PYTHON" -m ruff check --no-cache --force-exclude --exclude ovisocr3_reference.py \
+  --select E9,F,B013,B018,B023,B904,B905,PLE ./*.py scripts tests
 
 step "Running Python unit tests"
 "$PYTHON" -m pytest -q
@@ -42,7 +35,9 @@ npm run vendor:check
 npm run test:frontend
 
 step "Checking shell script syntax"
-bash -n scripts/*.sh deploy.sh build.sh start-vlm.sh test-connection.sh
+for script in ./*.sh ./*.command scripts/*.sh tests/*.sh; do
+  bash -n "$script"
+done
 
 step "Running macOS Python selection tests"
 bash tests/test_macos_python_selection.sh

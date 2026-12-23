@@ -65,6 +65,7 @@ EXPORTER_CASES = {
         "x = \\arrayll a " + " \\" * (SIZE // 2) + " rightx",
     ),
     "html-unclosed-tables": (exporters.extract_html_table_specs, "<table>" * (SIZE // 7)),
+    "xlsx-table-scan": (lambda text: list(exporters._spreadsheet_tables(text)), "<table>" * (SIZE // 7)),
     "html-table-heads-without-gt": (exporters.extract_html_table_specs, "<table " * (SIZE // 7)),
     "html-table-markers": (
         lambda text: exporters._prepare_html_table_markers(text),

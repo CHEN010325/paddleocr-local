@@ -13,13 +13,14 @@ import copy
 import io
 import json
 import logging
+import math
 import os
 from contextlib import asynccontextmanager
 from typing import Any
 
-import fitz
 from fastapi import FastAPI, HTTPException, Request
 from PIL import Image
+from ocr_pages import input_file_type, page_count as pdf_page_count, render_pages, run_inference
 
 
 logging.basicConfig(level=os.getenv("NAVIDC_OCR_LOG_LEVEL", "INFO"))
@@ -65,7 +66,7 @@ def decode_file_payload(value: str) -> bytes:
 def parse_ignore_labels(value: Any) -> list[str]:
     if value is None:
         return []
-    values = value if isinstance(value, list) else [value]
+    values = list(value) if isinstance(value, list) else [value]
     labels: list[str] = []
     for item in values:
         if isinstance(item, str):
@@ -85,22 +86,23 @@ def parse_ignore_labels(value: Any) -> list[str]:
 async def read_input(request: Request) -> tuple[bytes, int | None, list[str]]:
     content_type = request.headers.get("content-type", "")
     if "multipart/form-data" in content_type:
-        form = await request.form()
-        upload = form.get("file")
-        if not upload or not hasattr(upload, "read"):
-            raise HTTPException(status_code=400, detail="Missing multipart field: file")
-        file_type = form.get("fileType")
-        ignore_labels = form.getlist("markdownIgnoreLabels") if hasattr(form, "getlist") else form.get("markdownIgnoreLabels")
-        return await upload.read(), int(file_type) if file_type not in (None, "") else None, parse_ignore_labels(ignore_labels)
+        async with request.form(max_files=1) as form:
+            upload = form.get("file")
+            if not upload or not hasattr(upload, "read"):
+                raise HTTPException(status_code=400, detail="Missing multipart field: file")
+            file_type = input_file_type(form.get("fileType"))
+            return await upload.read(), file_type, parse_ignore_labels(form.getlist("markdownIgnoreLabels"))
     try:
         payload = await request.json()
     except Exception as error:
         raise HTTPException(status_code=400, detail="Invalid JSON payload") from error
+    if not isinstance(payload, dict):
+        raise HTTPException(422, "Expected an OCR request object")
     raw_file = payload.get("file") or payload.get("image")
     if not raw_file:
         raise HTTPException(status_code=400, detail="Missing JSON field: file")
-    file_type = payload.get("fileType")
-    return decode_file_payload(str(raw_file)), int(file_type) if file_type is not None else None, parse_ignore_labels(payload.get("markdownIgnoreLabels"))
+    file_type = input_file_type(payload.get("fileType"))
+    return decode_file_payload(str(raw_file)), file_type, parse_ignore_labels(payload.get("markdownIgnoreLabels"))
 
 
 def infer_file_type(file_bytes: bytes, file_type: int | None) -> int:
@@ -117,28 +119,9 @@ def _limit_image(image: Image.Image) -> Image.Image:
     return image.convert("RGB")
 
 
-def render_pdf(file_bytes: bytes) -> list[Image.Image]:
-    scale = PDF_DPI / 72
-    try:
-        with fitz.open(stream=file_bytes, filetype="pdf") as document:
-            if len(document) > MAX_PAGES:
-                raise HTTPException(status_code=400, detail=f"PDF exceeds the {MAX_PAGES}-page request limit")
-            return [
-                _limit_image(
-                    Image.open(
-                        io.BytesIO(
-                            document[index]
-                            .get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
-                            .tobytes("png")
-                        )
-                    )
-                )
-                for index in range(len(document))
-            ]
-    except HTTPException:
-        raise
-    except Exception as error:
-        raise HTTPException(status_code=400, detail="Unsupported or corrupt PDF") from error
+def render_pdf(file_bytes: bytes, start_page=0) -> list[Image.Image]:
+    return render_pages(file_bytes, dpi=PDF_DPI, max_pages=MAX_PAGES, max_pixels=MAX_RENDER_PIXELS,
+                        start=start_page, max_edge=MAX_IMAGE_EDGE, batch_pixels=MAX_RENDER_PIXELS)
 
 
 def prepare_images(file_bytes: bytes, file_type: int | None) -> tuple[list[Image.Image], int]:
@@ -147,7 +130,8 @@ def prepare_images(file_bytes: bytes, file_type: int | None) -> tuple[list[Image
         pages = render_pdf(file_bytes)
     else:
         try:
-            pages = [_limit_image(Image.open(io.BytesIO(file_bytes)))]
+            with Image.open(io.BytesIO(file_bytes)) as source:
+                pages = [_limit_image(source)]
         except Exception as error:
             raise HTTPException(status_code=400, detail="Unsupported or corrupt image") from error
     if not pages:
@@ -155,12 +139,13 @@ def prepare_images(file_bytes: bytes, file_type: int | None) -> tuple[list[Image
     return pages, resolved_type
 
 
-def _dtype(torch):
-    if DTYPE_NAME in {"float16", "half", "fp16"}:
-        return torch.float16
-    if DTYPE_NAME in {"float32", "float", "fp32"}:
-        return torch.float32
-    return torch.bfloat16
+def _dtype_name():
+    aliases = {"fp16": "float16", "half": "float16", "float": "float32",
+               "fp32": "float32", "bf16": "bfloat16"}
+    dtype = aliases.get(DTYPE_NAME, DTYPE_NAME)
+    if dtype not in {"auto", "float16", "float32", "bfloat16"}:
+        raise RuntimeError(f"Unsupported NAVIDC_OCR_DTYPE: {DTYPE_NAME}")
+    return dtype
 
 
 class NaviDCOCRParser:
@@ -168,6 +153,8 @@ class NaviDCOCRParser:
         logger.info("Loading NaviDC-OCR %s at revision %s", MODEL_NAME, MODEL_REVISION)
         if BACKEND not in {"vllm-async-engine", "transformers"}:
             raise RuntimeError(f"Unsupported NAVIDC_OCR_BACKEND: {BACKEND}")
+        self.engine = None
+        dtype = _dtype_name()
         from NaviOCR.vlm_utils.NaviOCR_client import (
             DEFAULT_PROMPTS,
             DEFAULT_SAMPLING_PARAMS,
@@ -186,21 +173,26 @@ class NaviDCOCRParser:
             # them serially with generate() calls in Transformers.
             from vllm.engine.arg_utils import AsyncEngineArgs
             from vllm.v1.engine.async_llm import AsyncLLM
-            engine = AsyncLLM.from_engine_args(AsyncEngineArgs(
+            self.engine = AsyncLLM.from_engine_args(AsyncEngineArgs(
                 model=MODEL_NAME,
                 revision=MODEL_REVISION,
+                dtype=dtype,
                 trust_remote_code=True,
                 max_model_len=MAX_MODEL_LEN,
                 gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
             ))
-            self.client = NaviOCRClient(
-                backend=BACKEND,
-                vllm_async_llm=engine,
-                prompts=DEFAULT_PROMPTS,
-                sampling_params=sampling_params,
-                max_concurrency=max(1, int(os.getenv("NAVIDC_OCR_MAX_CONCURRENCY", "8"))),
-                use_tqdm=False,
-            )
+            try:
+                self.client = NaviOCRClient(
+                    backend=BACKEND,
+                    vllm_async_llm=self.engine,
+                    prompts=DEFAULT_PROMPTS,
+                    sampling_params=sampling_params,
+                    max_concurrency=max(1, int(os.getenv("NAVIDC_OCR_MAX_CONCURRENCY", "8"))),
+                    use_tqdm=False,
+                )
+            except BaseException:
+                self.close()
+                raise
         else:
             import torch
             from transformers import AutoProcessor
@@ -215,7 +207,7 @@ class NaviDCOCRParser:
             )
             model = model_class.from_pretrained(
                 MODEL_NAME, revision=MODEL_REVISION, trust_remote_code=True,
-                torch_dtype=_dtype(torch), low_cpu_mem_usage=True,
+                torch_dtype=dtype if dtype == "auto" else getattr(torch, dtype), low_cpu_mem_usage=True,
             ).to("cuda")
             model.eval()
             self.client = NaviOCRClient(
@@ -224,6 +216,11 @@ class NaviDCOCRParser:
                 batch_size=1, max_concurrency=1, use_tqdm=False,
             )
 
+    def close(self):
+        if self.engine is not None:
+            engine, self.engine = self.engine, None
+            engine.shutdown()
+
     def parse(self, image: Image.Image) -> list[dict[str, Any]]:
         return [block_to_dict(block) for block in self.client.two_step_extract(image)]
 
@@ -231,7 +228,7 @@ class NaviDCOCRParser:
         if BACKEND == "vllm-async-engine":
             blocks = await self.client.aio_two_step_extract(image)
         else:
-            blocks = await asyncio.to_thread(self.client.two_step_extract, image)
+            blocks = await run_inference(self.client.two_step_extract, image)
         return [block_to_dict(block) for block in blocks]
 
     async def parse_batch_async(self, images: list[Image.Image]) -> list[list[dict[str, Any]]]:
@@ -249,7 +246,7 @@ class NaviDCOCRParser:
         if BACKEND == "vllm-async-engine":
             blocks_by_page = await self.client.aio_batch_two_step_extract(images=images)
         else:
-            blocks_by_page = await asyncio.to_thread(self.client.batch_two_step_extract, images=images)
+            blocks_by_page = await run_inference(self.client.batch_two_step_extract, images=images)
         return [
             [block_to_dict(block) for block in blocks]
             for blocks in blocks_by_page
@@ -279,13 +276,15 @@ async def get_parser() -> NaviDCOCRParser:
 
 def block_bbox(block: dict[str, Any], width: int, height: int) -> list[int] | None:
     raw = block.get("bbox")
-    if not isinstance(raw, (list, tuple)) or len(raw) < 4:
+    if not isinstance(raw, (list, tuple)):
         return None
     try:
         values = [float(item) for point in raw for item in (point if isinstance(point, (list, tuple)) else [point])]
     except (TypeError, ValueError):
         return None
-    if len(values) >= 8:
+    if len(values) not in (4, 8) or not all(math.isfinite(value) for value in values):
+        return None
+    if len(values) == 8:
         xs, ys = values[0::2], values[1::2]
         values = [min(xs), min(ys), max(xs), max(ys)]
     x1, y1, x2, y2 = values[:4]
@@ -384,11 +383,15 @@ def build_response(
     pages: list[Image.Image],
     parsed: list[list[dict[str, Any]]],
     ignore_labels: set[str] | None = None,
+    *,
+    page_offset: int = 0,
 ) -> dict[str, Any]:
+    if len(pages) != len(parsed):
+        raise HTTPException(502, "NaviDC-OCR returned the wrong page count")
     markdown_pages: list[str] = []
     all_images: dict[str, str] = {}
     results: list[dict[str, Any]] = []
-    for page_index, (image, blocks) in enumerate(zip(pages, parsed)):
+    for page_index, (image, blocks) in enumerate(zip(pages, parsed, strict=True), start=page_offset):
         markdown, images, result = build_page_response(image, blocks, page_index, ignore_labels)
         if markdown:
             markdown_pages.append(markdown)
@@ -406,8 +409,13 @@ def build_response(
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    await get_parser()
-    yield
+    global PARSER
+    parser = await get_parser()
+    try:
+        yield
+    finally:
+        PARSER = None
+        parser.close()
 
 
 app = FastAPI(title="NaviDC-OCR Adapter", version="0.1.0", lifespan=lifespan)
@@ -442,18 +450,32 @@ async def ocr(request: Request) -> dict[str, Any]:
     # these defaults when the user disables a switch.
     if not requested_ignore_labels:
         ignore_labels.update(DEFAULT_IGNORE_LABELS)
-    pages, resolved_type = prepare_images(file_bytes, file_type)
-    parser = await get_parser()
-    parsed: list[list[dict[str, Any]]] = []
+    resolved_type = infer_file_type(file_bytes, file_type)
+    total = await asyncio.to_thread(pdf_page_count, file_bytes, MAX_PAGES) if resolved_type == 0 else 1
+    response = {"markdown": "", "images": {}, "layoutParsingResults": [], "model": MODEL_NAME,
+                "modelRevision": MODEL_REVISION, "fileType": resolved_type}
+    parts = []
+    offset = 0
     async with INFERENCE_LOCK:
-        # A one-page request remains page-local. Multi-page PDF batches use
-        # the same batch entry point as the official NaviDC-OCR implementation.
-        parsed = await parser.parse_batch_async(pages)
-    response = build_response(pages, parsed, ignore_labels)
-    response["fileType"] = resolved_type
-    logger.info(
-        "Parsed %d page(s) with NaviDC-OCR (%s mode)",
-        len(pages),
-        "official multi-page batch" if len(pages) > 1 else "single-page",
-    )
+        while offset < total:
+            if resolved_type == 0:
+                pages = await asyncio.to_thread(render_pdf, file_bytes, offset)
+            else:
+                pages, _ = await asyncio.to_thread(prepare_images, file_bytes, resolved_type)
+            if not pages:
+                raise HTTPException(400, "Input contains no pages")
+            try:
+                parser = await get_parser()
+                parsed = await parser.parse_batch_async(pages)
+                group = build_response(pages, parsed, ignore_labels, page_offset=offset)
+            finally:
+                for page in pages:
+                    page.close()
+            if group["markdown"]:
+                parts.append(group["markdown"])
+            response["images"].update(group["images"])
+            response["layoutParsingResults"].extend(group["layoutParsingResults"])
+            offset += len(pages)
+    response["markdown"] = "\n\n---\n\n".join(parts)
+    logger.info("Parsed %d page(s) with NaviDC-OCR", total)
     return response

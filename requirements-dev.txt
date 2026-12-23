@@ -3,5 +3,7 @@
 
 pytest==9.0.3
 pytest-cov==7.1.0
+# Used by Starlette's TestClient. Production adapters still use httpx.
+httpx2==2.18.1
+ruff==0.17.8
 pip-audit==2.10.1
-pymupdf==1.27.2.2

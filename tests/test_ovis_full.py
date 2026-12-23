@@ -94,7 +94,6 @@ def test_crosspage_three_pages_reuses_stage_one_preserves_non_table_and_rerender
     from ovisocr3_crosspage import enhance_document
     from ovisocr3_reference import RenderResult
     from PIL import Image
-    from pathlib import Path
     images = [Image.new('RGB',(100,80),'white') for _ in range(3)]
     raws = ['lead%d\n<table><tr><td>%d</td></tr></table>\ntail%d' % (n,n,n) for n in range(1,4)]
     calls = []
@@ -240,8 +239,7 @@ def test_dynamic_transformers_and_mlx_pair_inputs_and_limits():
 
 
 def test_new_task_and_legacy_multipart_contracts_and_cache_enhancement():
-    import base64, io
-    from PIL import Image
+    import base64
     import fitz
     from fastapi.testclient import TestClient
     from unittest.mock import patch, AsyncMock
@@ -378,7 +376,7 @@ def test_server_task_capabilities_multipart_pair_proxy_and_legacy_service_detect
     from types import SimpleNamespace as NS
     from unittest.mock import patch, AsyncMock
     from fastapi.testclient import TestClient
-    import httpx,server
+    import server
     client=TestClient(server.app)
     assert len(client.get('/api/ovisocr3/capabilities').json()['tasks'])==18
     with pytest.raises(HTTPException): server.parse_ovis_json_field('invalid',dict)

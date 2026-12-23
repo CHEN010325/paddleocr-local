@@ -281,3 +281,52 @@ def test_restored_page_markdown_resolves_saved_batch_alias_and_archived_asset():
     assert task['markdown'] == f'![image]({stored_key})'
     assert task['images'][stored_key] == 'BASE64_ASSET'
     assert page['originalMarkdown'] == original
+
+
+@pytest.mark.parametrize('index', ['unknown', True, None, [], 0])
+def test_unbound_or_duplicate_page_cannot_overwrite_an_existing_page(index):
+    from ovisocr3_pdf import enrich_ovis_pdf_result
+    task = {'markdown': 'first\n\nother', 'ocrResults': [
+        {'pageIndex': 0, 'markdown': 'first', 'originalMarkdown': 'first', 'sourceOrder': {'method': 'pdf-native'}},
+        {'pageIndex': index, 'markdown': 'other', 'parsing_res_list': []},
+    ]}
+    saved = copy.deepcopy(task)
+    assert enrich_ovis_pdf_result(task, figure_pdf()) == saved
+
+
+def test_figure_recovery_ignores_stale_page_references_and_caption_without_clear_graphics():
+    from ovisocr3_pdf import recover_pdf_figures
+    assert len(recover_pdf_figures(figure_pdf(), page_indices=[-5, 0, 10, 0, None, 'x'])) == 1
+    for width, intervening in [(0, False), (12, False), (180, True)]:
+        with fitz.open() as doc:
+            page = doc.new_page(width=600, height=800)
+            if width:
+                page.draw_rect(fitz.Rect(50, 60, 50 + width, 160))
+            if intervening:
+                page.insert_text((50, 182), 'Some intervening text.')
+            page.insert_text((50, 214), 'Fig. 1. An unrelated caption.')
+            assert recover_pdf_figures(doc.tobytes()) == []
+
+
+def test_ambiguous_crops_do_not_discard_layout_and_missing_links_keep_caption():
+    from ovisocr3_pdf import enrich_ovis_pdf_result
+    block = {'block_label': 'image', 'block_bbox': [515, 225, 910, 370], 'block_content': 'Literal caption'}
+    for count in (1, 2):
+        page = {'pageIndex': 0, 'markdown': 'Fig. 1. A complete vector diagram.',
+                'parsing_res_list': [block.copy() for _ in range(count)]}
+        task = {'markdown': page['markdown'], 'ocrResults': [page]}
+        enrich_ovis_pdf_result(task, figure_pdf())
+        if count == 2:
+            assert set(page['sourceFigureRecovery'].values()) == {'ambiguous_model_regions'}
+            assert '![' not in task['markdown']
+        else:
+            content = page['sourceFigureBlocks'][0]['block_content']
+            assert content.startswith('![') and content.endswith('Literal caption')
+        assert page['parsing_res_list'][0] == block
+
+
+def test_invalid_and_partial_image_markup_cannot_swallow_later_valid_links():
+    from ovisocr3_pdf import _IMAGE_LINK, _overlaps, _image_key
+    text = '![broken] ![empty]() <img src=""> ![valid](one.png) <img src="two.png">'
+    assert [_image_key(m) for m in _IMAGE_LINK.finditer(text)] == ['one.png', 'two.png']
+    assert _overlaps([None, 0, 20, 40], [20, 10, 50, 70]) is False

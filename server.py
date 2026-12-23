@@ -4,10 +4,11 @@ from ovisocr3_config import resolve_model_settings, ovis_env
 import asyncio
 import base64
 import httpx
-import subprocess
 import tempfile
+import threading
 import shutil
 import io
+import inspect
 import json
 import math
 import re
@@ -29,7 +30,10 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, Response, JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator, ValidationError
-from ocr_engines import load_engine_settings, engine_status, recognize
+from ocr_engines import document_result, load_engine_settings, engine_status, recognize
+from ocr_pages import page_count as pdf_page_count, pdf_slice
+from office_conversion import checked_pdf, convert_document, office_extension
+from upload_io import read_upload_bytes, write_upload_to_path
 
 logger = logging.getLogger("pandocr")
 logging.basicConfig(level=os.getenv("PANDOCR_LOG_LEVEL", "INFO"))
@@ -103,6 +107,7 @@ PADDLEOCR_VL_MODEL_NAME = os.getenv("PADDLEOCR_VL_MODEL_NAME", "PaddleOCR-VL-1.8
 PANDOCR_VLLM_MIN_TOTAL_MIB = os.getenv("PANDOCR_VLLM_MIN_TOTAL_MIB", "11264")
 PANDOCR_VLLM_MIN_REQUIRED_MIB = os.getenv("PANDOCR_VLLM_MIN_REQUIRED_MIB", "6656")
 PANDOCR_VLLM_RESERVE_MIB = os.getenv("PANDOCR_VLLM_RESERVE_MIB", "6144")
+PANDOCR_VLLM_PREFERRED_MIB = os.getenv("PANDOCR_VLLM_PREFERRED_MIB", "8704")
 PANDOCR_VLLM_MAX_RATIO = os.getenv("PANDOCR_VLLM_MAX_RATIO", "0.88")
 PADDLE_OCR_SERVICE_URL = os.getenv("PADDLE_OCR_SERVICE_URL", "http://localhost:8082/ocr")
 PPOCR_V6_MODEL_NAME = os.getenv("PPOCR_V6_MODEL_NAME", "PP-OCRv6_medium")
@@ -239,7 +244,11 @@ CONTROLLER_OCR_LEASE_TTL_SECONDS = parse_nonnegative_int_env(
 TASK_STORE_MARKER = ".pandocr-task-store"
 TASK_RESULT_FILE = "result.json"
 TASK_SUMMARY_FILE = "summary.json"
-UPLOAD_CHUNK_SIZE = 1024 * 1024
+# Uvicorn runs a single Web process. Keep all operations on a particular
+# document together, including reads/compaction dispatched to worker threads.
+_TASK_LOCKS = tuple(threading.RLock() for _ in range(128))
+_TASK_JOURNAL = ".pending-write.json"
+_TASK_COMPONENTS = (TASK_RESULT_FILE, "task.json", TASK_SUMMARY_FILE)
 CORS_ORIGINS = parse_csv_env(
     "PANDOCR_CORS_ORIGINS",
     f"http://localhost:{PANDOCR_PORT},http://127.0.0.1:{PANDOCR_PORT}",
@@ -299,10 +308,10 @@ def parse_model_catalog() -> list[str]:
 
 
 MODEL_CATALOG_IDS = parse_model_catalog()
-ENABLE_UNLIMITED_OCR = ENABLE_UNLIMITED_OCR or "unlimited-ocr" in MODEL_CATALOG_IDS
-ENABLE_OVISOCR2 = ENABLE_OVISOCR2 or "ovisocr2" in MODEL_CATALOG_IDS
-ENABLE_HPD_PARSING = ENABLE_HPD_PARSING or "hpd-parsing" in MODEL_CATALOG_IDS
-ENABLE_NAVIDC_OCR = ENABLE_NAVIDC_OCR or "navidc-ocr" in MODEL_CATALOG_IDS
+ENABLE_UNLIMITED_OCR = "unlimited-ocr" in MODEL_CATALOG_IDS
+ENABLE_OVISOCR2 = "ovisocr2" in MODEL_CATALOG_IDS
+ENABLE_HPD_PARSING = "hpd-parsing" in MODEL_CATALOG_IDS
+ENABLE_NAVIDC_OCR = "navidc-ocr" in MODEL_CATALOG_IDS
 
 # Keep the complete model container universe independent from the enabled
 # catalog.  A container left behind by an older or differently configured
@@ -455,10 +464,10 @@ if ENABLE_NAVIDC_OCR:
         },
     }
 
-DEFAULT_RUNTIME_FALLBACK_MODEL_ID = next(
-    (model_id for model_id in MODEL_CATALOG_IDS if model_id in MODEL_RUNTIME_CONFIG),
-    next(iter(MODEL_RUNTIME_CONFIG)),
-)
+# Keep disabled container groups in MODEL_RUNTIME_CONTAINER_GROUPS for cleanup,
+# but never probe unrelated endpoints or lease models excluded by the catalog.
+MODEL_RUNTIME_CONFIG = {key: MODEL_RUNTIME_CONFIG[key] for key in MODEL_CATALOG_IDS}
+DEFAULT_RUNTIME_FALLBACK_MODEL_ID = MODEL_CATALOG_IDS[0]
 DEFAULT_RUNTIME_MODEL_ID = (
     MODEL_RUNTIME_STARTUP
     if MODEL_RUNTIME_STARTUP in MODEL_RUNTIME_CONFIG and MODEL_RUNTIME_STARTUP in MODEL_CATALOG_IDS
@@ -589,7 +598,10 @@ async def controller_api_request(method: str, path: str, **kwargs) -> dict:
         except (ValueError, AttributeError):
             detail = response.text
         raise HTTPException(status_code=response.status_code, detail=detail or "Model controller request failed")
-    payload = response.json()
+    try:
+        payload = response.json()
+    except ValueError as error:
+        raise HTTPException(502, "Invalid model controller response") from error
     if not isinstance(payload, dict):
         raise HTTPException(status_code=502, detail="Invalid model controller response")
     return payload
@@ -996,7 +1008,7 @@ def docker_image_name_for(service_name: str) -> str:
     if service_name == "paddleocr-ocr-api":
         return "pandocr-ocr-api:latest"
     if service_name == "unlimited-ocr-api":
-        return "pandocr-unlimited-ocr2-transformers:latest"
+        return "pandocr-unlimited-ocr2-transformers:hf5.27.1"
     if service_name == "unlimited-ocr-sglang":
         return "pandocr-unlimited-ocr2-sglang:latest"
     if service_name == "ovisocr2-api":
@@ -1096,6 +1108,9 @@ def make_docker_build_context(service_name: str) -> bytes:
             adapter_info = tarfile.TarInfo(adapter_name)
             adapter_info.size = len(adapter_data)
             tar.addfile(adapter_info, io.BytesIO(adapter_data))
+            tar.add(PROJECT_ROOT / "ocr_pages.py", arcname="ocr_pages.py")
+        if service_name == "hpd-parsing-api":
+            tar.add(PROJECT_ROOT / "requirements-bootstrap.txt", arcname="requirements-bootstrap.txt")
         if service_name == 'ovisocr2-api':
             for name in ['ovisocr3_config.py', 'ovisocr3_tasks.py', 'ovisocr3_inference.py', 'ovisocr3_document.py', 'ovisocr3_pdf.py', 'ovisocr3_pdf_order.py',
                          'ovisocr3_crosspage.py', 'ovisocr3_reference.py', 'requirements-ovisocr3-render.txt'] + [
@@ -1253,10 +1268,10 @@ def container_payload_for(service_name: str, *, host_root: str, network_name: st
             "Env": [
                 "PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True",
                 f"PADDLEOCR_VL_MODEL_NAME={PADDLEOCR_VL_MODEL_NAME}",
-                f"PANDOCR_GPU_DEVICE_ID={PANDOCR_GPU_DEVICE_ID}",
                 f"PANDOCR_VLLM_MIN_TOTAL_MIB={PANDOCR_VLLM_MIN_TOTAL_MIB}",
                 f"PANDOCR_VLLM_MIN_REQUIRED_MIB={PANDOCR_VLLM_MIN_REQUIRED_MIB}",
                 f"PANDOCR_VLLM_RESERVE_MIB={PANDOCR_VLLM_RESERVE_MIB}",
+                f"PANDOCR_VLLM_PREFERRED_MIB={PANDOCR_VLLM_PREFERRED_MIB}",
                 f"PANDOCR_VLLM_MAX_RATIO={PANDOCR_VLLM_MAX_RATIO}",
             ],
             "User": "root",
@@ -1323,6 +1338,10 @@ def container_payload_for(service_name: str, *, host_root: str, network_name: st
                 f"UNLIMITED_OCR_SERVED_MODEL_NAME={UNLIMITED_OCR_SERVED_MODEL_NAME}",
                 f"UNLIMITED_OCR_REQUEST_TIMEOUT={UNLIMITED_OCR_REQUEST_TIMEOUT}",
                 f"UNLIMITED_OCR_PDF_DPI={UNLIMITED_OCR_PDF_DPI}",
+                f"UNLIMITED_OCR_SGLANG_PDF_DPI={os.getenv('UNLIMITED_OCR_SGLANG_PDF_DPI', '96')}",
+                f"UNLIMITED_OCR_ENABLE_NO_REPEAT_PROCESSOR={os.getenv('UNLIMITED_OCR_ENABLE_NO_REPEAT_PROCESSOR', '1')}",
+                f"UNLIMITED_OCR_RECOMMENDED_PDF_BATCH_SIZE={os.getenv('UNLIMITED_OCR_RECOMMENDED_PDF_BATCH_SIZE', '5')}",
+                f"UNLIMITED_OCR_MINIMUM_FREE_MIB={MODEL_MINIMUM_FREE_MIB['unlimited-ocr']}",
                 f"UNLIMITED_OCR_MAX_PAGES_PER_REQUEST={UNLIMITED_OCR_MAX_PAGES_PER_REQUEST}",
                 f"UNLIMITED_OCR_MAX_RENDER_PIXELS={UNLIMITED_OCR_MAX_RENDER_PIXELS}",
                 f"UNLIMITED_OCR_PDF_MAX_DIMENSION={UNLIMITED_OCR_PDF_MAX_DIMENSION}",
@@ -1340,6 +1359,7 @@ def container_payload_for(service_name: str, *, host_root: str, network_name: st
                 network_name=network_name,
                 binds=[
                     bind_path(host_root, "unlimited_ocr_adapter.py", "/app/unlimited_ocr_adapter.py", readonly=True),
+                    bind_path(host_root, "ocr_pages.py", "/app/ocr_pages.py", readonly=True),
                     bind_path(host_root, "model_cache_unlimited_ocr", "/root/.cache/huggingface"),
                     bind_path(host_root, "data", "/app/data"),
                 ],
@@ -1428,6 +1448,8 @@ def container_payload_for(service_name: str, *, host_root: str, network_name: st
                 f"OVISOCR3_TRANSFORMERS_DTYPE={ovis_env('TRANSFORMERS_DTYPE', 'auto')}",
                 f"OVISOCR3_TRANSFORMERS_DEVICE={ovis_env('TRANSFORMERS_DEVICE', 'auto')}",
                 f"OVISOCR3_MAX_PIXELS={ovis_env('MAX_PIXELS', '8294400')}",
+                f"OVISOCR3_MIN_PIXELS={ovis_env('MIN_PIXELS', '200704')}",
+                f"OVISOCR3_MAX_RENDER_PIXELS={ovis_env('MAX_RENDER_PIXELS', '60000000')}",
                 f"OVISOCR3_RELEASE_CUDA_CACHE={ovis_env('RELEASE_CUDA_CACHE', '0')}",
                 f"OVISOCR3_DOCUMENT_TOOL_MAX_TOKENS={ovis_env('DOCUMENT_TOOL_MAX_TOKENS', '2048')}",
                 f"OVISOCR3_ATTENTION_IMPLEMENTATION={OVISOCR3_ATTENTION_IMPLEMENTATION}",
@@ -1462,9 +1484,11 @@ def container_payload_for(service_name: str, *, host_root: str, network_name: st
             "Cmd": ["/home/hpd/start-pandocr.sh"],
             "Env": [
                 "HF_HOME=/home/hpd/.cache/huggingface",
+                f"HF_ENDPOINT={os.getenv('HF_ENDPOINT', 'https://huggingface.co')}",
                 "MAX_PATCHES_WITH_RESIZE=true",
-                f"CUDA_VISIBLE_DEVICES={PANDOCR_GPU_DEVICE_ID}",
+                "CUDA_VISIBLE_DEVICES=0",
                 f"HPD_PARSING_MODEL_NAME={HPD_PARSING_MODEL_NAME}",
+                f"HPD_PARSING_MODEL_REVISION={os.getenv('HPD_PARSING_MODEL_REVISION', '91de80054c23ab4238e3d7073fa2b83c2a7e301e')}",
                 f"HPD_PARSING_SERVED_MODEL_NAME={HPD_PARSING_SERVED_MODEL_NAME}",
                 f"HPD_PARSING_MAX_MODEL_LEN={HPD_PARSING_MAX_MODEL_LEN}",
                 f"HPD_PARSING_GPU_MEMORY_UTILIZATION={HPD_PARSING_GPU_MEMORY_UTILIZATION}",
@@ -1494,6 +1518,7 @@ def container_payload_for(service_name: str, *, host_root: str, network_name: st
                 f"HPD_PARSING_MAX_TOKENS={HPD_PARSING_MAX_TOKENS}",
                 f"HPD_PARSING_PDF_DPI={HPD_PARSING_PDF_DPI}",
                 f"HPD_PARSING_MAX_PAGES_PER_REQUEST={HPD_PARSING_MAX_PAGES_PER_REQUEST}",
+                f"HPD_PARSING_MAX_RENDER_PIXELS={os.getenv('HPD_PARSING_MAX_RENDER_PIXELS', '60000000')}",
                 f"HPD_PARSING_MAX_CONCURRENCY={HPD_PARSING_MAX_CONCURRENCY}",
                 f"HPD_PARSING_REQUEST_TIMEOUT={HPD_PARSING_REQUEST_TIMEOUT}",
             ],
@@ -1514,7 +1539,7 @@ def container_payload_for(service_name: str, *, host_root: str, network_name: st
             "Cmd": ["uvicorn", "navidc_ocr_adapter:app", "--host", "0.0.0.0", "--port", "8080"],
             "Env": [
                 "HF_HOME=/root/.cache/huggingface",
-                f"CUDA_VISIBLE_DEVICES={PANDOCR_GPU_DEVICE_ID}",
+                "CUDA_VISIBLE_DEVICES=0",
                 f"NAVIDC_OCR_MODEL_NAME={NAVIDC_OCR_MODEL_NAME}",
                 f"NAVIDC_OCR_MODEL_REVISION={NAVIDC_OCR_MODEL_REVISION}",
                 f"NAVIDC_OCR_SOURCE_REVISION={NAVIDC_OCR_SOURCE_REVISION}",
@@ -1524,6 +1549,11 @@ def container_payload_for(service_name: str, *, host_root: str, network_name: st
                 f"NAVIDC_OCR_PDF_DPI={NAVIDC_OCR_PDF_DPI}",
                 f"NAVIDC_OCR_MAX_PAGES_PER_REQUEST={NAVIDC_OCR_MAX_PAGES_PER_REQUEST}",
                 f"NAVIDC_OCR_MAX_RENDER_PIXELS={NAVIDC_OCR_MAX_RENDER_PIXELS}",
+                f"NAVIDC_OCR_MAX_IMAGE_EDGE={os.getenv('NAVIDC_OCR_MAX_IMAGE_EDGE', '8000')}",
+                f"NAVIDC_OCR_MAX_CONCURRENCY={os.getenv('NAVIDC_OCR_MAX_CONCURRENCY', '8')}",
+                f"NAVIDC_OCR_MAX_MODEL_LEN={os.getenv('NAVIDC_OCR_MAX_MODEL_LEN', '32768')}",
+                f"NAVIDC_OCR_GPU_MEMORY_UTILIZATION={os.getenv('NAVIDC_OCR_GPU_MEMORY_UTILIZATION', '0.90')}",
+                f"NAVIDC_OCR_LAYOUT_MODE={os.getenv('NAVIDC_OCR_LAYOUT_MODE', 'Detection')}",
             ],
             "User": "root",
             "ExposedPorts": {"8080/tcp": {}},
@@ -1695,7 +1725,7 @@ async def model_runtime_status(model_id: str) -> dict:
     ready, health_state = model_health_ready_state(model_id, health_ok, health_data)
     if model_id == "paddleocr-vl-1.8" and any(
         container_image_changed(container, docker_image_name_for(name))
-        for name, container in zip(config["containers"], containers)
+        for name, container in zip(config["containers"], containers, strict=True)
     ):
         ready, health_state = False, "generation-mismatch"
 
@@ -2734,6 +2764,8 @@ async def get_model_runtime():
 async def switch_model_runtime(request: ModelSwitchRequest):
     if ENGINE_SETTINGS:
         raise HTTPException(409, "External API engines are user-managed; select the modelId when parsing")
+    if request.modelId not in MODEL_CATALOG_IDS:
+        raise HTTPException(400, "Unknown or disabled model id")
     if MODEL_CONTROL_MODE == "remote":
         async with model_runtime_lock:
             if ocr_active_count > 0:
@@ -2748,6 +2780,8 @@ async def switch_model_runtime(request: ModelSwitchRequest):
 async def deploy_model_runtime(request: ModelDeployRequest):
     if ENGINE_SETTINGS:
         raise HTTPException(409, "External API engines are deployed by the user")
+    if request.modelId not in MODEL_CATALOG_IDS:
+        raise HTTPException(400, "Unknown or disabled model id")
     if MODEL_CONTROL_MODE == "remote":
         async with model_runtime_lock:
             if ocr_active_count > 0:
@@ -2844,24 +2878,24 @@ def task_source_url(task_id: str) -> str:
     return f"/api/tasks/{safe_task_id(task_id)}/source"
 
 
-def split_task_for_storage(task: dict) -> tuple[dict, dict | None]:
-    """Keep task.json as metadata and move heavy OCR results into result.json."""
-    task_id = task.get("id")
-    source_url = task.get("sourceUrl")
-    has_external_source = bool(source_url) or (isinstance(task_id, str) and task_source_path(task_id).exists())
+def _has_stored_result(task_id: str, task: dict) -> bool:
+    """An explicit null resultPath supersedes leftover files from older saves."""
+    storage = task.get("_storage") if isinstance(task.get("_storage"), dict) else {}
+    declared = storage.get("resultPath")
+    if "resultPath" not in storage:
+        return task_result_path(task_id).is_file()
+    if not declared:
+        return False
+    if declared != TASK_RESULT_FILE or not task_result_path(task_id).is_file():
+        raise OSError("Saved task result is missing")
+    return True
 
-    stored = dict(task)
-    stored.pop("detailLoaded", None)
-    preserve_result = bool(stored.pop("_preserveResult", False))
 
+def _pop_task_results(stored: dict) -> dict:
     result_payload = {}
     for key in ("markdown", "images", "ocrResults", "ovisResult"):
         if key in stored:
             result_payload[key] = stored.pop(key)
-
-    if has_external_source:
-        stored["sourceUrl"] = source_url or task_source_url(task_id)
-        stored.pop("sourceDataUrl", None)
 
     batches = stored.get("batches") if isinstance(stored.get("batches"), list) else []
     compact_batches = []
@@ -2881,32 +2915,39 @@ def split_task_for_storage(task: dict) -> tuple[dict, dict | None]:
         compact_batches.append(compact)
     if batch_markdown:
         result_payload["batchMarkdown"] = batch_markdown
-
-    has_result_payload = any(
-        bool(result_payload.get(key))
-        for key in ("markdown", "images", "ocrResults", "batchMarkdown", "ovisResult")
-    )
-    if preserve_result and not has_result_payload and isinstance(task_id, str):
-        previous_state = {}
-        previous_path = task_file_path(task_id)
-        if previous_path.exists():
-            try:
-                previous = read_task_file(previous_path)
-                previous_state = previous.get("_resultState") if isinstance(previous.get("_resultState"), dict) else {}
-            except (OSError, ValueError, json.JSONDecodeError):
-                previous_state = {}
-        stored["batches"] = compact_batches
-        stored["_storage"] = {
-            "version": 2,
-            "resultPath": TASK_RESULT_FILE if task_result_path(task_id).exists() else None,
-        }
-        stored["_resultState"] = previous_state
-        return stored, None
-
     stored["batches"] = compact_batches
+    return result_payload
+
+
+def split_task_for_storage(task: dict) -> tuple[dict, dict | None]:
+    """Keep task.json as metadata and move heavy OCR results into result.json."""
+    task_id = task.get("id")
+    source_url = task.get("sourceUrl")
+    stored = dict(task)
+    stored.pop("detailLoaded", None)
+    if source_url or (isinstance(task_id, str) and task_source_path(task_id).exists()):
+        stored["sourceUrl"] = source_url or task_source_url(task_id)
+        stored.pop("sourceDataUrl", None)
+
+    result_payload = _pop_task_results(stored)
+    if stored.pop("_preserveResult", False) and not any(result_payload.values()) and isinstance(task_id, str):
+        previous_path = task_file_path(task_id)
+        try:
+            previous = read_task_file(previous_path) if previous_path.exists() else {}
+        except ValueError as error:
+            raise OSError("Cannot preserve results from invalid task metadata") from error
+        has_file = _has_stored_result(task_id, previous)
+        if has_file or not task_needs_compaction(previous):
+            state = previous.get("_resultState")
+            stored["_resultState"] = state if isinstance(state, dict) else {}
+            stored["_storage"] = {"version": 2, "resultPath": TASK_RESULT_FILE if has_file else None}
+            return stored, None
+        # Older tasks can still have all results embedded in task.json.
+        result_payload = _pop_task_results(previous)
+
     stored["_storage"] = {
         "version": 2,
-        "resultPath": TASK_RESULT_FILE if has_result_payload else None,
+        "resultPath": TASK_RESULT_FILE if any(result_payload.values()) else None,
     }
     stored["_resultState"] = {
         "hasMarkdown": bool(result_payload.get("markdown") or result_payload.get("batchMarkdown")),
@@ -2967,37 +3008,85 @@ def read_task_file(path: Path) -> dict:
 
 def write_json_file(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = path.with_suffix(path.suffix + ".tmp")
-    with temp_path.open("w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False)
-    temp_path.replace(path)
+    temp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with temp_path.open("x", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, allow_nan=False)
+            f.flush()
+            os.fsync(f.fileno())
+        temp_path.replace(path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def _task_lock(task_id: str):
+    return _TASK_LOCKS[hash(safe_task_id(task_id).casefold()) % len(_TASK_LOCKS)]
+
+
+def _recover_task_write(directory: Path) -> None:
+    """Roll back an interrupted update. Repeating a partial rollback is safe."""
+    marker = directory / _TASK_JOURNAL
+    if not marker.is_file():
+        return
+    changes = read_json_file(marker)
+    if not changes or any(name not in _TASK_COMPONENTS or type(existed) is not bool
+                          for name, existed in changes.items()):
+        raise ValueError("Invalid task write journal")
+    for name, existed in changes.items():
+        backup = directory / f".{name}.previous"
+        if existed:
+            if backup.exists():
+                backup.replace(directory / name)
+        else:
+            (directory / name).unlink(missing_ok=True)
+    marker.unlink()
+
+
+def _commit_task_files(directory: Path, files: dict[str, dict | None]) -> None:
+    # Retain the v2 filenames and rename the previous generation in place.
+    # The commit point is removal of the journal after ALL files are written.
+    marker = directory / _TASK_JOURNAL
+    backups = {name: directory / f".{name}.previous" for name in files}
+    for backup in backups.values():
+        backup.unlink(missing_ok=True)
+    changes = {name: (directory / name).exists() for name in files}
+    write_json_file(marker, changes)
+    try:
+        for name, payload in files.items():
+            path = directory / name
+            if changes[name]:
+                path.replace(backups[name])
+            if payload is not None:
+                write_json_file(path, payload)
+        marker.unlink()
+    except Exception:
+        _recover_task_write(directory)
+        raise
+    for backup in backups.values():
+        try:
+            backup.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("Could not remove old task component %s", backup)
 
 
 def write_task_bundle(task_id: str, task: dict) -> dict:
     ensure_task_data_dir()
-    stored_task, result_payload = split_task_for_storage(task)
-    task_dir = task_dir_path(task_id)
-    task_dir.mkdir(parents=True, exist_ok=True)
-
-    result_path = task_result_path(task_id)
-    if result_payload is None:
-        pass
-    elif stored_task.get("_storage", {}).get("resultPath"):
-        write_json_file(result_path, result_payload)
-    elif result_path.exists():
-        result_path.unlink()
-
-    write_json_file(task_file_path(task_id), stored_task)
-    summary = task_summary(stored_task)
-    write_json_file(task_summary_path(task_id), summary)
-    return stored_task
+    with _task_lock(task_id):
+        directory = task_dir_path(task_id)
+        _recover_task_write(directory)
+        stored_task, result_payload = split_task_for_storage(task)
+        files = {}
+        if result_payload is not None:
+            files[TASK_RESULT_FILE] = result_payload if stored_task["_storage"]["resultPath"] else None
+        files["task.json"] = stored_task
+        files[TASK_SUMMARY_FILE] = task_summary(stored_task)
+        _commit_task_files(directory, files)
+        return stored_task
 
 
 def hydrate_task_detail(task_id: str, task: dict) -> dict:
-    storage = task.get("_storage") if isinstance(task.get("_storage"), dict) else {}
-    result_name = storage.get("resultPath") or TASK_RESULT_FILE
-    result_path = task_dir_path(task_id) / result_name
-    if result_path.exists():
+    if _has_stored_result(task_id, task):
+        result_path = task_result_path(task_id)
         try:
             result_payload = read_json_file(result_path)
             for key in ("markdown", "images", "ocrResults", "ovisResult"):
@@ -3009,8 +3098,9 @@ def hydrate_task_detail(task_id: str, task: dict) -> dict:
                     if isinstance(batch, dict) and batch.get("id") in batch_markdown:
                         batch["markdown"] = batch_markdown[batch["id"]]
         except (OSError, ValueError, json.JSONDecodeError) as err:
+            if isinstance(task.get("_storage"), dict) and task["_storage"].get("resultPath"):
+                raise OSError("Saved task result cannot be read") from err
             logger.warning("Failed to hydrate task result %s: %s", result_path, err)
-
     task.setdefault("markdown", "")
     task.setdefault("images", {})
     task.setdefault("ocrResults", [])
@@ -3031,7 +3121,7 @@ def hydrate_task_detail(task_id: str, task: dict) -> dict:
 
 
 def task_needs_compaction(task: dict) -> bool:
-    if any(key in task for key in ("markdown", "images", "ocrResults", "detailLoaded")):
+    if any(key in task for key in ("markdown", "images", "ocrResults", "ovisResult", "detailLoaded")):
         return True
     batches = task.get("batches") if isinstance(task.get("batches"), list) else []
     return any(
@@ -3059,23 +3149,42 @@ def task_sort_timestamp(task: dict) -> float:
     return 0
 
 
+def _task_directories():
+    for path in TASK_DATA_DIR.iterdir():
+        if (re.fullmatch(r"[A-Za-z0-9_-]{6,80}", path.name) and path.is_dir()
+                and path.resolve() == path.absolute()):
+            yield path
+
+
 def list_task_summaries() -> list[dict]:
     ensure_task_data_dir()
     tasks = []
-    for path in TASK_DATA_DIR.glob("*/task.json"):
+    for directory in _task_directories():
+        path = directory / "task.json"
         try:
-            summary_path = path.parent / TASK_SUMMARY_FILE
-            if summary_path.exists():
-                tasks.append(read_json_file(summary_path))
-                continue
+            with _task_lock(directory.name):
+                _recover_task_write(directory)
+                if not path.is_file():
+                    continue
+                summary_path = directory / TASK_SUMMARY_FILE
+                if summary_path.is_file():
+                    try:
+                        summary = read_json_file(summary_path)
+                        if summary.get("id") == directory.name:
+                            tasks.append(summary)
+                            continue
+                    except (OSError, ValueError):
+                        logger.warning("Rebuilding invalid task summary %s", summary_path)
 
-            task = read_task_file(path)
-            if task.get("id") == path.parent.name and task_needs_compaction(task):
-                task = write_task_bundle(path.parent.name, task)
-            summary = task_summary(task)
-            write_json_file(summary_path, summary)
-            tasks.append(summary)
-        except (OSError, ValueError, json.JSONDecodeError) as err:
+                task = read_task_file(path)
+                if task.get("id") != directory.name:
+                    continue
+                if task_needs_compaction(task) and not _has_stored_result(directory.name, task):
+                    task = write_task_bundle(directory.name, task)
+                else:
+                    write_json_file(summary_path, task_summary(task))
+                tasks.append(task_summary(task))
+        except (OSError, ValueError) as err:
             logger.warning("Skipping invalid task file %s: %s", path, err)
     tasks.sort(key=task_sort_timestamp, reverse=True)
     return tasks
@@ -3083,60 +3192,26 @@ def list_task_summaries() -> list[dict]:
 
 def remove_task_dir(task_id: str) -> None:
     ensure_task_data_dir()
-    path = task_dir_path(task_id).resolve()
-    if path.parent != TASK_DATA_DIR:
-        raise HTTPException(status_code=400, detail="Invalid task path")
-    if path.exists():
-        shutil.rmtree(path)
+    with _task_lock(task_id):
+        path = task_dir_path(task_id)
+        if path.resolve().parent != TASK_DATA_DIR or path.resolve() != path.absolute():
+            raise HTTPException(status_code=400, detail="Invalid task path")
+        if path.exists():
+            shutil.rmtree(path)
 
 
 def clear_task_dirs() -> None:
     ensure_task_data_dir()
-    for path in TASK_DATA_DIR.iterdir():
-        if path.is_dir() and re.fullmatch(r"[A-Za-z0-9_-]{6,80}", path.name):
-            shutil.rmtree(path)
+    for path in _task_directories():
+        with _task_lock(path.name):
+            try:
+                _recover_task_write(path)
+                metadata = path / "task.json"
+                if metadata.is_file() and read_task_file(metadata).get("id") == path.name:
+                    remove_task_dir(path.name)
+            except (OSError, ValueError) as err:
+                logger.warning("Keeping unreadable task directory %s: %s", path, err)
 
-
-async def read_upload_bytes(file: UploadFile, max_bytes: int | None = None) -> bytes:
-    chunks = []
-    total = 0
-    limit = max_bytes if max_bytes and max_bytes > 0 else None
-    while True:
-        chunk = await file.read(UPLOAD_CHUNK_SIZE)
-        if not chunk:
-            break
-        total += len(chunk)
-        if limit and total > limit:
-            raise HTTPException(
-                status_code=413,
-                detail=f"Uploaded file is too large. Max upload size is {limit / 1024 / 1024:.0f} MB.",
-            )
-        chunks.append(chunk)
-    return b"".join(chunks)
-
-
-async def write_upload_to_path(file: UploadFile, path: Path, max_bytes: int | None = None) -> int:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    total = 0
-    limit = max_bytes if max_bytes and max_bytes > 0 else None
-    try:
-        with path.open("wb") as buffer:
-            while True:
-                chunk = await file.read(UPLOAD_CHUNK_SIZE)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if limit and total > limit:
-                    raise HTTPException(
-                        status_code=413,
-                        detail=f"Uploaded file is too large. Max upload size is {limit / 1024 / 1024:.0f} MB.",
-                    )
-                buffer.write(chunk)
-    except Exception:
-        if path.exists():
-            path.unlink()
-        raise
-    return total
 
 
 def extract_pdf_pages(source_path: Path, start_page: int, end_page: int) -> bytes:
@@ -3165,20 +3240,33 @@ def clone_task_source_file(source_task_id: str, target_task_id: str) -> int:
     if not source_path.exists():
         raise FileNotFoundError("Task source not found")
     target_path = task_source_path(target_task_id)
-    if target_path.exists():
-        raise FileExistsError("Target task source already exists")
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(source_path, target_path)
-    return target_path.stat().st_size
+    with _task_lock(target_task_id):
+        if target_path.exists():
+            raise FileExistsError("Target task source already exists")
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target_path.with_name(f".source.{uuid.uuid4().hex}.tmp")
+        try:
+            shutil.copy2(source_path, temporary)
+            temporary.replace(target_path)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return target_path.stat().st_size
+
+
+def _publish_task_source(task_id: str, temp_path: Path):
+    with _task_lock(task_id):
+        temp_path.replace(task_source_path(task_id))
 
 
 @app.post("/api/tasks/{task_id}/source")
 async def upload_task_source(task_id: str, file: UploadFile = File(...)):
     """Persist the original uploaded source outside task.json."""
-    source_path = task_source_path(task_id)
-    temp_path = source_path.with_suffix(".tmp")
-    size = await write_upload_to_path(file, temp_path, MAX_REQUEST_BYTES)
-    temp_path.replace(source_path)
+    temp_path = task_dir_path(task_id) / f".source.{uuid.uuid4().hex}.tmp"
+    try:
+        size = await write_upload_to_path(file, temp_path, MAX_REQUEST_BYTES)
+        await run_in_threadpool(_publish_task_source, task_id, temp_path)
+    finally:
+        temp_path.unlink(missing_ok=True)
     return {
         "ok": True,
         "url": task_source_url(task_id),
@@ -3188,25 +3276,27 @@ async def upload_task_source(task_id: str, file: UploadFile = File(...)):
     }
 
 
+def _task_source_response(task_id: str) -> FileResponse:
+    with _task_lock(task_id):
+        _recover_task_write(task_dir_path(task_id))
+        source_path = task_source_path(task_id)
+        if not source_path.is_file():
+            raise HTTPException(status_code=404, detail="Task source not found")
+        try:
+            task = read_task_file(task_file_path(task_id))
+        except (OSError, ValueError):
+            task = {}
+        return FileResponse(
+            source_path,
+            media_type=task.get("mimeType") or "application/octet-stream",
+            filename=task.get("originalName") or task.get("name") or "source",
+        )
+
+
 @app.get("/api/tasks/{task_id}/source")
 async def get_task_source(task_id: str):
     """Return the original uploaded source file for previewing or resumable parsing."""
-    source_path = task_source_path(task_id)
-    if not source_path.exists():
-        raise HTTPException(status_code=404, detail="Task source not found")
-
-    media_type = "application/octet-stream"
-    filename = "source"
-    task_path = task_file_path(task_id)
-    if task_path.exists():
-        try:
-            task = await run_in_threadpool(read_task_file, task_path)
-            media_type = task.get("mimeType") or media_type
-            filename = task.get("originalName") or task.get("name") or filename
-        except (OSError, ValueError, json.JSONDecodeError):
-            pass
-
-    return FileResponse(source_path, media_type=media_type, filename=filename)
+    return await run_in_threadpool(_task_source_response, task_id)
 
 
 @app.post("/api/tasks/{source_task_id}/clone-source/{target_task_id}")
@@ -3257,20 +3347,28 @@ async def list_tasks():
     return {"tasks": tasks}
 
 
+def read_task_detail(task_id: str) -> dict:
+    with _task_lock(task_id):
+        _recover_task_write(task_dir_path(task_id))
+        path = task_file_path(task_id)
+        if not path.is_file():
+            raise FileNotFoundError("Task not found")
+        task = read_task_file(path)
+        if task_source_path(task_id).exists() and not task.get("sourceUrl"):
+            task["sourceUrl"] = task_source_url(task_id)
+        return hydrate_task_detail(task_id, task)
+
+
 @app.get("/api/tasks/{task_id}")
 async def get_task(task_id: str):
     """Return one full locally persisted task."""
-    path = task_file_path(task_id)
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="Task not found")
     try:
-        task = await run_in_threadpool(read_task_file, path)
-    except (OSError, ValueError, json.JSONDecodeError) as err:
-        logger.warning("Failed to read task file %s: %s", path, err)
-        raise HTTPException(status_code=500, detail="Failed to read task")
-    if task_source_path(task_id).exists() and not task.get("sourceUrl"):
-        task["sourceUrl"] = task_source_url(task_id)
-    task = await run_in_threadpool(hydrate_task_detail, task_id, task)
+        task = await run_in_threadpool(read_task_detail, task_id)
+    except FileNotFoundError as err:
+        raise HTTPException(status_code=404, detail="Task not found") from err
+    except (OSError, ValueError) as err:
+        logger.warning("Failed to read task %s: %s", task_id, err)
+        raise HTTPException(status_code=500, detail="Failed to read task") from err
     task["detailLoaded"] = True
     return task
 
@@ -3306,15 +3404,15 @@ def task_exporter(export_format: ExportFormat):
 
 
 def build_task_export(task_id: str, export_format: ExportFormat) -> tuple[bytes, str, str]:
-    task_path = task_file_path(task_id)
-    if not task_path.exists():
-        raise FileNotFoundError("Task not found")
-    task = hydrate_task_detail(task_id, read_task_file(task_path))
     exporter = task_exporter(export_format)
     media_type, suffix = TASK_EXPORT_METADATA[export_format]
     if export_format == "searchable-pdf":
-        content = exporter(task, task_source_path(task_id))
+        # Unlike Office exports, this reads source.bin after loading the OCR text.
+        with _task_lock(task_id):
+            task = read_task_detail(task_id)
+            content = exporter(task, task_source_path(task_id))
     else:
+        task = read_task_detail(task_id)
         content = exporter(task)
     base_name = Path(str(task.get("name") or "ocr-result")).stem
     safe_name = re.sub(r"[^\w.-]+", "-", base_name, flags=re.UNICODE).strip(".-") or "ocr-result"
@@ -3355,16 +3453,42 @@ async def export_task(task_id: str, export_format: ExportFormat):
     )
 
 
-@app.put("/api/tasks/{task_id}")
-async def save_task(task_id: str, request: Request):
-    """Persist one task to the local project data directory."""
-    task = await request.json()
+def _validate_task_update(task_id: str, task: dict) -> None:
     if not isinstance(task, dict):
         raise HTTPException(status_code=400, detail="Task payload must be a JSON object")
     if task.get("id") != task_id:
         raise HTTPException(status_code=400, detail="Task id mismatch")
+    for field, kind in (("markdown", str), ("batches", list), ("ocrResults", list),
+                        ("images", dict), ("_preserveResult", bool)):
+        if field in task and not isinstance(task[field], kind):
+            raise HTTPException(status_code=422, detail=f"Invalid task field: {field}")
+    seen = set()
+    for batch in task.get("batches", []):
+        if not isinstance(batch, dict):
+            raise HTTPException(status_code=422, detail="Each batch must be an object")
+        batch_id = batch.get("id")
+        if batch_id is not None:
+            if not isinstance(batch_id, str) or not batch_id or batch_id in seen:
+                raise HTTPException(status_code=422, detail="Batch ids must be unique nonempty strings")
+            seen.add(batch_id)
+        count = batch.get("pageCount", 0)
+        if type(count) is not int or count < 0:
+            raise HTTPException(status_code=422, detail="Invalid batch page count")
 
-    stored_task = await run_in_threadpool(write_task_bundle, task_id, task)
+
+@app.put("/api/tasks/{task_id}")
+async def save_task(task_id: str, request: Request):
+    """Persist one task to the local project data directory."""
+    safe_task_id(task_id)
+    try:
+        task = await run_in_threadpool(json.loads, await request.body())
+        _validate_task_update(task_id, task)
+        stored_task = await run_in_threadpool(write_task_bundle, task_id, task)
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail="Invalid task JSON") from err
+    except OSError as err:
+        logger.exception("Could not persist task %s", task_id)
+        raise HTTPException(status_code=500, detail="Could not persist task") from err
     return {"ok": True, "task": task_summary(stored_task)}
 
 
@@ -3385,10 +3509,9 @@ async def clear_tasks():
 @app.post("/api/convert/to-pdf")
 async def convert_to_pdf(file: UploadFile = File(...)):
     """Convert PPT/PPTX/DOC/DOCX to PDF using LibreOffice."""
-    logger.info("Received conversion request for: %s", file.filename)
-
+    extension = office_extension(file.filename)
+    filename = "document" + extension
     if OFFICE_CONVERTER_URL:
-        filename = Path(file.filename or "upload").name
         content = await read_upload_bytes(file, MAX_REQUEST_BYTES)
         timeout = None if PADDLE_REQUEST_TIMEOUT <= 0 else PADDLE_REQUEST_TIMEOUT
         try:
@@ -3397,82 +3520,43 @@ async def convert_to_pdf(file: UploadFile = File(...)):
                     OFFICE_CONVERTER_URL,
                     files={"file": (filename, content, file.content_type or "application/octet-stream")},
                 )
+        except httpx.TimeoutException as error:
+            raise HTTPException(504, "File conversion timed out") from error
         except httpx.HTTPError as error:
-            raise HTTPException(status_code=503, detail=f"Office converter is unavailable: {error}") from error
+            raise HTTPException(503, "Office converter is unavailable") from error
         if response.status_code != 200:
-            try:
-                detail = response.json().get("detail")
-            except (ValueError, AttributeError):
-                detail = response.text
-            raise HTTPException(status_code=response.status_code, detail=detail or "Office conversion failed")
-        return Response(content=response.content, media_type="application/pdf")
+            status = response.status_code if response.status_code in {400, 413, 422, 503, 504} else 502
+            raise HTTPException(status, "Office conversion failed")
+        return Response(content=checked_pdf(response.content), media_type="application/pdf")
 
     if not shutil.which("soffice"):
         raise HTTPException(
-            status_code=500,
+            status_code=503,
             detail="LibreOffice (soffice) not found on server. Please install it to support Office conversion.",
         )
-
-    filename = Path(file.filename or "upload").name
-    ext = os.path.splitext(filename)[1].lower()
-    if ext not in [".ppt", ".pptx", ".doc", ".docx"]:
-        raise HTTPException(status_code=400, detail="Only .ppt, .pptx, .doc, and .docx files are supported.")
-
     try:
         with tempfile.TemporaryDirectory() as temp_dir:
-            input_path = os.path.join(temp_dir, filename)
-            await write_upload_to_path(file, Path(input_path), MAX_REQUEST_BYTES)
-
-            cmd = [
-                "soffice",
-                "--headless",
-                "--convert-to",
-                "pdf",
-                "--outdir",
-                temp_dir,
-                input_path,
-            ]
-
-            logger.info("Running conversion command: %s", " ".join(cmd))
-            result = await run_in_threadpool(
-                subprocess.run,
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=180,
-            )
-
-            if result.returncode != 0:
-                logger.warning("Conversion failed: %s", result.stderr)
-                raise HTTPException(status_code=500, detail=f"Conversion failed: {result.stderr}")
-
-            pdfs = [f for f in os.listdir(temp_dir) if f.lower().endswith(".pdf")]
-            if not pdfs:
-                raise HTTPException(status_code=500, detail="PDF file not generated")
-
-            pdf_path = os.path.join(temp_dir, pdfs[0])
-            logger.info("Conversion successful, sending back: %s", pdf_path)
-
-            with open(pdf_path, "rb") as f:
-                pdf_content = await run_in_threadpool(f.read)
-
-            return Response(content=pdf_content, media_type="application/pdf")
-
-    except subprocess.TimeoutExpired:
-        raise HTTPException(status_code=500, detail="File conversion timed out")
+            source = Path(temp_dir) / filename
+            await write_upload_to_path(file, source, MAX_REQUEST_BYTES)
+            pdf = await run_in_threadpool(convert_document, source)
+            return Response(content=pdf, media_type="application/pdf")
     except HTTPException:
         raise
-    except Exception as e:
+    except Exception as error:
         logger.exception("Error during conversion")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(500, "Office conversion failed") from error
 
 
 class OCRRequest(CompatibleModelRequest):
+    model_config = {"allow_inf_nan": False}
     image: Optional[str] = None
     modelId: Optional[str] = None
-    fileType: Optional[int] = None
+    fileType: Optional[int] = Field(default=None, ge=0, le=1)
     useLayoutDetection: bool = True
     useLayoutDeform: Optional[bool] = None
+    restructurePages: Optional[bool] = Field(default=None, description="Apply PaddleOCR-VL 1.8 document post-processing within this PDF request.")
+    mergeTables: Optional[bool] = Field(default=None, description="Merge tables across pages when restructurePages is enabled.")
+    relevelTitles: Optional[bool] = Field(default=None, description="Infer heading levels when restructurePages is enabled.")
     useDocUnwarping: bool = False
     useDocOrientationClassify: bool = False
     useTextlineOrientation: bool = False
@@ -3499,6 +3583,7 @@ class OCRRequest(CompatibleModelRequest):
 
 
 RawOCRInput = Union[bytes, str]
+MAX_OCR_FORM_FIELD_BYTES = 32 * 1024 * 1024
 
 UNIFIED_PARSE_MODEL_IDS = [
     "paddleocr-vl-1.8",
@@ -3649,65 +3734,53 @@ async def proxy_ovisocr3_pair(request: Request):
 
 
 async def parse_ocr_input(request: Request) -> tuple[OCRRequest, RawOCRInput]:
-    content_type = request.headers.get("content-type", "")
+    content_type = request.headers.get("content-type", "").lower()
     if "multipart/form-data" in content_type:
-        form = await request.form()
-        upload = form.get("file")
-        if not upload or not hasattr(upload, "read"):
-            raise HTTPException(status_code=400, detail="Missing multipart field: file")
+        # Multi-page Ovis reconstruction sends cached raw page output as a text
+        # field. Starlette's default 1 MiB field limit is too low for a book.
+        form = await request.form(max_part_size=MAX_OCR_FORM_FIELD_BYTES, max_files=1)
+        try:
+            upload = form.get("file")
+            if not upload or not hasattr(upload, "read"):
+                raise HTTPException(status_code=400, detail="Missing multipart field: file")
+            values = {name: value for name, value in form.items()
+                      if name in OCRRequest.model_fields and name != "image" and value != ""}
+            labels = (form.getlist("markdownIgnoreLabels") if hasattr(form, "getlist")
+                      else form.get("markdownIgnoreLabels"))
+            values["markdownIgnoreLabels"] = parse_markdown_ignore_labels(labels)
+            values["taskOptions"] = parse_ovis_json_field(form.get("taskOptions"), dict)
+            values["pageResults"] = parse_ovis_json_field(form.get("pageResults"), list)
+            parsed = OCRRequest.model_validate(values)
+            content = await read_upload_bytes(upload, MAX_REQUEST_BYTES)
+        except ValidationError as exc:
+            raise HTTPException(422, "Invalid OCR request parameters") from exc
+        finally:
+            if hasattr(form, "close"):
+                await form.close()
+    else:
+        body = await request.body()
+        if MAX_HTTP_BODY_BYTES > 0 and len(body) > MAX_HTTP_BODY_BYTES:
+            raise HTTPException(413, "OCR HTTP body is too large")
+        try:
+            payload = await run_in_threadpool(json.loads, body)
+        except ValueError as exc:
+            if MAX_REQUEST_BYTES > 0 and len(body) > MAX_REQUEST_BYTES:
+                raise HTTPException(413, "OCR input is too large") from exc
+            raise HTTPException(400, "Invalid JSON payload") from exc
+        try:
+            parsed = OCRRequest.model_validate(payload)
+        except ValidationError as exc:
+            raise HTTPException(422, "Invalid OCR request parameters") from exc
+        if not parsed.image:
+            raise HTTPException(400, "Missing JSON field: image")
+        validate_proxy_input_size(parsed.image)
+        content = await run_in_threadpool(raw_input_to_bytes, parsed.image)
+        # Downstream adapters receive the input separately from model options.
+        parsed.image = None
 
-        file_bytes = await read_upload_bytes(upload, MAX_REQUEST_BYTES)
-        markdown_ignore_labels = (
-            form.getlist("markdownIgnoreLabels")
-            if hasattr(form, "getlist")
-            else form.get("markdownIgnoreLabels")
-        )
-        ocr_request = OCRRequest(
-            task=parse_optional_string(form.get('task')),
-            taskOptions=parse_ovis_json_field(form.get('taskOptions'), dict),
-            crossPageTables=parse_bool(form.get('crossPageTables')),
-            enhanceOnly=parse_bool(form.get('enhanceOnly')),
-            pageResults=parse_ovis_json_field(form.get('pageResults'), list),
-            modelId=parse_optional_string(form.get("modelId")),
-            fileType=parse_optional_int(form.get("fileType")),
-            useLayoutDetection=parse_bool(form.get("useLayoutDetection"), True),
-            useLayoutDeform=parse_bool(form["useLayoutDeform"]) if "useLayoutDeform" in form else None,
-            useDocUnwarping=parse_bool(form.get("useDocUnwarping"), False),
-            useDocOrientationClassify=parse_bool(form.get("useDocOrientationClassify"), False),
-            useTextlineOrientation=parse_bool(form.get("useTextlineOrientation"), False),
-            useChartRecognition=parse_bool(form.get("useChartRecognition"), False),
-            useSealRecognition=parse_bool(form.get("useSealRecognition"), True),
-            formatBlockContent=parse_bool(form.get("formatBlockContent"), True),
-            showFormulaNumber=parse_bool(form.get("showFormulaNumber"), True),
-            markdownIgnoreLabels=parse_markdown_ignore_labels(markdown_ignore_labels),
-            layoutThreshold=parse_optional_float(form.get("layoutThreshold")),
-            layoutNms=parse_bool(form.get("layoutNms")) if form.get("layoutNms") is not None else None,
-            layoutUnclipRatio=parse_optional_float(form.get("layoutUnclipRatio")),
-            layoutMergeBboxesMode=parse_optional_string(form.get("layoutMergeBboxesMode")),
-            repetitionPenalty=parse_optional_float(form.get("repetitionPenalty")),
-            temperature=parse_optional_float(form.get("temperature")),
-            topP=parse_optional_float(form.get("topP")),
-            minPixels=parse_optional_int(form.get("minPixels")),
-            maxPixels=parse_optional_int(form.get("maxPixels")),
-            visualize=parse_bool(form.get("visualize")) if form.get("visualize") is not None else None,
-        )
-        return ocr_request, file_bytes
-
-    body = await request.body()
-    if MAX_REQUEST_BYTES > 0 and len(body) > MAX_REQUEST_BYTES:
-        max_mb = MAX_REQUEST_BYTES / 1024 / 1024
-        raise HTTPException(status_code=413, detail=f"Request body is too large. Max upload size is {max_mb:.0f} MB.")
-    try:
-        payload = json.loads(body)
-    except json.JSONDecodeError as err:
-        raise HTTPException(status_code=400, detail="Invalid JSON payload") from err
-    try:
-        ocr_request = OCRRequest(**payload)
-    except (ValidationError, TypeError) as exc:
-        raise HTTPException(422, 'Invalid OCR request parameters') from exc
-    if not ocr_request.image:
-        raise HTTPException(status_code=400, detail="Missing JSON field: image")
-    return ocr_request, ocr_request.image
+    if not content:
+        raise HTTPException(400, "The OCR input is empty")
+    return parsed, content
 
 
 def normalize_raw_input_to_base64(raw_input: RawOCRInput) -> str:
@@ -3780,6 +3853,9 @@ def build_pipeline_payload(request: OCRRequest, base64_data: str, file_type: int
     }
     optional_params = [
         "useLayoutDeform",
+        "restructurePages",
+        "mergeTables",
+        "relevelTitles",
         "markdownIgnoreLabels",
         "layoutThreshold",
         "layoutNms",
@@ -3870,29 +3946,11 @@ def build_navidc_ocr_payload(request: OCRRequest, base64_data: str, file_type: i
 
 
 def parse_pipeline_response(data: dict, image_prefix: str = "") -> dict:
-    if "result" not in data or "layoutParsingResults" not in data["result"]:
-        logger.warning("Unexpected pipeline response format: %s", data)
-        raise HTTPException(status_code=500, detail="Unexpected response format from Pipeline")
-
-    results = data["result"]["layoutParsingResults"]
-    full_markdown = ""
-    all_images = {}
-
-    for res in results:
-        if "markdown" in res and "text" in res["markdown"]:
-            md_text = res["markdown"]["text"]
-            md_images = res["markdown"].get("images", {})
-            if md_images:
-                for img_path, img_base64 in md_images.items():
-                    key = f"{image_prefix}_{img_path}" if image_prefix else img_path
-                    all_images[key] = img_base64
-            full_markdown += md_text + "\n\n"
-
-    return {
-        "markdown": full_markdown,
-        "images": all_images,
-        "layoutParsingResults": results,
-    }
+    result = data.get("result") if isinstance(data, dict) else None
+    pages = result.get("layoutParsingResults") if isinstance(result, dict) else None
+    normalized = document_result(pages, image_prefix)
+    normalized["markdown"] += "\n\n"
+    return normalized
 
 
 def as_jsonable(value):
@@ -3938,22 +3996,19 @@ def extract_ppocr_lines(pruned_result: dict) -> list[dict]:
 
 
 def parse_ppocr_response(data: dict) -> dict:
-    if "result" not in data or "ocrResults" not in data["result"]:
-        logger.warning("Unexpected PP-OCR response format: %s", data)
-        raise HTTPException(status_code=500, detail="Unexpected response format from PP-OCR service")
+    result = data.get("result") if isinstance(data, dict) else None
+    results = result.get("ocrResults") if isinstance(result, dict) else None
+    if not isinstance(results, list) or not results:
+        raise HTTPException(502, "PP-OCR service returned no document pages")
 
     pages = []
-    full_markdown_parts = []
-    for page_index, page_result in enumerate(data["result"]["ocrResults"]):
-        pruned = page_result.get("prunedResult") if isinstance(page_result, dict) else {}
+    for page_index, page_result in enumerate(results):
+        pruned = page_result.get("prunedResult") if isinstance(page_result, dict) else None
         if not isinstance(pruned, dict):
-            pruned = {}
+            raise HTTPException(502, "PP-OCR service returned an invalid document page")
         pruned = as_jsonable(pruned)
         lines = extract_ppocr_lines(pruned)
         markdown_text = "\n".join(line["text"] for line in lines if line.get("text"))
-        if markdown_text:
-            full_markdown_parts.append(markdown_text)
-
         pages.append(
             {
                 "model": PPOCR_V6_MODEL_NAME,
@@ -3969,8 +4024,13 @@ def parse_ppocr_response(data: dict) -> dict:
             }
         )
 
+    return _ppocr_document(pages)
+
+
+def _ppocr_document(pages: list[dict]) -> dict:
+    texts = (page["markdown"]["text"] for page in pages)
     return {
-        "markdown": "\n\n".join(full_markdown_parts),
+        "markdown": "\n\n".join(text for text in texts if text),
         "images": {},
         "layoutParsingResults": pages,
     }
@@ -4042,53 +4102,38 @@ def clean_unlimited_ocr_markdown(markdown: str) -> str:
     return compact_markdown_block("\n\n".join(blocks))
 
 
-def parse_unlimited_ocr_response(data: dict) -> dict:
+def parse_unlimited_ocr_response(data: dict, expected_pages: int | None = None) -> dict:
     if not isinstance(data, dict):
-        raise HTTPException(status_code=500, detail="Unexpected response format from Unlimited-OCR-2 service")
+        raise HTTPException(502, "Unexpected response format from Unlimited-OCR-2 service")
 
-    markdown = data.get("markdown")
-    if markdown is None:
-        markdown = data.get("text") or data.get("result") or ""
-    markdown = clean_unlimited_ocr_markdown(str(markdown))
+    # Old single-image adapters return a string under text or result. Preserve
+    # the empty string for a real blank page, but never coerce errors to text.
+    markdown = next((data[key] for key in ("markdown", "text", "result") if data.get(key) is not None), None)
+    images = data.get("images", {})
+    pages = data.get("layoutParsingResults", [{
+        "model": UNLIMITED_OCR_MODEL_NAME,
+        "parser": "unlimited-ocr",
+        "markdown": {"text": markdown, "images": images},
+    }])
+    return _normalize_unlimited_document(
+        {"markdown": markdown, "images": images, "layoutParsingResults": pages}, expected_pages,
+    )
 
-    images = data.get("images") if isinstance(data.get("images"), dict) else {}
-    results = data.get("layoutParsingResults")
-    if not isinstance(results, list):
-        results = [
-            {
-                "model": UNLIMITED_OCR_MODEL_NAME,
-                "parser": "unlimited-ocr",
-                "markdown": {
-                    "text": str(markdown),
-                    "images": images,
-                },
-            }
-        ]
-    else:
-        normalized_results = []
-        for result in results:
-            if not isinstance(result, dict):
-                normalized_results.append(result)
-                continue
-            normalized_result = dict(result)
-            result_markdown = normalized_result.get("markdown")
-            if isinstance(result_markdown, dict):
-                normalized_markdown = dict(result_markdown)
-                normalized_markdown["text"] = clean_unlimited_ocr_markdown(str(normalized_markdown.get("text", "")))
-                normalized_result["markdown"] = normalized_markdown
-            normalized_results.append(normalized_result)
-        results = normalized_results
 
-    return {
-        "markdown": markdown,
-        "images": images,
-        "layoutParsingResults": results,
-    }
+def _normalize_unlimited_document(result: dict, expected_pages: int | None) -> dict:
+    _check_document_result(result, "Unlimited-OCR-2", expected_pages)
+    pages = [
+        {**page, "markdown": {**page["markdown"], "text": clean_unlimited_ocr_markdown(page["markdown"]["text"])}}
+        for page in result["layoutParsingResults"]
+    ]
+    return {**result, "markdown": clean_unlimited_ocr_markdown(result["markdown"]), "layoutParsingResults": pages}
 
 
 async def acquire_ocr_slot(model_id: str, not_ready_message: str) -> str | None:
     if ENGINE_SETTINGS:
         raise HTTPException(409, "External engines use /api/parse with modelId")
+    if MODEL_CATALOG_ENV and model_id not in MODEL_CATALOG_IDS:
+        raise HTTPException(404, "Model is not enabled")
     global ocr_active_count
     await ocr_semaphore.acquire()
     controller_lease_id: str | None = None
@@ -4123,7 +4168,19 @@ async def acquire_ocr_slot(model_id: str, not_ready_message: str) -> str | None:
         raise
 
 
+_pending_slot_releases: set[asyncio.Task] = set()
+
+
 async def release_ocr_slot(controller_lease_id: str | None = None) -> None:
+    # Disconnects must not interrupt the controller DELETE or strand a local
+    # semaphore permit. Retain a reference until the cleanup actually exits.
+    cleanup = asyncio.create_task(_finish_ocr_slot_release(controller_lease_id))
+    _pending_slot_releases.add(cleanup)
+    cleanup.add_done_callback(_pending_slot_releases.discard)
+    await asyncio.shield(cleanup)
+
+
+async def _finish_ocr_slot_release(controller_lease_id: str | None) -> None:
     global ocr_active_count
     async with model_runtime_lock:
         try:
@@ -4138,7 +4195,7 @@ async def release_ocr_slot(controller_lease_id: str | None = None) -> None:
             logger.exception("Failed to release controller OCR lease %s", controller_lease_id)
         finally:
             ocr_active_count = max(0, ocr_active_count - 1)
-    ocr_semaphore.release()
+            ocr_semaphore.release()
 
 
 class OCRSlotReleaseGuard:
@@ -4183,177 +4240,207 @@ class OCRSlotStreamingResponse(StreamingResponse):
                 await self._release_guard.release_once()
 
 
-async def run_ocr_request(ocr_request: OCRRequest, raw_input: RawOCRInput) -> dict:
-    controller_lease_id = await acquire_ocr_slot(
-        "paddleocr-vl-1.8",
-        "PaddleOCR-VL service is not ready. Switch to this model and wait for it to become ready.",
+# PaddleX OCR's default serving configuration returns only the first 10
+# images with HTTP 200. Keep older installations working after a Web upgrade.
+PPOCR_PDF_WINDOW = 10
+
+
+async def _post_ocr_json(client, service_url, payload, name):
+    try:
+        response = await client.post(
+            service_url, json=payload, headers={"Content-Type": "application/json"},
+        )
+    except httpx.TimeoutException as exc:
+        raise HTTPException(504, f"{name} service request timed out") from exc
+    except httpx.RequestError as exc:
+        raise HTTPException(502, f"Could not connect to {name} service") from exc
+    if response.status_code != 200:
+        status = response.status_code
+        raise HTTPException(status if 400 <= status < 600 else 502, f"{name} service returned HTTP {status}")
+    try:
+        data = response.json()
+    except ValueError as exc:
+        raise HTTPException(502, f"{name} service returned invalid JSON") from exc
+    if not isinstance(data, dict):
+        raise HTTPException(502, f"{name} service returned no document")
+    return data
+
+
+def _checked_paddle_result(data, parse, expected_pages):
+    result = parse(data)
+    count = len(result["layoutParsingResults"])
+    if expected_pages is not None and count != expected_pages:
+        raise HTTPException(502, f"Expected {expected_pages} PDF pages but received {count} from PaddleOCR")
+    return result
+
+
+async def _post_paddle(client, service_url, payload, parse, expected_pages):
+    data = await _post_ocr_json(client, service_url, payload, "PaddleOCR")
+    return _checked_paddle_result(data, parse, expected_pages)
+
+
+async def _restructure_vl_document(client, service_url, payload, count):
+    """Keep original physical page text even when VL moves a table to its first page."""
+    # Request raw blocks once. Reformatting their HTML before sending them to
+    # the document postprocessor would change the structure used for merging.
+    layout = {**payload, "restructurePages": False, "formatBlockContent": False}
+    raw = await _post_ocr_json(client, service_url, layout, "PaddleOCR")
+    _checked_paddle_result(raw, parse_pipeline_response, count)
+    # Keep page-local image names until the final response is assembled.
+    pages = raw["result"]["layoutParsingResults"]
+    inputs = []
+    for page in pages:
+        pruned = page.get("prunedResult")
+        blocks = pruned.get("parsing_res_list") if isinstance(pruned, dict) else None
+        if not isinstance(blocks, list) or any(not isinstance(block, dict) for block in blocks):
+            raise HTTPException(502, "PaddleOCR-VL returned invalid page blocks for document processing")
+        inputs.append({"prunedResult": pruned, "markdownImages": page["markdown"].get("images", {})})
+    options = {
+        "pages": inputs,
+        "mergeTables": payload.get("mergeTables", True),
+        "relevelTitles": payload.get("relevelTitles", True),
+        "concatenatePages": False,
+        "prettifyMarkdown": payload["prettifyMarkdown"],
+        "showFormulaNumber": payload["showFormulaNumber"],
+    }
+    url = urlsplit(service_url)
+    prefix = url.path.rstrip("/").rpartition("/")[0]
+    endpoint = url._replace(path=f"{prefix}/restructure-pages").geturl()
+    try:
+        result = await _post_paddle(client, endpoint, options, parse_pipeline_response, count)
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            raise HTTPException(502, "The PaddleOCR-VL service does not provide /restructure-pages") from exc
+        raise
+    for source, page in zip(pages, result["layoutParsingResults"], strict=True):
+        page["sourceTextBlocks"] = source["prunedResult"]["parsing_res_list"]
+        for key in ("inputImage", "outputImages"):
+            if key in source:
+                page[key] = source[key]
+    return result
+
+
+async def _run_paddle_request(ocr_request: OCRRequest, raw_input: RawOCRInput, *, layout: bool) -> dict:
+    model_id = "paddleocr-vl-1.8" if layout else "pp-ocrv6"
+    name = "PaddleOCR-VL" if layout else "PP-OCRv6"
+    service_url = PADDLE_SERVICE_URL if layout else PADDLE_OCR_SERVICE_URL
+    build = build_pipeline_payload if layout else build_ppocr_payload
+    parse = parse_pipeline_response if layout else parse_ppocr_response
+    lease = await acquire_ocr_slot(
+        model_id, f"{name} service is not ready. Switch to this model and wait for it to become ready.",
     )
     try:
-        base64_data, file_type = prepare_service_input(ocr_request, raw_input)
-        payload = build_pipeline_payload(ocr_request, base64_data, file_type)
-
-        logger.info("Sending request to Pipeline Service at %s", PADDLE_SERVICE_URL)
+        content = raw_input if isinstance(raw_input, bytes) else await run_in_threadpool(raw_input_to_bytes, raw_input)
+        is_pdf = ocr_request.fileType == 0 or (ocr_request.fileType is None and content.startswith(b"%PDF-"))
+        count = await run_in_threadpool(pdf_page_count, content) if is_pdf else None
         timeout = PADDLE_REQUEST_TIMEOUT if PADDLE_REQUEST_TIMEOUT > 0 else None
         async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.post(
-                PADDLE_SERVICE_URL,
-                json=payload,
-                headers={"Content-Type": "application/json"},
-            )
+            if layout or count is None or count <= PPOCR_PDF_WINDOW:
+                # VL uses its native multi-page layout batch. Do not split it.
+                encoded, file_type = await run_in_threadpool(prepare_service_input, ocr_request, content)
+                payload = build(ocr_request, encoded, file_type)
+                if layout and ocr_request.restructurePages and count and count > 1:
+                    return await _restructure_vl_document(client, service_url, payload, count)
+                return await _post_paddle(client, service_url, payload, parse, count)
 
-            if resp.status_code != 200:
-                logger.warning("Service Error (HTTP %s): %s", resp.status_code, resp.text)
-                if resp.status_code == 422:
-                    logger.warning("Validation Error Details: %s", resp.json())
-                raise HTTPException(status_code=resp.status_code, detail=f"Upstream error: {resp.text}")
-
-            return parse_pipeline_response(resp.json())
+            pages = []
+            for start in range(0, count, PPOCR_PDF_WINDOW):
+                end = min(start + PPOCR_PDF_WINDOW, count)
+                part = await run_in_threadpool(pdf_slice, content, start, end)
+                encoded = await run_in_threadpool(normalize_raw_input_to_base64, part)
+                result = await _post_paddle(client, service_url, build(ocr_request, encoded, 0), parse, end - start)
+                for index, page in enumerate(result["layoutParsingResults"], start):
+                    page["page_index"] = index
+                    page["prunedResult"]["page_index"] = index
+                    pages.append(page)
+            return _ppocr_document(pages)
     finally:
-        await release_ocr_slot(controller_lease_id)
+        await release_ocr_slot(lease)
+
+
+async def run_ocr_request(ocr_request: OCRRequest, raw_input: RawOCRInput) -> dict:
+    return await _run_paddle_request(ocr_request, raw_input, layout=True)
 
 
 async def run_ppocrv6_request(ocr_request: OCRRequest, raw_input: RawOCRInput) -> dict:
-    controller_lease_id = await acquire_ocr_slot(
-        "pp-ocrv6",
-        "PP-OCRv6 service is not ready. Switch to this model and wait for it to become ready.",
+    return await _run_paddle_request(ocr_request, raw_input, layout=False)
+
+
+def _prepare_adapter_input(request, raw_input):
+    encoded, file_type = prepare_service_input(request, raw_input)
+    count = pdf_page_count(raw_input_to_bytes(raw_input)) if file_type == 0 else 1
+    return encoded, file_type, count
+
+
+def _check_document_result(data, name, expected):
+    if not isinstance(data, dict) or not isinstance(data.get("markdown"), str):
+        raise HTTPException(502, f"{name} service returned invalid document text")
+    pages = data.get("layoutParsingResults")
+    if not isinstance(pages, list) or not isinstance(data.get("images", {}), dict):
+        raise HTTPException(502, f"{name} service returned an invalid document")
+    if expected is not None and len(pages) != expected:
+        raise HTTPException(502, f"Expected {expected} pages but received {len(pages)} from {name}")
+    for page in pages:
+        markdown = page.get("markdown") if isinstance(page, dict) else None
+        if (not isinstance(markdown, dict) or not isinstance(markdown.get("text"), str)
+                or not isinstance(markdown.get("images", {}), dict)):
+            raise HTTPException(502, f"{name} service returned an invalid document page")
+    return data
+
+
+async def _run_document_adapter(request, raw_input, model_id, name, enabled, url, build):
+    if not enabled:
+        raise HTTPException(404, f"{name} is not enabled")
+    lease = await acquire_ocr_slot(
+        model_id, f"{name} service is not ready. Switch to this model and wait for it to become ready.",
     )
     try:
-        base64_data, file_type = prepare_service_input(ocr_request, raw_input)
-        payload = build_ppocr_payload(ocr_request, base64_data, file_type)
-
-        logger.info("Sending request to PP-OCR service at %s", PADDLE_OCR_SERVICE_URL)
+        encoded, file_type, count = await run_in_threadpool(_prepare_adapter_input, request, raw_input)
+        payload = build(request, encoded, file_type)
+        if inspect.isawaitable(payload):
+            payload = await payload
         timeout = PADDLE_REQUEST_TIMEOUT if PADDLE_REQUEST_TIMEOUT > 0 else None
         async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.post(
-                PADDLE_OCR_SERVICE_URL,
-                json=payload,
-                headers={"Content-Type": "application/json"},
-            )
-
-            if resp.status_code != 200:
-                logger.warning("PP-OCR Service Error (HTTP %s): %s", resp.status_code, resp.text)
-                if resp.status_code == 422:
-                    logger.warning("PP-OCR Validation Error Details: %s", resp.json())
-                raise HTTPException(status_code=resp.status_code, detail=f"Upstream PP-OCR error: {resp.text}")
-
-            return parse_ppocr_response(resp.json())
+            data = await _post_ocr_json(client, url, payload, name)
+        if model_id == "unlimited-ocr":
+            return parse_unlimited_ocr_response(data, count)
+        if model_id == "ovisocr2":
+            if request.task and data.get("task") != request.task:
+                raise HTTPException(503, "OvisOCR3 model service is outdated; rebuild/redeploy the OvisOCR3 image to enable document parsing")
+            if request.enhanceOnly:
+                # This request only regenerates the merged document from cached pages.
+                count = 0
+        return _check_document_result(data, name, count)
     finally:
-        await release_ocr_slot(controller_lease_id)
+        await release_ocr_slot(lease)
 
 
 async def run_unlimited_ocr_request(ocr_request: OCRRequest, raw_input: RawOCRInput) -> dict:
-    if not ENABLE_UNLIMITED_OCR:
-        raise HTTPException(status_code=404, detail="Unlimited-OCR-2 is not enabled")
-
-    controller_lease_id = await acquire_ocr_slot(
-        "unlimited-ocr",
-        "Unlimited-OCR-2 service is not ready. Switch to this model and wait for it to become ready.",
+    return await _run_document_adapter(
+        ocr_request, raw_input, "unlimited-ocr", "Unlimited-OCR-2", ENABLE_UNLIMITED_OCR,
+        UNLIMITED_OCR_SERVICE_URL, build_managed_unlimited_ocr_payload,
     )
-    try:
-        base64_data, file_type = prepare_service_input(ocr_request, raw_input)
-        payload = await build_managed_unlimited_ocr_payload(ocr_request, base64_data, file_type)
-
-        logger.info("Sending request to Unlimited-OCR-2 adapter at %s", UNLIMITED_OCR_SERVICE_URL)
-        timeout = PADDLE_REQUEST_TIMEOUT if PADDLE_REQUEST_TIMEOUT > 0 else None
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.post(
-                UNLIMITED_OCR_SERVICE_URL,
-                json=payload,
-                headers={"Content-Type": "application/json"},
-            )
-
-            if resp.status_code != 200:
-                logger.warning("Unlimited-OCR-2 Service Error (HTTP %s): %s", resp.status_code, resp.text)
-                raise HTTPException(status_code=resp.status_code, detail=f"Upstream Unlimited-OCR-2 error: {resp.text}")
-
-            return parse_unlimited_ocr_response(resp.json())
-    finally:
-        await release_ocr_slot(controller_lease_id)
 
 
 async def run_ovisocr2_request(ocr_request: OCRRequest, raw_input: RawOCRInput) -> dict:
-    if not ENABLE_OVISOCR2:
-        raise HTTPException(status_code=404, detail="OvisOCR3 is not enabled")
-
-    controller_lease_id = await acquire_ocr_slot(
-        "ovisocr2",
-        "OvisOCR3 service is not ready. Switch to this model and wait for it to become ready.",
+    return await _run_document_adapter(
+        ocr_request, raw_input, "ovisocr2", "OvisOCR3", ENABLE_OVISOCR2,
+        OVISOCR2_SERVICE_URL, build_ovisocr2_payload,
     )
-    try:
-        base64_data, file_type = prepare_service_input(ocr_request, raw_input)
-        payload = build_ovisocr2_payload(ocr_request, base64_data, file_type)
-
-        logger.info("Sending request to OvisOCR3 adapter at %s", OVISOCR2_SERVICE_URL)
-        timeout = PADDLE_REQUEST_TIMEOUT if PADDLE_REQUEST_TIMEOUT > 0 else None
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.post(
-                OVISOCR2_SERVICE_URL,
-                json=payload,
-                headers={"Content-Type": "application/json"},
-            )
-            if resp.status_code != 200:
-                logger.warning("OvisOCR3 Service Error (HTTP %s): %s", resp.status_code, resp.text)
-                raise HTTPException(status_code=resp.status_code, detail=f"Upstream OvisOCR3 error: {resp.text}")
-            data = resp.json()
-            if not isinstance(data, dict) or "layoutParsingResults" not in data:
-                raise HTTPException(status_code=500, detail="Unexpected response format from OvisOCR3")
-            if ocr_request.task and data.get('task') != ocr_request.task:
-                raise HTTPException(503, 'OvisOCR3 model service is outdated; rebuild/redeploy the OvisOCR3 image to enable document parsing')
-            return data
-    finally:
-        await release_ocr_slot(controller_lease_id)
 
 
 async def run_hpd_parsing_request(ocr_request: OCRRequest, raw_input: RawOCRInput) -> dict:
-    if not ENABLE_HPD_PARSING:
-        raise HTTPException(status_code=404, detail="HPD-Parsing is not enabled")
-
-    controller_lease_id = await acquire_ocr_slot(
-        "hpd-parsing",
-        "HPD-Parsing service is not ready. Switch to this model and wait for it to become ready.",
+    return await _run_document_adapter(
+        ocr_request, raw_input, "hpd-parsing", "HPD-Parsing", ENABLE_HPD_PARSING,
+        HPD_PARSING_SERVICE_URL, lambda _, encoded, kind: build_hpd_parsing_payload(encoded, kind),
     )
-    try:
-        base64_data, file_type = prepare_service_input(ocr_request, raw_input)
-        payload = build_hpd_parsing_payload(base64_data, file_type)
-        logger.info("Sending request to HPD-Parsing adapter at %s", HPD_PARSING_SERVICE_URL)
-        timeout = PADDLE_REQUEST_TIMEOUT if PADDLE_REQUEST_TIMEOUT > 0 else None
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            response = await client.post(HPD_PARSING_SERVICE_URL, json=payload)
-        if response.status_code != 200:
-            logger.warning("HPD-Parsing Service Error (HTTP %s): %s", response.status_code, response.text)
-            raise HTTPException(status_code=response.status_code, detail=f"Upstream HPD-Parsing error: {response.text}")
-        data = response.json()
-        if not isinstance(data, dict) or "layoutParsingResults" not in data:
-            raise HTTPException(status_code=500, detail="Unexpected response format from HPD-Parsing")
-        return data
-    finally:
-        await release_ocr_slot(controller_lease_id)
 
 
 async def run_navidc_ocr_request(ocr_request: OCRRequest, raw_input: RawOCRInput) -> dict:
-    if not ENABLE_NAVIDC_OCR:
-        raise HTTPException(status_code=404, detail="NaviDC-OCR is not enabled")
-
-    controller_lease_id = await acquire_ocr_slot(
-        "navidc-ocr",
-        "NaviDC-OCR service is not ready. Switch to this model and wait for it to become ready.",
+    return await _run_document_adapter(
+        ocr_request, raw_input, "navidc-ocr", "NaviDC-OCR", ENABLE_NAVIDC_OCR,
+        NAVIDC_OCR_SERVICE_URL, build_navidc_ocr_payload,
     )
-    try:
-        base64_data, file_type = prepare_service_input(ocr_request, raw_input)
-        payload = build_navidc_ocr_payload(ocr_request, base64_data, file_type)
-        logger.info("Sending request to NaviDC-OCR adapter at %s", NAVIDC_OCR_SERVICE_URL)
-        timeout = PADDLE_REQUEST_TIMEOUT if PADDLE_REQUEST_TIMEOUT > 0 else None
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            response = await client.post(NAVIDC_OCR_SERVICE_URL, json=payload)
-        if response.status_code != 200:
-            logger.warning("NaviDC-OCR Service Error (HTTP %s): %s", response.status_code, response.text)
-            raise HTTPException(status_code=response.status_code, detail=f"Upstream NaviDC-OCR error: {response.text}")
-        data = response.json()
-        if not isinstance(data, dict) or "layoutParsingResults" not in data:
-            raise HTTPException(status_code=500, detail="Unexpected response format from NaviDC-OCR")
-        return data
-    finally:
-        await release_ocr_slot(controller_lease_id)
 
 
 async def stream_unlimited_ocr_events(
@@ -4364,7 +4451,7 @@ async def stream_unlimited_ocr_events(
 ):
     slot_release = release_guard or OCRSlotReleaseGuard(controller_lease_id)
     try:
-        base64_data, file_type = prepare_service_input(ocr_request, raw_input)
+        base64_data, file_type, count = await run_in_threadpool(_prepare_adapter_input, ocr_request, raw_input)
         payload = await build_managed_unlimited_ocr_payload(ocr_request, base64_data, file_type)
         stream_url = UNLIMITED_OCR_SERVICE_URL.rsplit("/", 1)[0] + "/ocr/stream"
         timeout = PADDLE_REQUEST_TIMEOUT if PADDLE_REQUEST_TIMEOUT > 0 else None
@@ -4377,25 +4464,44 @@ async def stream_unlimited_ocr_events(
                 headers={"Content-Type": "application/json"},
             ) as resp:
                 if resp.status_code != 200:
-                    body = (await resp.aread()).decode("utf-8", errors="replace")
-                    yield json.dumps({"type": "error", "detail": f"Upstream Unlimited-OCR-2 error: {body}"}, ensure_ascii=False) + "\n"
-                    return
+                    raise HTTPException(502, f"Unlimited-OCR-2 service returned HTTP {resp.status_code}")
                 async for line in resp.aiter_lines():
-                    if line:
-                        yield line + "\n"
-    except Exception as err:
+                    if not line.strip():
+                        continue
+                    event = json.loads(line)
+                    if not isinstance(event, dict):
+                        raise HTTPException(502, "Invalid Unlimited-OCR-2 stream event")
+                    kind = event.get("type")
+                    if kind == "final":
+                        result = _normalize_unlimited_document(event.get("result"), count)
+                        if result != event["result"]:
+                            line = json.dumps({**event, "result": result}, ensure_ascii=False)
+                    yield line + "\n"
+                    if kind in ("final", "error"):
+                        return
+                raise HTTPException(502, "Unlimited-OCR-2 stream ended without a final result")
+    except HTTPException as error:
+        yield json.dumps({"type": "error", "detail": error.detail}, ensure_ascii=False) + "\n"
+    except Exception:
         logger.exception("Unlimited-OCR-2 stream proxy failed")
-        yield json.dumps({"type": "error", "detail": str(err)}, ensure_ascii=False) + "\n"
+        yield json.dumps({"type": "error", "detail": "Unlimited-OCR-2 stream failed"}) + "\n"
     finally:
         await slot_release.release_once()
 
 
 def validate_proxy_input_size(raw_input: RawOCRInput) -> int:
-    base64_data = normalize_raw_input_to_base64(raw_input)
-    if MAX_REQUEST_BYTES > 0 and len(base64_data) > int(MAX_REQUEST_BYTES * 4 / 3) + 1024:
+    if isinstance(raw_input, bytes):
+        decoded_size = len(raw_input)
+        encoded_size = ((decoded_size + 2) // 3) * 4
+    else:
+        data = normalize_raw_input_to_base64(raw_input)
+        encoded_size = len(data)
+        padding = 2 if data.endswith("==") else int(data.endswith("="))
+        decoded_size = (encoded_size * 3) // 4 - padding
+    if MAX_REQUEST_BYTES > 0 and decoded_size > MAX_REQUEST_BYTES:
         max_mb = MAX_REQUEST_BYTES / 1024 / 1024
         raise HTTPException(status_code=413, detail=f"OCR input is too large. Max upload size is {max_mb:.0f} MB.")
-    return len(base64_data)
+    return encoded_size
 
 
 @app.post("/api/parse", openapi_extra=unified_parse_openapi_extra())
@@ -4439,99 +4545,57 @@ async def parse_with_selected_model(request: Request):
         raise
     except Exception as err:
         logger.exception("Unified OCR endpoint error")
-        raise HTTPException(status_code=500, detail=str(err)) from err
+        raise HTTPException(500, "Document recognition failed") from err
+
+
+async def _proxy_document(request: Request, runner):
+    try:
+        options, raw = await parse_ocr_input(request)
+        validate_proxy_input_size(raw)
+        return await runner(options, raw)
+    except HTTPException:
+        raise
+    except Exception as error:
+        logger.exception("OCR proxy failed for %s", request.url.path)
+        raise HTTPException(500, "Document recognition failed") from error
 
 
 @app.post("/api/paddleocr-vl-1.6", deprecated=True)
 @app.post("/api/paddleocr-vl-1.8")
 async def proxy_paddleocr_vl(request: Request):
     """Proxy request to PaddleOCR-VL Pipeline Service."""
-    try:
-        ocr_request, raw_image = await parse_ocr_input(request)
-        base64_size = validate_proxy_input_size(raw_image)
-        logger.info("Received PaddleOCR-VL request. Base64 input size: %s bytes", base64_size)
-        return await run_ocr_request(ocr_request, raw_image)
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception("PaddleOCR-VL Proxy Error")
-        raise HTTPException(status_code=500, detail=str(e))
+    return await _proxy_document(request, run_ocr_request)
 
 
 @app.post("/api/pp-ocrv6")
 async def proxy_ppocrv6(request: Request):
     """Proxy request to PP-OCRv6 OCR Pipeline Service."""
-    try:
-        ocr_request, raw_image = await parse_ocr_input(request)
-        base64_size = validate_proxy_input_size(raw_image)
-        logger.info("Received PP-OCRv6 request. Base64 input size: %s bytes", base64_size)
-        return await run_ppocrv6_request(ocr_request, raw_image)
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception("PP-OCRv6 Proxy Error")
-        raise HTTPException(status_code=500, detail=str(e))
+    return await _proxy_document(request, run_ppocrv6_request)
 
 
 @app.post("/api/unlimited-ocr")
 async def proxy_unlimited_ocr(request: Request):
     """Proxy request to the optional Unlimited-OCR-2 adapter service."""
-    try:
-        ocr_request, raw_image = await parse_ocr_input(request)
-        base64_size = validate_proxy_input_size(raw_image)
-        logger.info("Received Unlimited-OCR-2 request. Base64 input size: %s bytes", base64_size)
-        return await run_unlimited_ocr_request(ocr_request, raw_image)
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception("Unlimited-OCR-2 Proxy Error")
-        raise HTTPException(status_code=500, detail=str(e))
+    return await _proxy_document(request, run_unlimited_ocr_request)
 
 
 @app.post("/api/ovisocr3")
 @app.post("/api/ovisocr2", include_in_schema=False)
 async def proxy_ovisocr2(request: Request):
     """Proxy request to the optional OvisOCR3 vLLM adapter service."""
-    try:
-        ocr_request, raw_image = await parse_ocr_input(request)
-        base64_size = validate_proxy_input_size(raw_image)
-        logger.info("Received OvisOCR3 request. Base64 input size: %s bytes", base64_size)
-        return await run_ovisocr2_request(ocr_request, raw_image)
-    except HTTPException:
-        raise
-    except Exception as error:
-        logger.exception("OvisOCR3 Proxy Error")
-        raise HTTPException(status_code=500, detail=str(error))
+    return await _proxy_document(request, run_ovisocr2_request)
 
 
 @app.post("/api/hpd-parsing")
 async def proxy_hpd_parsing(request: Request):
     """Proxy a document to the optional official HPD-Parsing runtime."""
-    try:
-        ocr_request, raw_image = await parse_ocr_input(request)
-        base64_size = validate_proxy_input_size(raw_image)
-        logger.info("Received HPD-Parsing request. Base64 input size: %s bytes", base64_size)
-        return await run_hpd_parsing_request(ocr_request, raw_image)
-    except HTTPException:
-        raise
-    except Exception as error:
-        logger.exception("HPD-Parsing Proxy Error")
-        raise HTTPException(status_code=500, detail=str(error))
+    return await _proxy_document(request, run_hpd_parsing_request)
 
 
 @app.post("/api/navidc-ocr")
 async def proxy_navidc_ocr(request: Request):
     """Proxy a document to the optional NaviDC-OCR runtime."""
-    try:
-        ocr_request, raw_image = await parse_ocr_input(request)
-        base64_size = validate_proxy_input_size(raw_image)
-        logger.info("Received NaviDC-OCR request. Base64 input size: %s bytes", base64_size)
-        return await run_navidc_ocr_request(ocr_request, raw_image)
-    except HTTPException:
-        raise
-    except Exception as error:
-        logger.exception("NaviDC-OCR Proxy Error")
-        raise HTTPException(status_code=500, detail=str(error))
+    return await _proxy_document(request, run_navidc_ocr_request)
 
 
 @app.post("/api/unlimited-ocr/stream")
@@ -4561,7 +4625,7 @@ async def proxy_unlimited_ocr_stream(request: Request):
         raise
     except Exception as e:
         logger.exception("Unlimited-OCR-2 Stream Proxy Error")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(500, "Document recognition failed") from e
 
 
 if __name__ == "__main__":

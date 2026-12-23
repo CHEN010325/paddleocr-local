@@ -1,0 +1,23 @@
+# Optional overlay for docker-compose.cpu.yml. Reuse only the isolated converter.
+services:
+  office:
+    extends:
+      file: docker-compose.yml
+      service: pandocr-office-converter
+    container_name: !reset null
+    # Let Compose scope the local image to the CPU project too.
+    image: !reset null
+    pull_policy: !reset null
+  web:
+    environment:
+      PANDOCR_OFFICE_CONVERTER_URL: http://office:8080/convert
+    depends_on:
+      office:
+        condition: service_healthy
+    networks:
+      - default
+      - pandocr-document-network
+
+networks:
+  pandocr-document-network:
+    internal: true

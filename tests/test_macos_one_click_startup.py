@@ -46,8 +46,8 @@ class MacosOneClickStartupTests(unittest.TestCase):
                     text=True,
                     timeout=5,
                 )
-        except (OSError, subprocess.SubprocessError):
-            raise unittest.SkipTest("A compatible Bash runtime is not available")
+        except (OSError, subprocess.SubprocessError) as error:
+            raise unittest.SkipTest("A compatible Bash runtime is not available") from error
         if probe.returncode != 0:
             raise unittest.SkipTest("A compatible Bash runtime is not available")
 
@@ -69,16 +69,19 @@ class MacosOneClickStartupTests(unittest.TestCase):
             (scripts / "macos-one-click.sh").write_bytes(
                 launcher.split("trap fail_with_logs ERR", 1)[0].encode("utf-8")
             )
-            (scripts / "macos-python.sh").write_bytes(
-                (ROOT / "scripts/macos-python.sh").read_text().encode("utf-8")
-            )
+            for dependency in ("macos-python.sh", "macos-web.sh"):
+                (scripts / dependency).write_bytes(
+                    (ROOT / "scripts" / dependency).read_text().encode("utf-8")
+                )
             if existing_directories:
                 for name in ("logs", "run"):
                     (root / name).mkdir()
                     (root / name / "keep").write_text("existing data")
                 (root / "logs/macos-controller.log").write_text("previous log")
 
-            runtime_python = root / venv / "bin/python"
+            # The controller imports server and the export stack. The model
+            # venv only needs its own libraries and must survive a switch.
+            runtime_python = root / "web runtime" / "bin/python"
             runtime_python.parent.mkdir(parents=True)
             runtime_python.write_bytes(r"""#!/usr/bin/env bash
 [[ -f "$3" && ! -s "$3" ]] || exit 1
@@ -88,6 +91,7 @@ if [[ "$TEST_CONTROLLER_STATE" == dead ]]; then
   printf 'No module named uvicorn\n' >> "$3"
 fi
 printf '%s\n' "$0" > run/controller-python
+printf '%s\n' "$PANDOCR_ACTIVE_MODEL_ON_START" "${!TEST_VENV_KEY}" > run/controller-model
 printf '999999\n'
 """.encode("utf-8"))
             runtime_python.chmod(0o755)
@@ -115,10 +119,13 @@ curl() {
   local header=0 url=0
   local argument
   for argument in "$@"; do
-    [[ "$argument" != "X-Pandocr-Controller-Token:$PANDOCR_MODEL_CONTROLLER_TOKEN" ]] || header=1
+    [[ "$argument" != *"$PANDOCR_MODEL_CONTROLLER_TOKEN"* ]] || return 3
+    [[ "$argument" != "@-" ]] || header=1
     [[ "$argument" != "http://127.0.0.1:8001/health" ]] || url=1
   done
   [[ "$header" == 1 && "$url" == 1 ]] || return 2
+  read -r argument
+  [[ "$argument" == "X-Pandocr-Controller-Token: $PANDOCR_MODEL_CONTROLLER_TOKEN" ]] || return 4
   printf 'health-request\n' >> run/startup-events
   HEALTH_ATTEMPTS=$((HEALTH_ATTEMPTS + 1))
   case "$TEST_HEALTH" in
@@ -140,8 +147,10 @@ start_services
                 env={
                     **self.shell_environment,
                     "PANDOCR_MODEL_CONTROLLER_TOKEN": token,
+                    "PANDOCR_WEB_PYTHON": runtime_python.relative_to(root).as_posix(),
                     "PYTHON_BIN": bootstrap_python.relative_to(root).as_posix(),
                     "TEST_MODEL": model,
+                    "TEST_VENV_KEY": next(key for name, key, _ in MODEL_VENVS if name == model),
                     "TEST_HEALTH": health,
                     "TEST_CONTROLLER_STATE": controller_state,
                     **(overrides or {}),
@@ -180,6 +189,10 @@ start_services
                 runtime_python.resolve(),
             )
             self.assertEqual(
+                (root / "run/controller-model").read_text().splitlines(),
+                ["ovisocr2" if model == "ovisocr3" else model, venv],
+            )
+            self.assertEqual(
                 (root / "logs/macos-controller.log").read_text(),
                 "controller-launched\n"
                 + ("No module named uvicorn\n" if controller_state == "dead" else ""),
@@ -196,7 +209,7 @@ start_services
     def test_startup_preserves_existing_directories(self):
         self.check_startup(existing_directories=True, bootstrap_usable=True)
 
-    def test_controller_uses_selected_model_runtime(self):
+    def test_controller_receives_selected_model_runtime(self):
         for model, _, venv in MODEL_VENVS:
             with self.subTest(model=model):
                 self.check_startup(model=model, venv=venv)

@@ -4,11 +4,16 @@
 
 ## 发布前
 
-本轮问题验收见 [Issue 验证记录](docs/issue-validation.md)。CPU 新环境验收命令：
+核对[代码与适配审查报告](docs/project-review-2026-12-23.md)和 [Issue 验证记录](docs/issue-validation.md)。在干净的 CPU 环境中用与 CI 相同的 Office 叠加配置验收。只测图片与 PDF 时可省略第二个 Compose 文件和 `--office`。
 
 ```sh
-docker compose -f docker-compose.cpu.yml up -d --build --wait --wait-timeout 1200
-python scripts/smoke-cpu.py
+python -m pip install -r requirements.txt -r requirements-ovisocr3-render.txt
+python -m playwright install --only-shell chromium
+npm ci --ignore-scripts
+docker compose -f docker-compose.cpu.yml -f docker-compose.cpu-office.yml up -d --build --wait --wait-timeout 1200
+python scripts/smoke-cpu.py --office
+python -m scripts.ocr_smoke --model pp-ocrv6
+python scripts/smoke-ui.py --accessibility
 ```
 
 必须确认 CPU smoke 和三平台 CI 实际通过后再发布。仅添加工作流不等于已经验证对应平台。
@@ -20,6 +25,7 @@ python scripts/smoke-cpu.py
 
 ```bash
 make check
+PYTHON_BIN=python bash scripts/check-coverage.sh
 runtime_env="$(bash ./scripts/prepare-runtime-env.sh env.docker)"
 unset PANDOCR_MODEL_CONTROLLER_TOKEN
 docker compose --env-file env.docker --env-file "$runtime_env" --profile "*" config --quiet

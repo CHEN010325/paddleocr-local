@@ -40,27 +40,25 @@ jobs:
       - name: Install frontend test dependencies
         run: npm ci
 
-      - name: Audit locked dependencies
-        if: runner.os == 'Linux'
-        run: |
-          npm run audit:dependencies
-          npm audit signatures
-          python -m pip_audit --strict -r requirements-dev.txt
-          python -m pip_audit --strict -r requirements-macos.txt
-          python -m pip_audit --strict -r requirements-macos-mlx.txt
-          python -m pip_audit --strict -r requirements-macos-unlimited-ocr.txt
-          python -m pip_audit --strict -r requirements-macos-ovisocr2.txt
-          python -m pip_audit --strict -r requirements-macos-hpd-parsing.txt
-
       - name: Run local quality gate
         run: PYTHON_BIN=python bash scripts/check-local.sh
 
       - name: Check test coverage
         run: PYTHON_BIN=python bash scripts/check-coverage.sh
 
-  cpu-smoke:
+      - name: Audit frontend packages and signatures
+        if: runner.os == 'Linux' && !cancelled()
+        run: |
+          npm run audit:dependencies
+          npm audit signatures
+
+  python-audit:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ["3.12", "3.13"]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -68,15 +66,51 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: "3.12"
+      - name: Install audit tools
+        run: python -m pip install pip-audit==2.10.1 uv==0.14.0
+      - name: Audit resolved target environments
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          profiles=(mac-paddle mac-mlx mac-ovis mac-hpd mac-unlimited)
+          if [[ "$TARGET" == "3.12" ]]; then profiles+=(dev cpu); fi
+          status=0
+          for profile in "${profiles[@]}"; do
+            bash scripts/audit-dependencies.sh "$profile" "$TARGET" || status=1
+          done
+          exit "$status"
+
+  cpu-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      COMPOSE_FILE: docker-compose.cpu.yml:docker-compose.cpu-office.yml
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "22"
       - name: Install smoke client
-        run: python -m pip install -r requirements.txt
-      - name: Start clean CPU deployment
-        run: docker compose -f docker-compose.cpu.yml up -d --build --wait --wait-timeout 1200
-      - name: Recognize generated image and two-page PDF
-        run: python scripts/smoke-cpu.py
+        run: |
+          npm ci --ignore-scripts
+          python -m pip install -r requirements.txt -r requirements-ovisocr3-render.txt
+          python -m playwright install --with-deps --only-shell chromium
+      - name: Start clean CPU deployment with isolated Office converter
+        run: docker compose up -d --build --wait --wait-timeout 1200
+      - name: Recognize generated images, PDFs, concurrent DOCX and multilingual samples
+        run: |
+          python scripts/smoke-cpu.py --office
+          python -m scripts.ocr_smoke --model pp-ocrv6
+      - name: Check desktop and mobile controls and accessibility in Chromium
+        run: python scripts/smoke-ui.py --accessibility
       - name: Deployment logs
         if: always()
-        run: docker compose -f docker-compose.cpu.yml logs --tail 100
+        run: docker compose logs --tail 100
       - name: Stop smoke deployment
         if: always()
-        run: docker compose -f docker-compose.cpu.yml down
+        run: docker compose down

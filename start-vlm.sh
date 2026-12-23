@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-GPU_ID="${PANDOCR_GPU_DEVICE_ID:-0}"
+# Compose and the controller already expose just the selected GPU.
+GPU_ID="${PANDOCR_GPU_DEVICE_ID:-}"
 MODEL_NAME="${PADDLEOCR_VL_MODEL_NAME:-PaddleOCR-VL-1.8-0.9B}"
 MIN_TOTAL_MIB="${PANDOCR_VLLM_MIN_TOTAL_MIB:-11264}"
 MIN_REQUIRED_MIB="${PANDOCR_VLLM_MIN_REQUIRED_MIB:-6656}"
@@ -14,7 +15,7 @@ MAX_RATIO="${PANDOCR_VLLM_MAX_RATIO:-0.88}"
 PREFERRED_MIB="${PANDOCR_VLLM_PREFERRED_MIB:-8704}"
 CONFIG_PATH="/tmp/vllm_backend_config.yaml"
 
-gpu_memory="$(nvidia-smi --id="$GPU_ID" --query-gpu=memory.total,memory.free --format=csv,noheader,nounits | head -n 1)"
+gpu_memory="$(nvidia-smi ${GPU_ID:+--id="$GPU_ID"} --query-gpu=memory.total,memory.free --format=csv,noheader,nounits | sed -n '1p')"
 
 ratio="$(python3 - "$gpu_memory" "$MIN_TOTAL_MIB" "$MIN_REQUIRED_MIB" "$RESERVE_MIB" "$MAX_RATIO" "$PREFERRED_MIB" <<'PY'
 import math
@@ -71,7 +72,7 @@ EOF
 
 export VLLM_GPU_MEMORY_UTILIZATION="$ratio"
 
-echo "Detected GPU $GPU_ID memory: $gpu_memory MiB; using vLLM gpu-memory-utilization=$ratio"
+echo "Detected GPU ${GPU_ID:-0} memory: $gpu_memory MiB; using vLLM gpu-memory-utilization=$ratio"
 
 exec paddleocr genai_server \
   --model_name "$MODEL_NAME" \

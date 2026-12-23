@@ -108,3 +108,17 @@ def test_inference_can_limit_optional_generation_without_lowering_main_document_
     with patch.object(adapter,'dynamic_infer',return_value='[]') as infer:
         adapter.infer_task(object(),[],'prompt',max_tokens=2048)
     assert infer.call_args.kwargs['max_tokens']==2048
+
+
+def test_tiny_chart_does_not_trigger_empty_crop_inference_or_lose_body():
+    from ovisocr3_document import document_supplement, parse_document_page
+    raw = json.dumps([
+        {'category': 'text', 'bbox': [0, 0, 999, 120], 'content': 'Source text'},
+        {'category': 'chart', 'bbox': [100, 150, 101, 400], 'content': '<caption>Tiny</caption>'},
+    ])
+    outputs = iter([raw])
+    with Image.new('RGB', (64, 64)) as image:
+        _, extras, blocks = parse_document_page(image, lambda *_: next(outputs))
+    assert [b['block_content'] for b in blocks] == ['Source text']
+    assert extras['charts'] == []
+    assert document_supplement(None) == ''

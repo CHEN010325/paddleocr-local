@@ -8,18 +8,17 @@ from PIL import Image
 from fastapi import HTTPException
 
 import ovisocr3_reference as reference
+from ocr_pages import page_count, render_pages
+from ovisocr3_config import ovis_env
 from ovisocr3_tasks import task_prompt, decode_result, caption_markdown, document_content, page_hash, VISUAL_CATEGORIES
 
 
 class PDFPages:
     """Bounded full-document protocol: render/validate one original page at a time."""
     def __init__(self, data, records, task, *, dpi, max_pages):
-        import fitz
         self.data, self.records, self.dpi = data, records, dpi
-        with fitz.open(stream=data, filetype='pdf') as doc:
-            self.count = len(doc)
-        if not 1 <= self.count <= max_pages:
-            raise HTTPException(422, f'Document enhancement supports 1–{max_pages} pages')
+        self.max_pixels = max(1, int(ovis_env("MAX_RENDER_PIXELS", "60000000")))
+        self.count = page_count(data, max_pages, limit_status=422)
         if not isinstance(records, list) or len(records) != self.count:
             raise HTTPException(422, 'pageResults must cover the complete original document')
         for index, record in enumerate(records):
@@ -31,17 +30,15 @@ class PDFPages:
         return self.count
 
     def __iter__(self):
-        import fitz
-        with fitz.open(stream=self.data, filetype='pdf') as doc:
-            for index in range(len(doc)):
-                pix = doc[index].get_pixmap(matrix=fitz.Matrix(self.dpi / 72, self.dpi / 72), alpha=False)
-                image = Image.frombytes('RGB', (pix.width, pix.height), pix.samples)
-                try:
-                    if self.records[index].get('sourceHash') != page_hash(image):
-                        raise HTTPException(422, 'Cached page results do not match original source pixels')
-                    yield image
-                finally:
-                    image.close()
+        for index in range(self.count):
+            image, = render_pages(self.data, dpi=self.dpi, max_pages=self.count, max_pixels=self.max_pixels,
+                                  start=index, limit=1)
+            try:
+                if self.records[index].get('sourceHash') != page_hash(image):
+                    raise HTTPException(422, 'Cached page results do not match original source pixels')
+                yield image
+            finally:
+                image.close()
 
 
 def enhance_document(images, raw_outputs, stage1_task, infer, renderer=None):

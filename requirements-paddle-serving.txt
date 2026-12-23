@@ -1,0 +1,9 @@
+# Apply after the Paddle CPU package index, whose wheels can leave old
+# transitive dependencies installed even when pip check succeeds.
+paddlex[ocr,serving]==3.8.0
+Pillow==13.0.0
+anyio==4.16.0
+certifi==2026.11.20
+protobuf==7.37.1
+setuptools==84.2.1
+sentencepiece==0.2.2

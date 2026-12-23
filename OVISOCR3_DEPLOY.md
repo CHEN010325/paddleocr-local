@@ -39,7 +39,9 @@ Known second-generation repo/revision defaults are upgraded on load, without rew
 
 Modern NVIDIA hardware uses `pandocr-ovisocr3:latest`. Volta uses the distinct
 `pandocr-ovisocr3-transformers-cu126:latest` image, built with
-`Dockerfile.ovisocr3-transformers` (PyTorch 2.7.0 CUDA 12.6, Transformers 5.14.1, FP16/SDPA).
+`Dockerfile.ovisocr3-transformers` (PyTorch 2.14.0 CUDA 12.6, Transformers 5.27.1, FP16/SDPA).
+The [December review](docs/project-review-2026-12-23.md) covers native Windows inference.
+The earlier [Docker run](docs/ovisocr3-validation.md) used the previous dependency set.
 The Windows launcher selects this compatible profile automatically; pixel budget is
 1,048,576 and idle CUDA caches are released between calls. Default caches use `model_cache_ovisocr3/`,
 `model_cache_ovisocr3_vllm/`, or `model_cache_ovisocr3_macos/`.

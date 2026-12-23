@@ -10,6 +10,12 @@ HPD-Parsing, NaviDC-OCR, SGLang, vLLM, PyTorch, Hugging Face, LibreOffice and th
 transitive dependencies. Their own licenses and model terms continue to apply;
 this project's Apache-2.0 license does not relicense them or downloaded model
 weights.
+
+The development checks also use Ruff (MIT), HTTPX2 (BSD-3-Clause) for
+Starlette's test client, Playwright (Apache-2.0) for browser tests and
+axe-core (MPL-2.0) for accessibility checks. The
+Chromium binary installed for those tests has its own third-party notices.
+
 # OvisOCR3 task assets and document renderer
 
 The eighteen prompts, `ovisocr3_reference.py` and local MathJax bundle are sourced

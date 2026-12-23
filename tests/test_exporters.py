@@ -169,7 +169,13 @@ def test_plain_markdown_text_preserves_currency_and_escaped_dollars():
     assert plain_markdown_text(r"Literal \$x then $y$") == "Literal $x then y"
 
 
-def test_bare_equation_and_align_environments_are_exported_as_math():
+@pytest.fixture
+def image_formulas(monkeypatch):
+    # The Web image defaults to editable OMML. These cases test raster mode.
+    monkeypatch.setenv("PANDOCR_DOCX_FORMULA_MODE", "image")
+
+
+def test_bare_equation_and_align_environments_are_exported_as_math(image_formulas):
     markdown = r"""Bare equation: \begin{equation}x^2 + y^2\tag{1}\end{equation}
 
 \begin{align}a&=b\\c&=d\tag{2}\end{align}
@@ -188,7 +194,7 @@ def test_bare_equation_and_align_environments_are_exported_as_math():
     assert "(2)" in paragraph_text
 
 
-def test_legacy_arrayll_shorthand_is_detected_without_math_delimiters():
+def test_legacy_arrayll_shorthand_is_detected_without_math_delimiters(image_formulas):
     markdown = r"""Equation: (r,a)=\\arrayll R(q,r,a) \\& iteration=0 \\\\ R(q,d_k^1,r,a) \\& otherwise \\array (5)
 """
     document = Document(io.BytesIO(build_docx(sample_task(markdown=markdown))))
@@ -205,7 +211,7 @@ def test_legacy_arrayll_shorthand_is_detected_without_math_delimiters():
     assert "(5)" in "\n".join(paragraph.text for paragraph in document.paragraphs)
 
 
-def test_legacy_arrayll_double_escaping_keeps_rows_and_subscripts_aligned():
+def test_legacy_arrayll_double_escaping_keeps_rows_and_subscripts_aligned(image_formulas):
     # Some JSON/Markdown layers double every backslash and escape alignment
     # ampersands.  The renderer must restore the two-column array instead of
     # drawing a literal ``\\``/``&`` string or losing the subscript.
@@ -291,7 +297,7 @@ print('offline')
     assert any(paragraph.style.name == "List Number" for paragraph in document.paragraphs)
 
 
-def test_docx_export_resolves_paddleocr_vl_html_images_and_tag_star_formulas():
+def test_docx_export_resolves_paddleocr_vl_html_images_and_tag_star_formulas(image_formulas):
     image = io.BytesIO()
     Image.new("RGB", (160, 90), "navy").save(image, format="JPEG")
     encoded = base64.b64encode(image.getvalue()).decode()
@@ -585,7 +591,7 @@ def test_latex_delimiters_are_removed_without_leaking_backslashes():
     assert "R(q,r,a)" in text
 
 
-def test_docx_formulas_are_rasterized_with_array_layout_when_renderer_is_available():
+def test_docx_formulas_are_rasterized_with_array_layout_when_renderer_is_available(image_formulas):
     math_to_image, _ = _load_formula_rasterizer()
     if math_to_image is None:
         pytest.skip("optional formula rasterizer is not installed in this test environment")
@@ -613,12 +619,28 @@ $$ (r,\hat{a})=\left\{\begin{array}{ll}LLM.generate(q)&\text{if iteration}=0\\LL
     assert "LaTeX formula:" in xml
 
 
+@pytest.mark.parametrize("formula", [
+    r"\sum_{i=1}^{n} w_i x_i",
+    r"\frac{1}{\sqrt{2\pi}}\exp\left(-\frac{x^2}{2}\right)",
+    r"\int_{0}^{\infty}e^{-t}\,dt=1",
+    r"\hat{y}_{t+1} = \alpha x_t + (1-\alpha)y_t",
+    r"P(A\mid B)=\frac{P(B\mid A)P(A)}{P(B)}",
+    r"\nabla_{\theta}\mathcal{L}=\mathbf{0}",
+])
+def test_formula_rendering_on_portable_samples(formula):
+    # The private task below is optional. These public examples run in CI.
+    png = _formula_image(formula, display=True)
+    assert png and png.startswith(b"\x89PNG\r\n\x1a\n")
+    with Image.open(io.BytesIO(png)) as rendered:
+        assert rendered.width > 8 and rendered.height > 8
+        assert rendered.convert("RGBA").getchannel("A").getbbox() is not None
+
+
 def test_formula_image_renderer_handles_all_real_task_formulas():
     math_to_image, _ = _load_formula_rasterizer()
     if math_to_image is None:
         pytest.skip("optional formula rasterizer is not installed in this test environment")
     import json
-    import zipfile
 
     task_path = Path("data/tasks/mtmcje66-jzihwb/result.json")
     if not task_path.exists():
@@ -669,7 +691,7 @@ def test_docx_formulas_are_native_omml_and_handle_ocr_escaping():
     assert "text" not in xml
 
 
-def test_docx_display_formula_is_rasterized_and_algorithm_lines_are_math():
+def test_docx_display_formula_is_rasterized_and_algorithm_lines_are_math(image_formulas):
     markdown = r"""# Formula smoke
 
 $$L = -\frac{1}{N} \sum_{i=1}^{N} [y_i \log(p_i)]$$
@@ -696,3 +718,47 @@ def test_docx_native_formula_mode_writes_editable_omml(monkeypatch):
     xml = document._element.xml
     assert "oMath" in xml
     assert "LaTeX formula:" not in xml
+
+
+def test_native_radicals_preserve_degree_and_fraction_denominator(monkeypatch):
+    monkeypatch.setenv("PANDOCR_DOCX_FORMULA_MODE", "native")
+    md = r"$$\frac{1}{\sqrt{2\pi}}\exp\left(-\frac{x^2}{2}\right)+\sqrt[3]{x}\tag{2}$$"
+    doc = Document(io.BytesIO(build_docx(sample_task(markdown=md))))
+    root = doc._element
+    assert len(root.xpath(".//m:f")) == 2
+    assert root.xpath(".//m:den//m:rad/m:radPr/m:degHide/@m:val") == ["1"]
+    assert len(root.xpath(".//m:den//m:rad/m:deg")) == 1
+    assert root.xpath(".//m:den//m:rad/m:e//m:t/text()") == ["2", "π"]
+    assert root.xpath(".//m:rad/m:deg//m:t/text()") == ["3"]
+    assert "(2)" in root.xml
+
+
+@pytest.mark.parametrize("formula", [
+    r"\begin{array}{ll}u&=v\\w&=z\end{array}",
+    r"\begin{align}u&=v\\w&=z\end{align}",
+])
+def test_native_aligned_equalities_keep_both_sides_together(formula, monkeypatch):
+    monkeypatch.setenv("PANDOCR_DOCX_FORMULA_MODE", "native")
+    doc = Document(io.BytesIO(build_docx(sample_task(markdown="$$" + formula + "$$"))))
+    rows = doc._element.xpath(".//m:eqArr/m:e")
+    ns = {"m": "http://schemas.openxmlformats.org/officeDocument/2006/math"}
+    expected = ["u=v(1)", "w=z(2)"] if "{align}" in formula else ["u=v", "w=z"]
+    assert ["".join(row.itertext()).strip() for row in rows] == expected
+    assert all(len(row.findall(".//m:aln", ns)) == 1 for row in rows)
+
+
+def test_native_matrix_columns_and_piecewise_conditions_remain_separate(monkeypatch):
+    monkeypatch.setenv("PANDOCR_DOCX_FORMULA_MODE", "native")
+    md = r"$$\begin{matrix}a&b\\c&d\end{matrix}+\begin{array}{ll}x&x>0\\y&x=0\end{array}$$"
+    doc = Document(io.BytesIO(build_docx(sample_task(markdown=md))))
+    assert len(doc._element.xpath(".//m:m/m:mr/m:e")) == 8
+    assert not doc._element.xpath(".//m:eqArr")
+
+
+def test_native_accents_attach_to_the_base_without_changing_named_limits(monkeypatch):
+    monkeypatch.setenv("PANDOCR_DOCX_FORMULA_MODE", "native")
+    md = r"$$\hat{y}_{t+1} + \tilde{x} + \dot{r} + \ddot{a} + \overset{N}{s}$$"
+    root = Document(io.BytesIO(build_docx(sample_task(markdown=md))))._element
+    assert root.xpath(".//m:acc/m:accPr/m:chr/@m:val") == ["\u0302", "\u0303", "\u0307", "\u0308"]
+    assert root.xpath(".//m:acc/m:e//m:t/text()") == ["y", "x", "r", "a"]
+    assert root.xpath(".//m:limUpp/m:lim//m:t/text()") == ["N"]

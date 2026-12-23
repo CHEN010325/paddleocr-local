@@ -5,10 +5,10 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>PaddleOCR Local - 本地 OCR 解析工作台</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232f6df6'/%3E%3Ctext x='32' y='42' text-anchor='middle' font-family='Arial,sans-serif' font-size='34' font-weight='700' fill='white'%3EP%3C/text%3E%3C/svg%3E">
-    <link rel="stylesheet" href="/static/style.css?v=43">
+    <link rel="stylesheet" href="/static/style.css?v=44">
     <script src="/static/vendor/pdf-lib/pdf-lib.min.js"></script>
     <script src="/static/vendor/marked/marked.min.js"></script>
-    <script src="/static/vendor/dompurify/purify.min.js"></script>
+    <script src="/static/vendor/dompurify/purify.min.js?v=3.5.2"></script>
     <link rel="stylesheet" href="/static/vendor/katex/katex.min.css">
     <script defer src="/static/vendor/katex/katex.min.js"></script>
     <script defer src="/static/vendor/katex/contrib/auto-render.min.js"></script>
@@ -20,27 +20,27 @@
     <div class="app-shell">
         <header class="topbar">
             <div class="brand">
-                <button class="icon-button" id="sidebar-toggle" title="切换侧边栏">
+                <button class="icon-button" id="sidebar-toggle" title="切换侧边栏" aria-controls="sidebar" aria-expanded="true">
                     <svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
                 </button>
-                <div class="brand-mark">P</div>
+                <div class="brand-mark" aria-hidden="true">P</div>
                 <div>
-                    <div class="brand-name">PaddleOCR Local</div>
+                    <h1 class="brand-name">PaddleOCR Local</h1>
                     <div class="brand-subtitle">本地 PaddleOCR 多模型解析</div>
                 </div>
             </div>
             <div class="topbar-actions">
-                <button class="language-toggle" id="language-toggle" type="button" title="Switch language" aria-label="Switch language">
+                <button class="language-toggle" id="language-toggle" type="button" title="切换到英文" aria-label="中 EN · 切换到英文">
                     <span>中</span>
                     <strong>EN</strong>
                 </button>
-                <label class="model-select-wrap" title="Model">
-                    <span>Model</span>
-                    <select id="model-select" aria-label="Model"></select>
+                <label class="model-select-wrap" title="模型">
+                    <span>模型</span>
+                    <select id="model-select" aria-label="模型"></select>
                 </label>
-                <label class="model-select-wrap unlimited-backend-wrap hidden" id="unlimited-backend-wrap" title="Unlimited-OCR-2 backend">
-                    <span>Backend</span>
-                    <select id="unlimited-backend-select" aria-label="Unlimited-OCR-2 backend">
+                <label class="model-select-wrap unlimited-backend-wrap hidden" id="unlimited-backend-wrap" title="Unlimited-OCR-2 后端">
+                    <span>后端</span>
+                    <select id="unlimited-backend-select" aria-label="Unlimited-OCR-2 后端">
                         <option value="transformers">Transformers</option>
                         <option value="sglang">SGLang</option>
                     </select>
@@ -74,6 +74,7 @@
                         <label><input type="checkbox" id="chart-recognition-switch"> 图表解析</label>
                         <label><input type="checkbox" id="doc-unwarping-switch"> 文档矫正</label>
                         <label><input type="checkbox" id="layout-deform-switch"> 版面几何矫正</label>
+                        <label><input type="checkbox" id="restructure-pages-switch"> 批内跨页表格与标题整理</label>
                         <label><input type="checkbox" id="doc-orientation-switch"> 方向识别</label>
                         <label><input type="checkbox" id="seal-recognition-switch" checked> 印章识别</label>
                         <label><input type="checkbox" id="format-content-switch" checked disabled> 内容格式化</label>
@@ -94,8 +95,8 @@
                 <p id="ovis-document-hint" class="ovis-hint" hidden>自动解析正文、版面、公式、表格和图表，并重建跨页表格。</p>
 
                 <div class="task-tabs">
-                    <button class="task-tab active" data-filter="all">最近上传</button>
-                    <button class="task-tab" data-filter="done">已完成</button>
+                    <button class="task-tab active" data-filter="all" aria-pressed="true">最近上传</button>
+                    <button class="task-tab" data-filter="done" aria-pressed="false">已完成</button>
                 </div>
                 <div class="task-tools">
                     <div class="search-box">
@@ -118,7 +119,7 @@
                         </div>
                         <div class="source-meta" id="source-meta">PDF、图片、Office 文档</div>
                     </div>
-                    <div class="source-viewer" id="source-viewer">
+                    <div class="source-viewer" id="source-viewer" role="region" tabindex="0" aria-labelledby="source-title">
                         <div class="drop-zone" id="drop-zone">
                             <svg viewBox="0 0 24 24"><path d="M12 3v12M7 8l5-5 5 5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>
                             <h3>拖拽文件到这里</h3>
@@ -184,15 +185,15 @@
                             </div>
                         </div>
                         <div class="view-tabs">
-                            <button class="view-tab active" data-view="markdown">文档解析</button>
-                            <button class="view-tab" data-view="json">JSON</button>
+                            <button class="view-tab active" data-view="markdown" aria-pressed="true" aria-controls="markdown-view">文档解析</button>
+                            <button class="view-tab" data-view="json" aria-pressed="false" aria-controls="json-view">JSON</button>
                         </div>
                     </div>
                     <div class="result-viewer">
-                        <div class="markdown-preview" id="markdown-view">
+                        <div class="markdown-preview" id="markdown-view" role="region" tabindex="0" aria-labelledby="result-title">
                             <div class="empty-result">选择左侧任务，或上传一个新文件开始解析。</div>
                         </div>
-                        <div class="json-preview hidden" id="json-view"></div>
+                        <div class="json-preview hidden" id="json-view" role="region" tabindex="0" aria-labelledby="result-title"></div>
                     </div>
                 </section>
             </main>
@@ -202,20 +203,22 @@
     </div>
 
     <template id="task-item-template">
-        <div class="task-item" role="button" tabindex="0">
-            <span class="task-icon"></span>
-            <span class="task-main">
-                <span class="task-name"></span>
-                <span class="task-meta"></span>
-            </span>
-            <span class="task-state"></span>
+        <div class="task-item">
+            <button class="task-open" type="button">
+                <span class="task-icon" aria-hidden="true"></span>
+                <span class="task-main">
+                    <span class="task-name"></span>
+                    <span class="task-meta"></span>
+                </span>
+                <span class="task-state"></span>
+            </button>
             <button class="task-delete" type="button" title="删除任务" aria-label="删除任务">
                 <svg viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v5M14 11v5"/></svg>
             </button>
         </div>
     </template>
 
-    <script charset="UTF-8" src="/static/i18n.js?v=6"></script>
-    <script type="module" src="/static/bootstrap.mjs?v=10"></script>
+    <script charset="UTF-8" src="/static/i18n.js?v=7"></script>
+    <script type="module" src="/static/bootstrap.mjs?v=11"></script>
 </body>
 </html>

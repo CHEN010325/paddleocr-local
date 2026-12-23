@@ -395,6 +395,23 @@ class SourceOrderTests(unittest.TestCase):
             self.assertIn(f'x={number}', block['block_content'])
             self.assertIn(f'\\tag{{{number}}}', block['block_content'])
 
+    def test_repeated_equation_numbers_in_distinct_columns_keep_both_expressions(self):
+        pdf = document([(50, 60, 'Left source body has enough native prose for reliable projection.'),
+                        (330, 100, 'Right source body precedes its own numbered equation.'),
+                        (330, 150, 'y = 2'), (550, 150, '(1)'),
+                        (50, 300, 'x = 1'), (270, 300, '(1)')])
+        data = result([
+            {'block_label': 'display_formula', 'block_bbox': [540, 170, 950, 205],
+             'block_content': r'$$y=2 \tag{1}$$'},
+            {'block_label': 'display_formula', 'block_bbox': [80, 360, 480, 390],
+             'block_content': r'$$x=1 \tag{1}$$'}])
+        project_native_pdf_pages(data, pdf, [])
+        blocks = data['ocrResults'][0].get('sourceOrderBlocks', [])
+        formulas = [block for block in blocks if block['block_label'] == 'display_formula']
+        self.assertEqual([block['sourceModelIndex'] for block in formulas], [1, 0])
+        self.assertEqual([block['sourceEquationNumber'] for block in formulas], [1, 1])
+        self.assertEqual([block['block_content'] for block in formulas], [r'$$x=1 \tag{1}$$', r'$$y=2 \tag{1}$$'])
+
     def test_existing_equation_tag_is_preserved_once(self):
         pdf = document([(50, 60, 'This reliable native source paragraph introduces a numbered equation.'),
                         (50, 120, 'x = 1'), (270, 120, '(1)'),
@@ -442,6 +459,93 @@ class SourceOrderTests(unittest.TestCase):
             project_native_pdf_pages(data, pdf, [])
             self.assertEqual(data['ocrResults'][0].pop('sourceOrderDiagnostic')['method'], 'model-preserved')
             self.assertEqual(data, before)
+
+
+def _native_prose():
+    return document([
+        (50, 70, 'The native text includes a complete paragraph and describes the following source diagram.'),
+        (50, 100, 'This second sentence provides additional evidence to support the original reading order.'),
+    ])
+
+
+def test_mixed_invalid_page_references_cannot_drop_or_break_valid_pages():
+    data = result()
+    pages = data['ocrResults']
+    pages[0]['markdown'] = 'old first page'
+    pages.extend([
+        {'pageIndex': 'invalid', 'markdown': 'unbound text'},
+        {'sourcePage': None, 'pageIndex': 42, 'markdown': {'text': 'extra text'}},
+    ])
+    project_native_pdf_pages(data, _native_prose(), [])
+    assert data['sourceOrder']['pageIndices'] == [0]
+    assert data['markdown'].endswith('unbound text\n\nextra text')
+    assert pages[0]['originalMarkdown'] == 'old first page'
+    assert pages[0]['markdown']['text'].startswith('The native text')
+    # A subsequent projection may lose the anchors. Restore the model text.
+    pages[0]['markdown'] = 'projected first page'
+    project_native_pdf_pages(data, document([]), [])
+    assert data['markdown'] == 'old first page\n\nunbound text\n\nextra text'
+    assert 'sourceOrder' not in pages[0]
+    assert project_native_pdf_pages({}, b'', []) == {}
+
+
+def test_untrusted_model_geometry_and_content_preserve_source_markdown():
+    from ovisocr3_pdf_order import _bind_columns
+    pdf = _native_prose()
+    with fitz.open(stream=pdf, filetype='pdf') as doc:
+        page = doc[0]
+        left, right = fitz.Rect(20, 10, 200, 50), fitz.Rect(350, 20, 560, 70)
+        a, b = {'block_bbox': [20, 0, 350, 170]}, {'block_bbox': [590, 0, 950, 170]}
+        assert _bind_columns([b, a], [left, right], page) == [a, b]
+        assert _bind_columns([b], [left], page) is None
+        assert _bind_columns([a, a], [left, right], page) is None
+        assert _bind_columns([a, a, b], [left, right, right], page) is None
+        for box in (None, [1, 2], [0, None, 20, 20], [2, 0, 1, 4], [float('nan'), 0, 400, 100]):
+            assert _bind_columns([{'block_bbox': box}], [left], page) is None
+        assert not _visuals_bound([{'block_label': 'image', 'block_bbox': [0, None, 20, 20]}], [], page)
+    for label in ('formula', 'image', 'text', 'table'):
+        data = result([{'block_label': label, 'block_content': None}])
+        project_native_pdf_pages(data, pdf, [])
+        assert data['markdown'] == 'OCR duplicated prose'
+        assert data['ocrResults'][0]['sourceOrderDiagnostic']['method'] == 'model-preserved'
+
+
+def test_unicode_anchors_preserve_offsets_when_lowercase_expands():
+    from ovisocr3_pdf_order import _preserve_semantics
+    native = [{'block_label': 'text', 'block_bbox': [0, 0, 100, 100],
+               'block_content': 'Preface İSTANBUL closing'}]
+    model = [{'block_label': 'title', 'block_content': 'İSTANBUL'}]
+    parts, reason = _preserve_semantics(native, model)
+    assert reason is None
+    assert [b['block_content'] for b in parts] == ['Preface', 'İSTANBUL', 'closing']
+    native[0]['block_content'] = 'İSTANBUL'
+    assert _preserve_semantics(native, model)[1] is None
+
+
+def test_uncertain_text_anchors_fail_closed_without_unbounded_fuzzy_alignment(monkeypatch):
+    import ovisocr3_pdf_order as order
+    text = 'The quick brown fox crossed the river with a small duck on its back.'
+    source = {'block_label': 'text', 'block_content': text, 'block_bbox': [0, 5, 100, 55]}
+    visual = {'block_label': 'image', 'sourceModelIndex': 4, 'block_content': '![native](f.png)'}
+    target = {'block_label': 'title', 'block_content': text.replace('brown', 'browm')}
+    anchored, reason = order._preserve_semantics([visual, source], [target])
+    assert reason is None
+    assert anchored[1]['block_label'] == 'title'
+    assert order._preserve_semantics([source, source], [target])[0] is None
+    assert order._preserve_semantics([source], [{'block_content': '   '}])[0] == [source]
+    assert order._preserve_semantics([source], [{'block_label': 'title', 'block_content': '***'}])[0] is None
+    assert order._preserve_semantics([source], [{'block_label': 'table'}])[0] is None
+    two_links = {'block_label': 'image', 'block_content': '![first](f.png) ![second](g.png)'}
+    assert order._preserve_semantics([dict(visual, sourceModelIndex=0)], [two_links])[0] is None
+    long_text = 'alpha ' * 1500
+    def unexpected(*args, **kwargs):
+        raise AssertionError('Unbounded fuzzy comparison')
+    monkeypatch.setattr(order, 'SequenceMatcher', unexpected)
+    parts, reason = order._preserve_semantics(
+        [dict(source, block_content=long_text)], [dict(target, block_content=long_text + 'suffix')])
+    assert parts is None and 'anchor' in reason
+    assert order._preserve_semantics([dict(source, block_content=long_text)],
+                                     [dict(target, block_content=long_text)])[1] is None
 
 
 if __name__ == '__main__':

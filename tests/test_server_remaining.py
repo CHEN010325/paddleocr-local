@@ -303,6 +303,7 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
         schedule.assert_awaited_once_with("pp-ocrv6")
 
         with (
+            patch.object(self.server, "MODEL_CATALOG_IDS", ["pp-ocrv6", "unlimited-ocr"]),
             patch.object(
                 self.server,
                 "schedule_model_runtime_deploy",
@@ -372,10 +373,10 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["batchMarkdown"], {"b1": "keep"})
 
                 (task_dir / "task.json").write_text("invalid", encoding="utf-8")
-                stored, result = self.server.split_task_for_storage(
-                    {"id": task_id, "_preserveResult": True, "batches": []}
-                )
-                self.assertIsNone(result)
+                with self.assertRaisesRegex(OSError, "invalid task metadata"):
+                    self.server.split_task_for_storage(
+                        {"id": task_id, "_preserveResult": True, "batches": []}
+                    )
 
                 bad_json = root / "bad.json"
                 bad_json.write_text("[]", encoding="utf-8")
@@ -469,6 +470,7 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(task_dir.exists())
 
     async def test_conversion_success_and_all_runtime_failures(self):
+        import subprocess
         async def perform(run_side_effect, create_pdf=False):
             upload = UploadFile(file=io.BytesIO(b"doc"), filename="sample.docx")
 
@@ -476,14 +478,14 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
                 if isinstance(run_side_effect, Exception):
                     raise run_side_effect
                 if create_pdf:
-                    Path(command[command.index("--outdir") + 1], "sample.pdf").write_bytes(
+                    Path(command[-1]).with_suffix(".pdf").write_bytes(
                         b"%PDF-result"
                     )
                 return run_side_effect
 
             with (
                 patch.object(self.server.shutil, "which", return_value="/usr/bin/soffice"),
-                patch.object(self.server.subprocess, "run", side_effect=runner),
+                patch.object(subprocess, "run", side_effect=runner),
             ):
                 return await self.server.convert_to_pdf(upload)
 
@@ -499,7 +501,8 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(no_pdf.exception.detail, "PDF file not generated")
 
         with self.assertRaises(HTTPException) as timeout:
-            await perform(self.server.subprocess.TimeoutExpired("soffice", 180))
+            await perform(subprocess.TimeoutExpired("soffice", 180))
+        self.assertEqual(timeout.exception.status_code, 504)
         self.assertEqual(timeout.exception.detail, "File conversion timed out")
 
         with patch.object(self.server.shutil, "which", side_effect=RuntimeError("probe failed")):
@@ -554,10 +557,11 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(lines[1]["score"], None)
         self.assertNotIn("box", lines[1])
-        parsed = self.server.parse_ppocr_response(
-            {"result": {"ocrResults": ["bad", {"prunedResult": "bad"}]}}
-        )
-        self.assertEqual(len(parsed["layoutParsingResults"]), 2)
+        with self.assertRaises(HTTPException) as malformed:
+            self.server.parse_ppocr_response(
+                {"result": {"ocrResults": ["bad", {"prunedResult": "bad"}]}}
+            )
+        self.assertEqual(malformed.exception.status_code, 502)
 
         self.assertEqual(
             self.server.format_unlimited_ocr_block(
@@ -580,15 +584,11 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
             self.server.clean_unlimited_ocr_markdown("<|det|> malformed"),
             "malformed",
         )
-        normalized = self.server.parse_unlimited_ocr_response(
-            {
-                "text": "fallback",
-                "images": [],
-                "layoutParsingResults": ["raw", {"markdown": "text"}],
-            }
-        )
-        self.assertEqual(normalized["images"], {})
-        self.assertEqual(normalized["layoutParsingResults"][0], "raw")
+        with self.assertRaises(HTTPException) as malformed:
+            self.server.parse_unlimited_ocr_response(
+                {"text": "fallback", "images": [], "layoutParsingResults": ["raw", {"markdown": "text"}]}
+            )
+        self.assertEqual(malformed.exception.status_code, 502)
         with self.assertRaises(HTTPException):
             self.server.parse_unlimited_ocr_response([])
 
@@ -709,7 +709,7 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
         for upstream, should_raise in (
             (response(500, text="failed"), True),
             (response(200, payload=[]), True),
-            (response(200, payload={"layoutParsingResults": []}), False),
+            (response(200, payload={"markdown": "ok", "layoutParsingResults": [{"markdown": {"text": "ok"}}]}), False),
         ):
             with (
                 patch.object(self.server, "ENABLE_OVISOCR2", True),
@@ -732,7 +732,7 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
                         self.server.OCRRequest(fileType=1),
                         b"image",
                     )
-                    self.assertEqual(result["layoutParsingResults"], [])
+                    self.assertEqual(result["layoutParsingResults"][0]["markdown"]["text"], "ok")
 
         with patch.object(self.server, "ENABLE_HPD_PARSING", False):
             with self.assertRaises(HTTPException):
@@ -743,7 +743,7 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
         for upstream, should_raise in (
             (response(500, text="failed"), True),
             (response(200, payload=[]), True),
-            (response(200, payload={"layoutParsingResults": []}), False),
+            (response(200, payload={"markdown": "ok", "layoutParsingResults": [{"markdown": {"text": "ok"}}]}), False),
         ):
             with (
                 patch.object(self.server, "ENABLE_HPD_PARSING", True),
@@ -766,7 +766,7 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
                         self.server.OCRRequest(fileType=1),
                         b"image",
                     )
-                    self.assertEqual(result["layoutParsingResults"], [])
+                    self.assertEqual(result["layoutParsingResults"][0]["markdown"]["text"], "ok")
 
     async def test_stream_proxy_generator_success_upstream_error_and_exception(self):
         release = AsyncMock()
@@ -786,7 +786,8 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
                     b"image",
                 )
             ]
-        self.assertEqual(output, ['{"type":"progress"}\n'])
+        self.assertEqual(output[0], '{"type":"progress"}\n')
+        self.assertEqual(json.loads(output[-1])["type"], "error")
         release.assert_awaited_once()
 
         stream = FakeStream(500, body=b"failed")
@@ -823,7 +824,8 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
                     b"image",
                 )
             ]
-        self.assertIn("stream crashed", output[0])
+        self.assertEqual(json.loads(output[0])["type"], "error")
+        self.assertNotIn("stream crashed", output[0])
 
     async def test_streaming_response_releases_slot_once_for_all_response_exits(self):
         scope = {
@@ -1007,6 +1009,7 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
             ("/api/unlimited-ocr", "run_unlimited_ocr_request"),
             ("/api/ovisocr2", "run_ovisocr2_request"),
             ("/api/hpd-parsing", "run_hpd_parsing_request"),
+            ("/api/navidc-ocr", "run_navidc_ocr_request"),
         )
         for endpoint, runner in endpoints:
             with (
@@ -1022,6 +1025,7 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
                     json={"image": "AA==", "fileType": 1},
             )
             self.assertEqual(result.status_code, 500)
+            self.assertNotIn("unexpected", result.text)
 
         with (
             patch.object(
@@ -1034,7 +1038,8 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(HTTPException) as unified_error:
                 await self.server.parse_with_selected_model(object())
         self.assertEqual(unified_error.exception.status_code, 500)
-        self.assertEqual(unified_error.exception.detail, "unified crashed")
+        self.assertNotIn("unified crashed", unified_error.exception.detail)
+        self.assertEqual(str(unified_error.exception.__cause__), "unified crashed")
         self.assertIsInstance(unified_error.exception.__cause__, RuntimeError)
         log_exception.assert_called_once_with("Unified OCR endpoint error")
 
@@ -1118,7 +1123,8 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.assertRaises(HTTPException) as conversion:
                 await self.server.convert_to_pdf(upload)
-        self.assertEqual(conversion.exception.detail, "write crashed")
+        self.assertEqual(conversion.exception.detail, "Office conversion failed")
+        self.assertEqual(str(conversion.exception.__cause__), "write crashed")
 
         multipart_result = {"layoutParsingResults": [], "markdown": "ok", "images": {}}
         with patch.object(
@@ -1434,13 +1440,13 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
             {
                 "result": {
                     "layoutParsingResults": [
-                        {"noMarkdown": True},
+                        {"markdown": {"text": ""}},
                         {"markdown": {"text": "ok"}},
                     ]
                 }
             }
         )
-        self.assertEqual(pipeline["markdown"], "ok\n\n")
+        self.assertEqual(pipeline["markdown"], "\n\nok\n\n")
 
         with (
             patch.object(self.server, "acquire_ocr_slot", new=AsyncMock()),

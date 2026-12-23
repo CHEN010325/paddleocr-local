@@ -2,15 +2,21 @@
 
 ## 定位
 
-本项目是 PaddleOCR Local 的 WebUI 和代理层。Web 服务负责上传、预览、任务持久化和 API 代理；Office 转 PDF 与 Docker 模型控制分别由隔离的内部服务完成，OCR 推理由独立模型服务完成。
+本项目是 PaddleOCR Local 的工作台和代理层，负责上传、预览、任务持久化、模型调用和导出。Windows/Linux 的默认托管目录包含六个逻辑模型。macOS、CPU 和外部引擎有独立的部署配置，实际可选模型以 `/api/models` 为准。
 
 ## 运行架构
 
 ```text
 Browser
   -> pandocr-web
+     -> pandocr-controller
+     -> pandocr-office-converter
      -> paddleocr-vl-api -> paddleocr-vlm-server
      -> paddleocr-ocr-api
+     -> unlimited-ocr-api -> unlimited-ocr-sglang (optional)
+     -> ovisocr2-api (OvisOCR3)
+     -> hpd-parsing-api -> hpd-parsing-server
+     -> navidc-ocr-api
 ```
 
 服务职责：
@@ -18,9 +24,10 @@ Browser
 - `pandocr-web`：提供前端页面、FastAPI 代理、本地任务持久化和结果格式整理。
 - `pandocr-controller`：内部 token 鉴权的模型生命周期控制器，唯一挂载 Docker socket。
 - `pandocr-office-converter`：非 root、只读运行的 LibreOffice 转换器。
-- `paddleocr-vl-api`：官方 PaddleX layout-parsing 服务。
+- `paddleocr-vl-api`：官方 PaddleX 1.8 文档解析管线，使用 `PP-DocLayoutV4`。可选的 `/restructure-pages` 负责批内合表和标题整理。
 - `paddleocr-vlm-server`：官方 VLLM 推理服务，模型为 `PaddleOCR-VL-1.8-0.9B`。
 - `paddleocr-ocr-api`：PP-OCRv6 OCR 服务，默认模型为 `PP-OCRv6_medium`。
+- 其他四个模型通过各自的适配器接入。托管模式按需启动当前模型，外部服务的生命周期由部署者管理。
 
 ## 核心接口
 
@@ -39,17 +46,21 @@ Browser
 | `/api/convert/to-pdf` | POST | Office 文件转 PDF |
 | `/api/paddleocr-vl-1.8` | POST | PaddleOCR-VL 文档解析代理接口 |
 | `/api/pp-ocrv6` | POST | PP-OCRv6 OCR 代理接口 |
+| `/api/unlimited-ocr` 与 `/api/unlimited-ocr/stream` | POST | Unlimited-OCR-2 普通和流式解析 |
+| `/api/ovisocr3` | POST | OvisOCR3 自动文档解析 |
+| `/api/hpd-parsing` | POST | HPD-Parsing 文档解析 |
+| `/api/navidc-ocr` | POST | NaviDC-OCR 文档解析 |
 
 ## 前端处理流程
 
 1. 上传图片、PDF 或 Office 文件。
 2. Office 文件先请求 `/api/convert/to-pdf` 转成 PDF。
 3. PDF 使用 PDF.js 生成预览，使用 PDF-lib 按页切分请求体。
-4. 根据当前选择的模型请求 `/api/paddleocr-vl-1.8` 或 `/api/pp-ocrv6`。
-5. 原始 JSON 会保留到任务数据中；PaddleOCR-VL 展示 Markdown，PP-OCRv6 展示可视化 OCR 层和 JSON。
+4. 按服务目录选取解析入口。PaddleOCR-VL 1.8 默认每批 48 页，批内跨页表格与标题整理默认关闭。PP-OCRv6 由服务端再按最多 10 页切分。
+5. 按页保存 JSON 和文件映射，校验返回页数。展示 Markdown、原文定位和 JSON。PP-OCRv6 提供文字校对层。
 6. 使用 KaTeX 渲染数学公式。
 7. 将 OCR 结果中的字面量 `\n`、`\r\n` 规范化为真实换行。
-8. 下载时合并 Markdown、OCR JSON 和提取图片。
+8. 导出 Markdown、JSON、图片、DOCX、XLSX 或可搜索 PDF。合表后的阅读结果与逐页搜索文字分别取数，见 [API 说明](api.md)。
 
 ## 关键配置
 
@@ -79,12 +90,14 @@ PANDOCR_ENFORCE_ORIGIN_CHECK=1
 - `static/vendor/katex/`：本地 KaTeX 运行时资源。
 - `data/tasks/`：本地任务数据目录，已加入 `.gitignore`。
 - `Dockerfile`：Web 容器镜像。
-- `docker-compose.yml`：WebUI、PaddleOCR-VL、PP-OCRv6 服务编排。
+- `docker-compose.yml`：工作台、内部服务和六模型的服务编排。
+- `docker-compose.cpu.yml` 和 `docker-compose.cpu-office.yml`：PP-OCRv6 CPU 服务和可选的独立 Office 转换器。
+- `ocr_pages.py`、`ocr_text_layer.py`、`exporters.py`：分页、搜索文字层和导出。
 - `pipeline_config_vllm.yaml`：PaddleOCR-VL API pipeline 配置。
 
 ## 验证建议
 
-代码改动后至少执行：
+代码检查和覆盖率见[贡献指南](CONTRIBUTING.md)，真实推理范围见[审查报告](docs/project-review-2026-12-23.md)。以下命令适用于已配置的 RTX 50 Docker 环境，会重新创建控制器和工作台容器。
 
 ```powershell
 make check

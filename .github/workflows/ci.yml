@@ -81,7 +81,9 @@ jobs:
           exit "$status"
 
   cpu-smoke:
-    runs-on: ubuntu-latest
+    # Playwright 1.58 ships Chromium for Ubuntu 24.04. Keep the general
+    # Linux tests on ubuntu-latest, including runners newer than this image.
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
       COMPOSE_FILE: docker-compose.cpu.yml:docker-compose.cpu-office.yml

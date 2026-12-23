@@ -26,7 +26,7 @@ PYTHON_BIN=python bash scripts/check-local.sh
 PYTHON_BIN=python bash scripts/check-coverage.sh
 ```
 
-前端改动应在已启动的工作台上验证中英文桌面与窄屏操作。
+前端改动应在已启动的工作台上验证中英文桌面与窄屏操作。Linux 浏览器验收使用 Ubuntu 24.04。当前锁定的 Playwright 1.58.0 在 Ubuntu 26.04 上无法安装 Chromium Headless Shell。升级 Playwright 时需同步复验 Ovis 跨页渲染和浏览器验收。
 
 ```bash
 python -m playwright install --only-shell chromium

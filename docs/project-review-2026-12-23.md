@@ -1,10 +1,10 @@
 # PaddleOCR 本地工作台代码与适配审查
 
-审查日期为 2026 年 12 月 23 日。对照基线为 [main 的 5699f82](https://github.com/CHEN010325/paddleocr-vl-local/commit/5699f825d77d1c542c98e7bcbb82b432eeecca44)。第三节记录首轮的真实模型验收，第四节区分首轮验证和提交前复查。依赖告警与尚未验证的部署环境见第五节。
+审查日期为 2026 年 12 月 23 日。对照基线为 [main 的 5699f82](https://github.com/CHEN010325/paddleocr-local/commit/5699f825d77d1c542c98e7bcbb82b432eeecca44)。第三节记录首轮的真实模型验收，第四节区分首轮验证和提交前复查。依赖告警与尚未验证的部署环境见第五节。
 
 ## 一、结论
 
-**项目已切换到 PaddleOCR-VL 1.8。** 主线在 [f48026f](https://github.com/CHEN010325/paddleocr-vl-local/commit/f48026fe81762bdfa6f8d8b1252e0f6328ea0dc6) 完成升级。[默认配置](../env.docker)和 [vLLM 流水线](../pipeline_config_vllm.yaml)使用 `PaddleOCR-VL-1.8-0.9B` 与 `PP-DocLayoutV4`，对应 [PaddleOCR 3.8 的发布说明](https://www.paddleocr.ai/v3.8.0/en/update/update.html)和 [1.8 模型说明](https://www.paddleocr.ai/main/version3.x/algorithm/PaddleOCR-VL/PaddleOCR-VL-1.8.html)。独立轻量 CPU Compose 默认运行 PP-OCRv6，需要复杂表格、公式或跨页整理时可使用 [1.8 原生 CPU 验收命令](cpu.md)或相应硬件部署。
+**项目已切换到 PaddleOCR-VL 1.8。** 主线在 [f48026f](https://github.com/CHEN010325/paddleocr-local/commit/f48026fe81762bdfa6f8d8b1252e0f6328ea0dc6) 完成升级。[默认配置](../env.docker)和 [vLLM 流水线](../pipeline_config_vllm.yaml)使用 `PaddleOCR-VL-1.8-0.9B` 与 `PP-DocLayoutV4`，对应 [PaddleOCR 3.8 的发布说明](https://www.paddleocr.ai/v3.8.0/en/update/update.html)和 [1.8 模型说明](https://www.paddleocr.ai/main/version3.x/algorithm/PaddleOCR-VL/PaddleOCR-VL-1.8.html)。独立轻量 CPU Compose 默认运行 PP-OCRv6，需要复杂表格、公式或跨页整理时可使用 [1.8 原生 CPU 验收命令](cpu.md)或相应硬件部署。
 
 **可以继续在受控环境做功能验收，暂缓无条件发布。** 六个模型均完成过真实权重的小样本验证。长 PDF 漏页、校对结果丢失、Office 转换串单和公式消失均有复现与回归。严格依赖审计仍失败。Apple Silicon、主流 RTX 的完整部署矩阵以及大样本精度和负载测试仍缺证据。当前结果不足以声称识别精度或性能行业领先。
 
@@ -67,7 +67,7 @@ Windows GPU 测试使用 TITAN V 12 GB、sm70、驱动 582.78、PyTorch 2.14.0+c
 | 前端覆盖率 | 行与语句 98.75%，分支 95.21%，函数 99.49% | c8 检查 `app.js` 和 `i18n.js`，各文件各维度至少 95%。未将 CSS、第三方库或整个浏览器操作计入这组数字。 |
 | 浏览器 | Chromium、Firefox、WebKit 的三个批次合计 72 个页面组合通过自动检查 | 每批两种语言、320、390、1024、1440 四种宽度，按三引擎计算。最后一批在修复缩放后的 PP 工作台运行。自动检查无法替代屏幕阅读器、真机 Safari 和人工无障碍验收。 |
 | Node 供应链 | npm 审计报告 0 条，120 个包的注册表签名、29 个包的证明验证通过 | 从锁文件安装，核验本地 vendor 文件。参见 [DOMPurify 相关告警](https://github.com/advisories/GHSA-hrxw-jjj6-2g2j)。 |
-| 工作流 | 工作流通过 actionlint，OpenAPI 与服务实现一致 | 远端三平台结果按提交号查询 [CI 运行记录](https://github.com/CHEN010325/paddleocr-vl-local/actions/workflows/ci.yml)。 |
+| 工作流 | 工作流通过 actionlint，OpenAPI 与服务实现一致 | 远端三平台结果按提交号查询 [CI 运行记录](https://github.com/CHEN010325/paddleocr-local/actions/workflows/ci.yml)。 |
 
 ### 提交前复查
 

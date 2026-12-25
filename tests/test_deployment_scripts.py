@@ -99,10 +99,12 @@ class Deployment:
 
 @pytest.fixture(params=["bash", "powershell", "pwsh"])
 def shell(request):
+    # A runner with macOS or Linux can have PowerShell too, but there it replaces
+    # the "*" in "--profile *" with the names of files.
+    if request.param != "bash" and os.name != "nt":
+        pytest.skip("The PowerShell scripts are for Windows")
     if not (bash() if request.param == "bash" else shutil.which(request.param)) or (request.param == "bash" and sys.platform == "darwin"):
         pytest.skip(f"{request.param} is not available")
-    if request.param == "pwsh" and os.name != "nt":
-        pytest.skip("The PowerShell scripts are for Windows")
     return request.param
 
 
@@ -114,8 +116,7 @@ def deployment(tmp_path, shell):
 
 @pytest.fixture
 def windows(tmp_path):
-    shell = shutil.which("powershell")
-    if not shell:
+    if os.name != "nt" or not shutil.which("powershell"):
         pytest.skip("Windows PowerShell is not available")
     return Deployment(tmp_path / "R&D [工具]" / "文档识别", tmp_path, "powershell")
 

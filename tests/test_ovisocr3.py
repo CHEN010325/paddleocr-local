@@ -23,8 +23,8 @@ def test_windows_port_resolution_matches_compose_empty_fallback(tmp_path):
 $ErrorActionPreference='Stop'
 . 'SOURCE'
 function Resolve-OvisApiPort([string[]]$Lines) {
-    [IO.File]::WriteAllLines("$PSScriptRoot\settings.env", $Lines)
-    $script:EnvFiles = @("$PSScriptRoot\settings.env")
+    [IO.File]::WriteAllLines("$PSScriptRoot/settings.env", $Lines)
+    $script:EnvFiles = @("$PSScriptRoot/settings.env")
     Get-ServicePort 'ovisocr2'
 }
 $env:OVISOCR2_API_PORT=''; $env:OVISOCR3_API_PORT=''

@@ -46,5 +46,7 @@ COPY ovisocr3_pdf.py ovisocr3_pdf_order.py ovisocr3_tasks.py ovisocr3_inference.
 COPY ovisocr3_assets /app/ovisocr3_assets
 COPY ovisocr3_prompts /app/ovisocr3_prompts
 
+# The controller compares this copy with the current file to find outdated images.
+COPY Dockerfile.ovisocr3 /app/Dockerfile.ovisocr3
 ENTRYPOINT []
 CMD ["uvicorn", "ovisocr2_adapter:app", "--host", "0.0.0.0", "--port", "8080"]

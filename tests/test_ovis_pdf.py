@@ -189,7 +189,9 @@ def test_rotated_pages_keep_existing_images_until_coordinate_recovery_is_support
               'ocrResults':[{'pageIndex':0,'parsing_res_list':[],'markdown':{'text':'![existing](existing.png)','images':{'existing.png':'ORIGINAL'}}}]}
         before=copy.deepcopy(task)
         assert recover_pdf_figures(pdf)==[]
-        assert enrich_ovis_pdf_result(task,pdf)==before
+        enrich_ovis_pdf_result(task,pdf)
+        assert task['ocrResults'][0].pop('sourceRecovery')
+        assert task==before
 
 
 def test_figure_reference_in_body_is_not_a_caption_anchor():
@@ -262,7 +264,9 @@ def test_legacy_page_restore_does_not_overwrite_completed_crosspage_merge(persis
     enhancement = {'crossPageTables': [{'source_pages': [1, 2]}]}
     task.update({'ovisResult': {'enhancement': enhancement}} if persisted else {'enhancement': enhancement})
     before = copy.deepcopy(task)
-    assert enrich_ovis_pdf_result(task, pdf) == before
+    enrich_ovis_pdf_result(task, pdf)
+    assert page.pop('sourceRecovery')
+    assert task == before
 
 
 def test_restored_page_markdown_resolves_saved_batch_alias_and_archived_asset():

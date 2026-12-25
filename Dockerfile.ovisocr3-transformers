@@ -4,9 +4,9 @@ FROM pytorch/pytorch:2.14.0-cuda12.6-cudnn9-runtime@sha256:a77983eb7a3042ccf41a9
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PLAYWRIGHT_BROWSERS_PATH=/opt/ovis-browsers \
-    OVISOCR3_BACKEND=transformers \
-    OVISOCR3_TRANSFORMERS_DTYPE=float16 \
-    OVISOCR3_ATTENTION_IMPLEMENTATION=sdpa
+    OVISOCR3_DEFAULT_BACKEND=transformers \
+    OVISOCR3_DEFAULT_TRANSFORMERS_DTYPE=float16 \
+    OVISOCR3_DEFAULT_ATTENTION_IMPLEMENTATION=sdpa
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl libglib2.0-0 libgl1 fonts-noto-cjk && rm -rf /var/lib/apt/lists/*
@@ -15,12 +15,14 @@ RUN python -m pip install --no-cache-dir \
     python-multipart==0.0.32 Pillow==13.0.0 pymupdf==1.27.2.2 einops==0.8.2
 WORKDIR /app
 COPY requirements-ovisocr3-render.txt ./
-COPY ocr_pages.py ./
 RUN python -m pip install --no-cache-dir -r requirements-ovisocr3-render.txt && \
     python -m playwright install --with-deps chromium
-ENV OVISOCR3_MAX_PIXELS=1048576 OVISOCR3_RELEASE_CUDA_CACHE=1
-COPY ovisocr2_adapter.py ovisocr3_document.py ovisocr3_config.py ovisocr3_pdf.py ovisocr3_pdf_order.py ovisocr3_tasks.py ovisocr3_inference.py ovisocr3_crosspage.py ovisocr3_reference.py ./
+# Defaults of this image. Settings with the plain name (OVISOCR3_MAX_PIXELS) win.
+ENV OVISOCR3_DEFAULT_MAX_PIXELS=1048576 OVISOCR3_DEFAULT_RELEASE_CUDA_CACHE=1
+COPY ovisocr2_adapter.py ovisocr3_document.py ovisocr3_config.py ovisocr3_pdf.py ovisocr3_pdf_order.py ovisocr3_tasks.py ovisocr3_inference.py ovisocr3_crosspage.py ovisocr3_reference.py ocr_pages.py ./
 COPY ovisocr3_prompts ./ovisocr3_prompts/
 COPY ovisocr3_assets ./ovisocr3_assets/
+# The controller compares this copy with the current file to find outdated images.
+COPY Dockerfile.ovisocr3-transformers /app/Dockerfile.ovisocr3-transformers
 ENTRYPOINT []
 CMD ["uvicorn", "ovisocr2_adapter:app", "--host", "0.0.0.0", "--port", "8080"]

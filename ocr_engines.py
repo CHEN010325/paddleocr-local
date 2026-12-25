@@ -7,6 +7,7 @@ import asyncio
 import base64
 import io
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Literal
@@ -14,10 +15,11 @@ from urllib.parse import urlsplit
 
 import httpx
 from fastapi import HTTPException
-from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ocr_assets import rewrite_image_references
+
+logger = logging.getLogger(__name__)
 
 
 class EngineConfig(BaseModel):
@@ -31,6 +33,11 @@ class EngineConfig(BaseModel):
     healthUrl: str | None = None
     timeout: float = Field(default=300, gt=0, le=7200, allow_inf_nan=False)
     maxTokens: int = Field(default=8192, ge=1, le=131072)
+    # Recognition must not vary between runs. null leaves the choice to the service.
+    temperature: float | None = Field(default=0, ge=0, le=2, allow_inf_nan=False)
+    topP: float | None = Field(default=None, gt=0, le=1, allow_inf_nan=False)
+    # More request fields of one service, for example {"repetition_penalty": 1.05}.
+    extraBody: dict = Field(default_factory=dict)
     prompt: str = "Recognize all text in this document image and return Markdown. Preserve tables and formulas."
     pdfDpi: int = Field(default=150, ge=72, le=300)
     maxPages: int = Field(default=50, ge=1, le=500)
@@ -49,6 +56,8 @@ class EngineConfig(BaseModel):
                 raise ValueError("Service URLs must be HTTP(S), without credentials or fragments")
         if self.protocol == "openai" and not self.model.strip():
             raise ValueError("OpenAI-compatible engines require a model name")
+        if reserved := {"model", "messages", "stream", "n"} & self.extraBody.keys():
+            raise ValueError(f"extraBody must not contain {', '.join(sorted(reserved))}")
         return self
 
     def headers(self):
@@ -56,7 +65,10 @@ class EngineConfig(BaseModel):
             return {}
         key = os.getenv(self.apiKeyEnv, "").strip()
         if not key:
-            raise HTTPException(503, "OCR service API key environment variable is not set")
+            raise HTTPException(503, f"OCR service API key environment variable {self.apiKeyEnv} is not set")
+        if not (key.isascii() and key.isprintable()):
+            # Copied keys can carry invisible characters that no HTTP header may contain.
+            raise HTTPException(503, f"The API key in environment variable {self.apiKeyEnv} contains invalid characters")
         return {"Authorization": f"Bearer {key}"}
 
     def public(self):
@@ -65,7 +77,7 @@ class EngineConfig(BaseModel):
             "id": self.id, "name": self.model or self.label, "label": self.label,
             "kind": "document_parsing", "endpoint": "/api/parse",
             "managed": False, "protocol": self.protocol,
-            "capabilities": {"pdf": True, "streaming": False,
+            "capabilities": {"pdf": True, "streaming": False, "maxPages": self.maxPages,
                              "layoutOptions": self.protocol == "paddle"},
         }
 
@@ -119,6 +131,61 @@ def document_result(pages: list[dict], image_prefix: str = "", *, document_image
         normalized.append(page)
     return {"markdown": "\n\n".join(page["markdown"]["text"] for page in normalized),
             "images": images, "layoutParsingResults": normalized}
+
+
+def join_documents(parts: list[tuple[int, dict]], total: int) -> dict:
+    """Make one document of the results for consecutive page ranges of it.
+
+    ``parts`` holds the number of pages before each part and its result.
+    """
+    merged = {**parts[0][1], "images": {}, "layoutParsingResults": []}
+    texts = []
+    for number, (first, part) in enumerate(parts, 1):
+        images = dict(part.get("images") or {})
+        for page in part["layoutParsingResults"]:
+            images.update(page["markdown"].get("images") or {})
+        # Every part counts its pages, and names its images, from one.
+        names = {name: f"part_{number}/{name}" if number > 1 else name for name in images}
+        merged["images"].update({names[name]: data for name, data in images.items()})
+        if part["markdown"]:
+            texts.append(rewrite_image_references(part["markdown"], names))
+        for page in part["layoutParsingResults"]:
+            markdown = page["markdown"]
+            page = {**page, "markdown": {
+                **markdown, "text": rewrite_image_references(markdown["text"], names),
+                "images": {names[name]: data for name, data in (markdown.get("images") or {}).items()},
+            }}
+            for key in ("pageIndex", "page_index"):
+                if type(page.get(key)) is int:
+                    page[key] += first
+            if "page_count" in page:
+                page["page_count"] = total
+            merged["layoutParsingResults"].append(page)
+        if number > 1:
+            for key in ("taskResults", "rawOutputs"):
+                if isinstance(merged.get(key), list) and isinstance(part.get(key), list):
+                    merged[key] = [*merged[key], *part[key]]
+    ruled = any("\n\n---\n\n" in text for text in texts)
+    merged["markdown"] = ("\n\n---\n\n" if ruled else "\n\n").join(texts)
+    return merged
+
+
+async def in_parts(content: bytes, file_type: int, limit: int | None, recognize_part) -> dict:
+    """Recognize a document that has more pages than its service accepts at once."""
+    from ocr_pages import page_count, pdf_slice
+
+    count = await asyncio.to_thread(page_count, content) if file_type == 0 else 1
+    if not limit or count <= limit:
+        return await recognize_part(content, count)
+    parts = []
+    for first in range(0, count, limit):
+        end = min(first + limit, count)
+        try:
+            part = await asyncio.to_thread(pdf_slice, content, first, end)
+            parts.append((first, await recognize_part(part, end - first)))
+        except HTTPException as error:
+            raise HTTPException(error.status_code, f"Pages {first + 1}-{end}: {error.detail}") from error
+    return join_documents(parts, count)
 
 
 async def post_json(client, config, payload):
@@ -197,19 +264,49 @@ def image_pages(content, file_type, config):
                 page.close()
             yield output.getvalue(), *size
     else:
-        try:
-            with Image.open(io.BytesIO(content)) as source:
-                if source.width * source.height > config.maxPixels:
-                    raise HTTPException(413, "Image exceeds engine maxPixels")
-                output = io.BytesIO()
-                with source.convert("RGB") as converted:
-                    converted.save(output, format="PNG")
-                size = source.size
-            yield output.getvalue(), *size
-        except HTTPException:
-            raise
-        except Exception as exc:
-            raise HTTPException(400, "Invalid or oversized image") from exc
+        from ocr_pages import load_image
+        output = io.BytesIO()
+        with load_image(content, config.maxPixels) as page:
+            page.save(output, format="PNG")
+            size = page.size
+        yield output.getvalue(), *size
+
+
+def openai_payload(config, png):
+    content = [{"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode()}}]
+    # Some OCR models are trained on pictures alone, and any instruction confuses them.
+    if config.prompt.strip():
+        content.insert(0, {"type": "text", "text": config.prompt})
+    payload = {
+        "model": config.model, "max_tokens": config.maxTokens,
+        "messages": [{"role": "user", "content": content}],
+    }
+    if config.temperature is not None:
+        payload["temperature"] = config.temperature
+    if config.topP is not None:
+        payload["top_p"] = config.topP
+    payload.update(config.extraBody)
+    # Newer OpenAI models accept only this name for the limit.
+    if "max_completion_tokens" in config.extraBody:
+        payload.pop("max_tokens", None)
+    return {key: value for key, value in payload.items() if value is not None}
+
+
+def openai_text(data):
+    """Text of a finished answer. An empty one is a blank page only when the model chose to stop."""
+    try:
+        choice = data["choices"][0]
+        text = choice["message"]["content"]
+        reason = choice.get("finish_reason")
+    except (KeyError, IndexError, TypeError, AttributeError) as exc:
+        raise HTTPException(502, "OCR service returned no recognition text") from exc
+    if reason == "length":
+        raise HTTPException(502, "OCR output was truncated; increase maxTokens or reduce page size")
+    if text is None and reason == "stop":
+        text = ""
+    if not isinstance(text, str) or (not text.strip() and reason != "stop"):
+        raise HTTPException(502, "OCR service returned no recognition text")
+    return text
 
 
 async def openai_adapter(client, config, content, file_type, options):
@@ -222,21 +319,8 @@ async def openai_adapter(client, config, content, file_type, options):
             if page is None:
                 break
             png, width, height = page
-            data = await post_json(client, config, {
-                "model": config.model, "max_tokens": config.maxTokens,
-                "messages": [{"role": "user", "content": [
-                    {"type": "text", "text": config.prompt},
-                    {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode()}},
-                ]}],
-            })
-            try:
-                text = data["choices"][0]["message"]["content"]
-                if not isinstance(text, str) or not text.strip():
-                    raise ValueError("Missing text")
-                if data["choices"][0].get("finish_reason") == "length":
-                    raise HTTPException(502, "OCR output was truncated; increase maxTokens or reduce page size")
-            except (KeyError, IndexError, TypeError, ValueError) as exc:
-                raise HTTPException(502, "OCR service returned no recognition text") from exc
+            payload = await run_in_threadpool(openai_payload, config, png)
+            text = openai_text(await post_json(client, config, payload))
             pages.append({"pageIndex": len(pages), "width": width, "height": height,
                           "markdown": {"text": text, "images": {}}, "prunedResult": {}})
     finally:
@@ -270,7 +354,10 @@ async def engine_status(config):
                 response = await client.get(config.healthUrl, headers=headers)
                 ready = response.is_success
                 state = "ready" if ready else "unavailable"
-    except (httpx.RequestError, HTTPException):
+    except Exception as error:
+        # One broken engine must not hide the state of the others.
+        if not isinstance(error, (httpx.RequestError, HTTPException)):
+            logger.exception("Could not check OCR engine %s", config.id)
         ready, state = False, "unavailable"
     return {"id": config.id, "managed": False, "ready": ready, "running": ready,
             "state": state, "containers": []}

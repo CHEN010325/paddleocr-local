@@ -1,0 +1,31 @@
+{
+  "comment": "One line of recognized text, the characters a reader sees, and the parts that are emphasized. Read by tests/test_export_content.py and tests/test_frontend_dom.mjs.",
+  "cases": [
+    {"source": "尺寸 10*20*30 mm", "text": "尺寸 10*20*30 mm"},
+    {"source": "长*宽*高", "text": "长*宽*高"},
+    {"source": "2 * 3 * 4", "text": "2 * 3 * 4"},
+    {"source": "*p<0.05, **p<0.01", "text": "*p<0.05, **p<0.01"},
+    {"source": "约 3~5 天，A~B~C", "text": "约 3~5 天，A~B~C"},
+    {"source": "~~删除~~ 保留", "text": "删除 保留", "strike": ["删除"]},
+    {"source": "**注意：**请核对", "text": "注意：请核对", "bold": ["注意："]},
+    {"source": "见**“重点”**一节", "text": "见“重点”一节", "bold": ["“重点”"]},
+    {"source": "***都有***", "text": "都有", "bold": ["都有"], "italic": ["都有"]},
+    {"source": "an *important* word", "text": "an important word", "italic": ["important"]},
+    {"source": "snake_case_name 与 __加粗__", "text": "snake_case_name 与 加粗", "bold": ["加粗"]},
+    {"source": "**外 *内* 层**", "text": "外 内 层", "bold": ["外 内 层"], "italic": ["内"]},
+    {"source": "List<String> 与 Map<K, V>", "text": "List<String> 与 Map<K, V>"},
+    {"source": "vector<int> v; a<b>c", "text": "vector<int> v; a<b>c"},
+    {"source": "if a<b and c>d", "text": "if a<b and c>d"},
+    {"source": "<b>粗</b> a<int>b", "text": "粗 a<int>b", "bold": ["粗"]},
+    {"source": "<strong>没有结束", "text": "没有结束"},
+    {"source": "<script>alert(1)</script>", "text": "<script>alert(1)</script>"},
+    {"source": "x <!-- 注释 --> y", "text": "x y"},
+    {"source": "x <!-- 没有结束", "text": "x <!-- 没有结束"},
+    {"source": "f[n](x) 与 [1](2)", "text": "f[n](x) 与 [1](2)"},
+    {"source": "`<int>` 与 `a*b*c`", "text": "<int> 与 a*b*c"},
+    {"source": "<code>a*b*c</code>", "text": "a*b*c"},
+    {"source": "a &lt;b&gt; &amp; c", "text": "a <b> & c"},
+    {"source": "\\*不是斜体\\*", "text": "*不是斜体*"},
+    {"source": "</b>多余的结束", "text": "多余的结束"}
+  ]
+}

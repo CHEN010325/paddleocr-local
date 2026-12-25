@@ -69,14 +69,36 @@ class OvisRuntimeTests(unittest.TestCase):
         llm = MagicMock(return_value=model)
         sampling = MagicMock(return_value="params")
         module = SimpleNamespace(LLM=llm, SamplingParams=sampling)
-        with patch.dict(sys.modules, {"vllm": module}):
+        hub = SimpleNamespace(snapshot_download=MagicMock(return_value="/cache/snapshot"))
+        params = SimpleNamespace(RepetitionDetectionParams=lambda **values: values)
+        with patch.dict(sys.modules, {"vllm": module, "vllm.sampling_params": params, "huggingface_hub": hub}):
             parser = adapter.VllmOvisOCR3Parser("model")
+        self.assertEqual(sampling.call_args.kwargs["repetition_detection"]["min_count"], 20)
+        hub.snapshot_download.assert_called_once_with("model", revision=adapter.MODEL_REVISION)
+        self.assertEqual(llm.call_args.kwargs["model"], "/cache/snapshot")
         self.assertEqual(parser.parse([Image.new("RGB", (1, 1)), Image.new("RGB", (1, 1))]), ["parsed one", "parsed two"])
         self.assertEqual(adapter.VllmOvisOCR3Parser.clean_truncated_repeats("short"), "short")
         self.assertEqual(adapter.VllmOvisOCR3Parser.clean_truncated_repeats("abcdefghij", min_text_len=1, max_period=2, min_repeat_chars=99), "abcdefghij")
         self.assertEqual(adapter.VllmOvisOCR3Parser.clean_restarted_document(" \n "), " \n ")
         self.assertEqual(adapter.VllmOvisOCR3Parser.clean_restarted_document("tiny\none\ntwo\ntiny"), "tiny\none\ntwo\ntiny")
         self.assertEqual(adapter.VllmOvisOCR3Parser.clean_restarted_document("Long first line\n\none\ntwo"), "Long first line\n\none\ntwo")
+
+    def test_a_page_that_the_model_did_not_end(self):
+        loop = "正文\n\n" + "新质生产力、" * 300
+        kept = adapter.document_text(loop, True)
+        self.assertEqual(kept, "正文\n\n新质生产力、")
+        image = Image.new("RGB", (10, 10))
+        pages = adapter.build_response([kept, "好"], [image, image], 0)["layoutParsingResults"]
+        self.assertEqual([page.get("warnings", [{}])[0].get("code") for page in pages], ["repeated-output", None])
+        # The page was complete before the model started it again.
+        page = "A long first line\none\ntwo\n"
+        self.assertEqual(adapter.document_text(page + page + page[:20], True), page.strip())
+        with self.assertRaises(HTTPException):
+            adapter.document_text("text that stops in the mid", True)
+        with patch.object(adapter, "OUTPUT_FORMAT", "structured"):
+            self.assertEqual(adapter.document_text(loop, False), loop)
+            with self.assertRaises(HTTPException):
+                adapter.document_text(loop, True)
 
     def test_transformers_initialization_all_device_dtype_paths(self):
         class Model:

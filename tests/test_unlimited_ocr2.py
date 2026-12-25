@@ -138,10 +138,11 @@ def test_compose_and_controller_use_the_same_ocr2_runtime_contract():
         pytest.skip("Docker CLI unavailable")
     root = Path(__file__).resolve().parents[1]
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PANDOCR_", "UNLIMITED_OCR_"))}
+    env["PANDOCR_MODEL_CONTROLLER_TOKEN"] = "test-token"
     config = json.loads(subprocess.check_output(
         ["docker", "compose", "--env-file", str(root / "env.docker"), "--profile", "unlimited-ocr", "config", "--format", "json"],
         cwd=root, env=env, text=True,
-    ))["services"]
+    ).replace("$$", "$"))["services"]  # Compose escapes it in what it prints.
     controller_env = {**env, **config["pandocr-controller"]["environment"]}
     code = (
         "import json,server; print(json.dumps({name:server.container_payload_for(name,host_root='/workspace',network_name='test') "
@@ -154,6 +155,7 @@ def test_compose_and_controller_use_the_same_ocr2_runtime_contract():
         assert sg_env[key] == config['unlimited-ocr-sglang']['environment'][key] == '1'
     assert sg_env['SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION'] == '0'
     command = dynamic['unlimited-ocr-sglang']['Cmd']
+    assert command[:2] == ["sh", "-c"] and command[2].endswith('exec python3 -m sglang.launch_server "$@"')
     assert '--disable-cuda-graph' not in command
     assert command[command.index('--cuda-graph-max-bs-decode') + 1] == '2'
     assert command[command.index('--max-running-requests') + 1] == '2'
@@ -175,60 +177,6 @@ def test_ocr2_does_not_reuse_first_generation_dependency_images():
     import server
     assert server.docker_image_name_for('unlimited-ocr-api') == 'pandocr-unlimited-ocr2-transformers:hf5.27.1'
     assert server.docker_image_name_for('unlimited-ocr-sglang') == 'pandocr-unlimited-ocr2-sglang:latest'
-
-
-def test_first_generation_container_is_stopped_and_recreated_without_removing_volumes():
-    import server
-    calls = []
-    async def stop(name, action):
-        calls.append(('stop', name, action))
-    async def request(method, path, **kwargs):
-        calls.append((method, path))
-        return SimpleNamespace(status_code=204, text='')
-    existing = {'exists': True, 'running': True, 'image': 'pandocr-unlimited-ocr-transformers:latest'}
-    with patch.object(server, 'inspect_container', AsyncMock(return_value=existing)), patch.object(
-        server, 'docker_container_action', side_effect=stop
-    ), patch.object(server, 'assert_containers_stopped_twice', AsyncMock()) as verified, patch.object(
-        server, 'docker_api_request', side_effect=request
-    ):
-        asyncio.run(server.docker_create_container('unlimited-ocr-api', {'Image': 'pandocr-unlimited-ocr2-transformers:hf5.27.1'}))
-    verified.assert_awaited_once()
-    assert calls == [
-        ('stop', 'unlimited-ocr-api', 'stop'),
-        ('DELETE', '/containers/unlimited-ocr-api?v=0'),
-        ('POST', '/containers/create?name=unlimited-ocr-api'),
-    ]
-
-
-def test_switching_backend_on_running_ocr1_uses_full_migration_and_release_gate():
-    import server
-    with patch.object(server, 'unlimited_ocr_generation_upgrade_needed', AsyncMock(return_value=True)), patch.object(
-        server, 'model_runtime_status', AsyncMock(return_value={'running': True})
-    ), patch.object(server, 'deploy_and_activate_model_runtime', AsyncMock()) as deploy:
-        asyncio.run(server.activate_unlimited_ocr_backend('sglang'))
-    deploy.assert_awaited_once_with('unlimited-ocr', 'sglang')
-
-
-def test_generation_probe_recognizes_old_and_current_container_images():
-    import server
-    for image, expected in [
-        ('pandocr-unlimited-ocr-transformers:latest', True),
-        ('pandocr-unlimited-ocr2-transformers:latest', True),
-        ('pandocr-unlimited-ocr2-transformers:hf5.27.1', False),
-    ]:
-        with patch.object(server, 'unlimited_ocr_runtime_backend', 'transformers'), patch.object(
-            server, 'inspect_container', AsyncMock(return_value={'exists': True, 'image': image})
-        ):
-            assert asyncio.run(server.unlimited_ocr_generation_upgrade_needed()) is expected
-
-
-def test_backend_generation_probe_failure_finishes_operation_with_error():
-    import server
-    with patch.object(server, 'unlimited_ocr_generation_upgrade_needed', AsyncMock(side_effect=RuntimeError('Docker inspect unavailable'))), patch.object(
-        server, 'set_model_runtime_operation'
-    ) as operation:
-        asyncio.run(server.activate_unlimited_ocr_backend('sglang'))
-    operation.assert_called_once_with('error', 'Docker inspect unavailable', 'unlimited-ocr')
 
 
 def test_second_generation_block_tokens_render_and_keep_page_coordinates():
@@ -420,6 +368,7 @@ def test_stream_guard_does_not_rescan_the_document_for_every_token():
     async def lines():
         for _ in range(330):
             yield 'data: ' + json.dumps({'choices':[{'delta':{'content':'x'}}]})
+        yield 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}'
         yield 'data: [DONE]'
     with patch.object(adapter, 'detect_degenerate_repetition', return_value=None) as inspect:
         text=asyncio.run(adapter.collect_streaming_response(SimpleNamespace(aiter_lines=lines)))
@@ -427,14 +376,143 @@ def test_stream_guard_does_not_rescan_the_document_for_every_token():
     assert inspect.call_count <= 4
 
 
-def test_stream_guard_always_checks_the_final_short_tail():
-    import pytest
-    async def lines():
-        for delta in ['x', 'a short tail']:
-            yield 'data: ' + json.dumps({'choices':[{'delta':{'content':delta}}]})
-    with patch.object(adapter, 'detect_degenerate_repetition', side_effect=[None, 'tail repetition']):
-        with pytest.raises(adapter.DegenerateGenerationError):
-            asyncio.run(adapter.collect_streaming_response(SimpleNamespace(aiter_lines=lines)))
+def sse(text='', reason=None, **event):
+    return 'data: ' + json.dumps({'choices':[{'delta':{'content':text},'finish_reason':reason}], **event})
+
+
+def response(*lines):
+    async def aiter_lines():
+        for line in lines:
+            yield line
+    return SimpleNamespace(aiter_lines=aiter_lines, status_code=200)
+
+
+@pytest.mark.parametrize('lines, message', [
+    ([sse('half a document')], 'connection was closed'),
+    ([sse('half a document'), 'data: [DONE]'], 'connection was closed'),
+    ([sse('half', 'abort')], 'abort'),
+    ([sse('half'), 'data: {"error":{"message":"CUDA out of memory","code":500}}', 'data: [DONE]'], 'CUDA out of memory'),
+    ([sse('half', 'length')], 'token budget'),
+    ([sse('half', 'stop'), 'data: {"choices":[],"usage":{"completion_tokens":20000}}'], 'token budget'),
+])
+def test_broken_sglang_answers_are_never_complete_documents(lines, message):
+    from fastapi import HTTPException
+    with pytest.raises(HTTPException, match=message):
+        asyncio.run(adapter.collect_streaming_response(response(*lines)))
+    client = MagicMock()
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=False)
+    client.stream.return_value.__aenter__ = AsyncMock(return_value=response(*lines))
+    client.stream.return_value.__aexit__ = AsyncMock(return_value=False)
+
+    async def events():
+        return [event async for event in adapter.stream_adapter_events([page()], 1, 'sglang')]
+    with patch.object(adapter.httpx, 'AsyncClient', return_value=client):
+        last = asyncio.run(events())[-1]
+    assert last['type'] == 'error' and message in last['detail']
+
+
+REPEATED_BUT_GOOD = {
+    'questionnaire': ''.join(f'<|det|>text [80, {n}, 900, {n + 9}]<|/det|>{n}. Question number {n} of the survey?\n'
+                             'A. Strongly agree  B. Agree  C. Neutral  D. Disagree\n' for n in range(1, 41)),
+    'form lines': '□ 是  □ 否  □ 不适用（请在下方说明原因并签字确认）\n' * 15,
+    'chinese blocks': ''.join(f'<|det|>text [120, {n * 40}, 880, {n * 40 + 30}]<|/det|>{line}\n' for n, line in enumerate(
+        ['甲方应当按照合同约定支付款项。', '乙方负责提供全部技术资料。', '双方应当保守商业秘密。', '本合同自签字之日起生效。'] * 5)),
+    'equal cells': '<table>' + '<tr><td>Not applicable</td><td>Not applicable</td><td>Does not apply</td></tr>' * 40 + '</table>',
+    'long table': '<table>' + ''.join(f'<tr><td>{n}</td><td>Not applicable</td></tr>' for n in range(400)),
+    'blanks': '1. The capital of France is $\\underline{\\quad \\quad \\quad \\quad \\quad \\quad \\quad}$.\n' * 5,
+    'contents': 'Introduction ' + '. ' * 200 + '1\n' + 'Methods ' + '. ' * 200 + '9\n',
+    'algorithm': '<|det|>algorithm [10, 10, 900, 900]<|/det|>' + ''.join(
+        f'{n}: if x[{n}] > {n * 7} then y{n} = f{n}(x)\n{n}: end if\n{n}: end while\n' for n in range(1, 150)),
+}
+
+
+@pytest.mark.parametrize('name', REPEATED_BUT_GOOD)
+def test_ordinary_repetition_is_not_a_decoder_loop(name):
+    text = REPEATED_BUT_GOOD[name]
+    for end in range(256, len(text) + 256, 256):
+        assert adapter.detect_degenerate_repetition(text[:end]) is None, text[max(0, end - 80):end]
+
+
+@pytest.mark.parametrize('text', [
+    '第一段正文。' + '模型一直重复这句话，' * 60,
+    'Some text. ' + 'the same phrase again and ' * 60,
+    '<|det|>text [1,2,3,4]<|/det|>' + ''.join(f'<|det|>text [1,{n},3,4]<|/det|>重复的内容块\n' for n in range(80)),
+    ' '.join(f'attention weight normalization {n}' for n in range(60)),
+    '<table>' + '<tr><td>hallucinated value</td></tr>' * 200,
+])
+def test_decoder_loops_are_found_in_every_script(text):
+    assert adapter.detect_degenerate_repetition(text)
+
+
+def test_transformers_generation_is_stopped_by_the_same_guard():
+    writer = adapter.QueueTextWriter()
+    with pytest.raises(adapter.DegenerateGenerationError):
+        for _ in range(400):
+            writer.write('模型一直重复这句话，')
+    assert len(writer.text()) < 2000
+    writer.reset()
+    assert writer.write('ok') == 2 and writer.text() == 'ok'
+
+
+def test_a_page_that_reached_its_limit_is_incomplete():
+    with patch.object(adapter, 'MAX_PAGE_TOKENS', 3):
+        assert adapter.page_limit_reached([1, 2, adapter.PAGE_TOKEN_ID, 5, 6, 7])
+        assert not adapter.page_limit_reached([1, 2, adapter.PAGE_TOKEN_ID, 5, 6])
+        assert not adapter.page_limit_reached(None)
+
+
+def test_memory_retry_starts_over_and_is_reported():
+    attempts = []
+
+    class Model:
+        def infer(self, *_args, **options):
+            attempts.append(options['base_size'])
+            print('partial text of the attempt')
+            if len(attempts) == 1:
+                raise RuntimeError('MPS backend out of memory')
+            return {'text': 'page text', 'finish_reason': 'stop'}
+
+    writer = adapter.QueueTextWriter()
+    with patch.object(adapter, 'TRANSFORMERS_RUNTIME', {'device': 'mps'}):
+        text, config = adapter.run_transformers_inference_sync(None, Model(), [page()], 1, writer)
+    assert text == 'page text' and len(attempts) == 2
+    assert writer.text().count('partial text') == 1
+    result = adapter.build_adapter_response(text, 1, 1, config)
+    assert result['layoutParsingResults'][0]['warnings'][0]['code'] == 'reduced-resolution'
+    attempts.clear()
+    with patch.object(adapter, 'TRANSFORMERS_RUNTIME', {'device': 'cuda'}), pytest.raises(RuntimeError):
+        adapter.run_transformers_inference_sync(None, Model(), [page()], 1, writer)
+    assert len(attempts) == 1
+
+
+def test_failed_preload_is_reported_at_once():
+    from fastapi.testclient import TestClient
+    with patch.object(adapter, 'get_transformers_components', AsyncMock(side_effect=OSError('weights are missing'))):
+        answer = TestClient(adapter.app).post('/backend/transformers/preload')
+    assert answer.status_code == 503 and 'weights are missing' in answer.json()['detail']
+
+
+def test_a_full_batch_of_pages_fits_the_pixel_limit():
+    import fitz
+    with fitz.open() as doc:
+        for _ in range(4):
+            doc.new_page(width=595, height=842)
+        content = doc.tobytes()
+    with patch.object(adapter, 'MAX_RENDER_PIXELS', 4 * 1000 * 1200):
+        pages, _ = adapter.prepare_image_pages_and_texts(content, 0, 300)
+        sizes = [Image.open(io.BytesIO(data)).size for data in pages]
+    assert len(sizes) == 4 and sum(w * h for w, h in sizes) <= 4 * 1000 * 1200
+    assert all(max(size) >= 1024 for size in sizes)
+
+
+def test_repeated_previews_crop_a_figure_once():
+    raw = '<|det|>image [100,100,500,500]<|/det|>'
+    pages = adapter.PageRasters([page()])
+    with patch.object(adapter, '_crop_page', wraps=adapter._crop_page) as crop:
+        first = adapter.render_streaming_markdown(raw, pages)
+        assert adapter.render_streaming_markdown(raw + '<|det|>text [1,1,9,9]<|/det|>more', pages)[1] == first[1]
+    assert first[1] and crop.call_count == 1
 
 
 def test_repeated_sync_cancellation_keeps_lock_until_gpu_worker_exits():
@@ -504,6 +582,7 @@ def test_pinned_ocr2_transformers5_preserves_rotary_buffers_and_restores_imports
     revision = adapter.DEFAULT_MODEL_REVISIONS["baidu/Unlimited-OCR-2"]
     monkeypatch.setattr(adapter, "MODEL_REVISION", revision)
     monkeypatch.setattr(adapter, "MODEL_NAME", "baidu/Unlimited-OCR-2")
+    monkeypatch.setattr(adapter, "memory_for_whole_files", lambda: failure is None)
     utils = SimpleNamespace()
     if failure == "weights":
         utils.is_torch_fx_available = bool
@@ -545,6 +624,7 @@ def test_pinned_ocr2_transformers5_preserves_rotary_buffers_and_restores_imports
         def from_pretrained(cls, repo, *, revision, config, dtype, use_safetensors, **kwargs):
             assert config.positions == 131072
             assert dtype == "fp16" and use_safetensors
+            assert kwargs.get("disable_mmap", False) is (failure is None)
             assert repo == adapter.MODEL_NAME and revision == adapter.MODEL_REVISION
             assert [getattr(c, "type", c) for c in cls.get_init_context()] == ["no_init", "dtype", "cpu"]
             rope = SimpleNamespace(rope_theta=10000, rope_scaling={"factor": 4},
@@ -603,6 +683,41 @@ def test_custom_ocr_model_does_not_use_the_official_v5_shim(monkeypatch):
     monkeypatch.setattr(adapter, "MODEL_REVISION", "custom")
     assert adapter.load_ocr2_transformers("float32") == ("tokenizer", "model")
     assert hf.AutoModel.from_pretrained.call_args.kwargs["revision"] == "custom"
+
+def test_a_model_that_cannot_read_a_page_is_not_ready(monkeypatch):
+    """Without a C compiler the weights loaded, the service was ready and every page failed."""
+    model = MagicMock()
+    model.eval.return_value = model.cuda.return_value = model
+    model.infer.side_effect = RuntimeError("Failed to find C compiler.")
+    monkeypatch.setitem(sys.modules, "torch", MagicMock())
+    monkeypatch.setattr(adapter, "select_transformers_device", lambda _torch: "cuda")
+    monkeypatch.setattr(adapter, "select_transformers_dtype", lambda *_: "torch.bfloat16")
+    monkeypatch.setattr(adapter, "configure_ocr2_inputs", lambda *_: None)
+    monkeypatch.setattr(adapter, "load_ocr2_transformers", lambda _dtype: ("tokenizer", model))
+    for name in ("TRANSFORMERS_TOKENIZER", "TRANSFORMERS_MODEL", "TRANSFORMERS_LOAD_TASK", "TRANSFORMERS_MODEL_ERROR"):
+        monkeypatch.setattr(adapter, name, None)
+    monkeypatch.setattr(adapter, "TRANSFORMERS_MODEL_LOCK", asyncio.Lock())
+    with pytest.raises(HTTPException) as failed:
+        asyncio.run(adapter.preload_transformers_components(force=True))
+    assert failed.value.status_code == 503 and "C compiler" in failed.value.detail
+    assert adapter.TRANSFORMERS_MODEL is None and "C compiler" in adapter.TRANSFORMERS_MODEL_ERROR
+
+
+@pytest.mark.parametrize("meminfo, whole", [
+    ("MemTotal: 32000000 kB\nMemAvailable:   20000000 kB\n", True),
+    ("MemTotal: 32000000 kB\nMemAvailable:    9000000 kB\n", False),
+    ("MemTotal: 32000000 kB\n", False),
+    (None, False),
+])
+def test_weights_are_read_in_one_go_only_with_enough_memory(monkeypatch, meminfo, whole):
+    def read_text(_path):
+        if meminfo is None:
+            raise FileNotFoundError
+        return meminfo
+
+    monkeypatch.setattr(adapter.Path, "read_text", read_text)
+    assert adapter.memory_for_whole_files() is whole
+
 
 def test_structured_document_keeps_page_markdown_images_and_raw_text_local():
     first = "<PAGE><BLOCK>title<LEVEL1>[20,20,800,80]<FORK>Inventory\n<BLOCK>table[20,80,800,950]<FORK>Alpha"

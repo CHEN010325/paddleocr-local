@@ -11,15 +11,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libreoffice-common \
       default-jre \
       fonts-noto-cjk \
+      fonts-liberation \
+      fonts-crosextra-carlito \
+      fonts-crosextra-caladea \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 converter
 
 COPY requirements-bootstrap.txt ./
 RUN python -m pip install --no-cache-dir --require-hashes -r requirements-bootstrap.txt
-RUN python -m pip install --no-cache-dir \
-      fastapi==0.136.1 \
-      uvicorn==0.46.0 \
-      python-multipart==0.0.32 \
+COPY requirements-office.lock ./
+RUN python -m pip install --no-cache-dir --require-hashes --only-binary :all: -r requirements-office.lock \
     && python -m pip check
 
 COPY office_converter.py /app/office_converter.py

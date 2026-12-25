@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import httpx
 from fastapi import HTTPException
 
 import controller
@@ -59,6 +60,33 @@ class ControllerLeasePersistenceTests(unittest.IsolatedAsyncioTestCase):
             patch.object(server.time, "time", return_value=now),
         ):
             return await server.acquire_controller_ocr_lease("target")
+
+    async def test_reconcile_drops_only_leases_the_web_process_no_longer_holds(self):
+        orphan = await self.acquire_ready_lease()
+        held = {**orphan, "leaseId": "held"}
+        server._commit_controller_ocr_leases({orphan["leaseId"]: orphan, "held": held})
+        with patch.object(controller, "CONTROLLER_TOKEN", "test-token"):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=controller.app), base_url="http://controller"
+            ) as client:
+                url, body = "/ocr-leases/reconcile", {"activeLeaseIds": ["held", "never-granted"]}
+                self.assertEqual((await client.post(url, json=body)).status_code, 401)
+                self.assertEqual(server.controller_ocr_lease_count(), 2)
+                headers = {"X-Pandocr-Controller-Token": "test-token"}
+                first = await client.post(url, json=body, headers=headers)
+                second = await client.post(url, json=body, headers=headers)
+        self.assertEqual(first.json(), {"ok": True, "released": 1})
+        self.assertEqual(second.json(), {"ok": True, "released": 0})
+        persisted = json.loads(self.store_file.read_text(encoding="utf-8"))
+        self.assertEqual(list(persisted["leases"]), ["held"])
+
+    async def test_reconcile_keeps_leases_when_the_store_cannot_be_written(self):
+        await self.acquire_ready_lease()
+        with patch.object(server, "_commit_controller_ocr_leases", side_effect=OSError("disk full")):
+            with self.assertRaises(HTTPException) as raised:
+                await server.reconcile_controller_ocr_leases([])
+        self.assertEqual(raised.exception.status_code, 503)
+        self.assertEqual(server.controller_ocr_lease_count(), 1)
 
     async def test_restart_restores_permanent_lease_and_original_id_can_release_it(self):
         lease = await self.acquire_ready_lease()

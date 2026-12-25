@@ -5,6 +5,7 @@ transformers==5.27.1
 Pillow==13.0.0
 pymupdf==1.27.2.2
 fastapi==0.140.0
+starlette>=1.3.1  # Not updated on its own: earlier versions have known vulnerabilities.
 uvicorn==0.51.0
 python-multipart==0.0.32
 pypdf==7.4.2

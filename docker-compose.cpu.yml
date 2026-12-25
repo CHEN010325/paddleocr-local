@@ -7,6 +7,11 @@ x-restricted: &restricted
   security_opt: ["no-new-privileges:true"]
   tmpfs:
     - /tmp:size=1g,mode=1777
+  logging:
+    driver: json-file
+    options:
+      max-size: "20m"
+      max-file: "3"
 
 services:
   ocr:
@@ -14,6 +19,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.cpu
+    # PANDOCR_CPU_OCR_MODEL: medium, or small, which is faster and a little less accurate.
+    command: ["paddlex", "--serve", "--pipeline", "/app/pipeline-${PANDOCR_CPU_OCR_MODEL:-medium}.yaml", "--device", "cpu", "--host", "0.0.0.0", "--port", "8080"]
     restart: unless-stopped
     environment:
       PYTHONDONTWRITEBYTECODE: "1"
@@ -40,11 +47,20 @@ services:
       PANDOCR_HOST: 0.0.0.0
       PANDOCR_MODEL_CONTROL: none
       PANDOCR_MODEL_CATALOG: pp-ocrv6
+      PANDOCR_ACTIVE_MODEL_ON_START: pp-ocrv6
       PADDLE_OCR_SERVICE_URL: http://ocr:8080/ocr
       PANDOCR_OFFICE_CONVERTER_URL: ${PANDOCR_OFFICE_CONVERTER_URL:-}
       PANDOCR_TASK_DATA_DIR: /app/data/tasks
       PANDOCR_API_TOKEN: ${PANDOCR_API_TOKEN:-}
-      PANDOCR_CORS_ORIGINS: http://localhost:${PANDOCR_CPU_PORT:-8000},http://127.0.0.1:${PANDOCR_CPU_PORT:-8000}
+      PANDOCR_CORS_ORIGINS: ${PANDOCR_CORS_ORIGINS:-http://localhost:${PANDOCR_CPU_PORT:-8000},http://127.0.0.1:${PANDOCR_CPU_PORT:-8000}}
+      PANDOCR_ALLOWED_HOSTS: ${PANDOCR_ALLOWED_HOSTS:-}
+      PANDOCR_MAX_UPLOAD_MB: ${PANDOCR_MAX_UPLOAD_MB:-512}
+      PANDOCR_MAX_HTTP_BODY_MB: ${PANDOCR_MAX_HTTP_BODY_MB:-0}
+      PANDOCR_MAX_CONCURRENT_OCR: ${PANDOCR_MAX_CONCURRENT_OCR:-1}
+      PANDOCR_DOCX_FORMULA_MODE: ${PANDOCR_DOCX_FORMULA_MODE:-native}
+      PANDOCR_ENABLE_API_DOCS: ${PANDOCR_ENABLE_API_DOCS:-0}
+      PANDOCR_LOG_LEVEL: ${PANDOCR_LOG_LEVEL:-}
+      PADDLE_REQUEST_TIMEOUT: ${PADDLE_REQUEST_TIMEOUT:-3600}
     depends_on:
       ocr:
         condition: service_healthy

@@ -77,7 +77,7 @@ Windows / RTX 5070 Ti 16GB 已实测两种后端。以下是预热后的单次�
 | --- | --- |
 | 私密文档不想上传云端 | 本地 WebUI，任务和结果保存在本机 |
 | 单卡显存有限 | PP-OCRv6 / OvisOCR3，并按需切换模型 |
-| 论文、表格、公式解析 | PaddleOCR-VL 1.8 或 HPD-Parsing |
+| 论文、表格、公式解析 | PaddleOCR-VL 1.8 或 NaviDC-OCR |
 | 批量自动化 | CLI、目录批处理或 Watch Folder |
 | Apple Silicon | macOS 原生路径或 OvisOCR3 MLX |
 
@@ -89,7 +89,7 @@ Windows / RTX 5070 Ti 16GB 已实测两种后端。以下是预热后的单次�
 | Unlimited-OCR-2 | 多页连续文档、版面与表格 | 推荐 NVIDIA 16 GB | 官方 Transformers / SGLang 双后端，独立一键部署 |
 | PP-OCRv6 | 普通文字识别、低显存场景 | CPU / NVIDIA 4 GB+ | 提供独立无 GPU 部署；见 [CPU 入口](docs/cpu.md) |
 | OvisOCR3 | 文档理解、Apple Silicon | NVIDIA 8 GB+ / Apple Silicon | macOS 默认使用 MLX |
-| HPD-Parsing | 高质量文档解析 | NVIDIA 8 GB+ | 官方定制 vLLM 运行时 |
+| HPD-Parsing | 高吞吐文档解析 | NVIDIA 8 GB+ | 官方定制 vLLM 运行时 |
 | NaviDC-OCR | 复杂文档、版面、表格与公式 | NVIDIA 8 GB+ | 官方 NaviOCRClient vLLM 异步两阶段流程（可选 Transformers 后端） |
 
 数值是项目的启动兼容性参考，不代表所有文档都能在该下限稳定运行。请查看[完整硬件兼容表](docs/compatibility.md)。
@@ -106,7 +106,7 @@ Windows / RTX 5070 Ti 16GB 已实测两种后端。以下是预热后的单次�
 ```
 
 脚本会自动启动 Docker Desktop；遇到已知的 OTel socket 残留故障会定点恢复一次，
-保留模型缓存和项目数据。[恢复边界与预检说明](QUICKSTART.md)
+保留模型缓存和项目数据。[恢复边界与预检说明](QUICKSTART.md#windows--nvidia)
 
 ### 无 NVIDIA 显卡（CPU）
 
@@ -130,12 +130,11 @@ make doctor
 
 ```bash
 make doctor
-cp env.docker env.txt
-./build.sh
-./deploy.sh
+bash build.sh
+bash deploy.sh
 ```
 
-部署完成后打开 <http://localhost:8000>。六个默认逻辑模型分别受 Compose profile 保护；部署脚本只创建未运行的待机容器，由控制器启动一个选定模型。切换时必须先完整停止旧模型并释放显存，确认后才启动新模型，因此任意时刻显存只驻留当前选择的一个逻辑模型；绝不会通过裸 `docker compose up` 同时加载多个模型。首次运行需要下载镜像或模型，耗时取决于网络和所选模型。高级配置请查看 [Docker 部署文档](DOCKER_DEPLOY.md)。想先快速演示导出与恢复流程，可使用 [60 秒快速演示](docs/QUICK_DEMO.md)。
+部署完成后打开 <http://localhost:8000>。六个默认逻辑模型分别受 Compose profile 保护；部署脚本只创建未运行的待机容器，由控制器启动一个选定模型。切换时必须先完整停止旧模型并释放显存，确认后才启动新模型，因此任意时刻显存只驻留当前选择的一个逻辑模型；绝不会通过裸 `docker compose up` 同时加载多个模型。首次运行需要下载镜像或模型，耗时取决于网络和所选模型。高级配置请查看 [Docker 部署文档](DOCKER_DEPLOY.md)。第一次使用可参考[体验指南](docs/QUICK_DEMO.md)。
 
 ## 主要能力
 
@@ -146,7 +145,7 @@ cp env.docker env.txt
 - 根据显存与模型能力给出推荐模型，并支持一键切换
 - Markdown、表格、公式、代码和图片区域渲染
 - 原文件与解析结果左右对照、滚动同步
-- 历史任务搜索和本地持久化
+- 历史任务按文件名和识别内容搜索，本地持久化
 - Markdown、JSON、图片资源、可编辑 DOCX、可搜索 PDF、离线单文件 HTML 与表格 CSV / XLSX 下载
 - 中文 / 英文界面
 - FastAPI 接口与 OpenAPI 描述
@@ -156,12 +155,12 @@ cp env.docker env.txt
 
 - **没有 NVIDIA 显卡**：Apple Silicon 可选 OvisOCR3 MLX；Windows/Linux 可使用 [PP-OCRv6 CPU 入口](docs/cpu.md)。
 - **显存只有 8 GB**：优先采用 WebUI 显存预检给出的推荐模型；通常会推荐 PP-OCRv6，避免重模型在低显存模式下勉强启动。
-- **复杂论文和公式**：优先尝试 PaddleOCR-VL、OvisOCR3、HPD-Parsing。
+- **复杂论文和公式**：优先尝试 PaddleOCR-VL、NaviDC-OCR、OvisOCR3。
 
 ## 项目质量
 
-- Python：250+ 项测试，整体及核心导出模块覆盖率门禁 95%+
-- 前端：48+ 项测试，语句和分支覆盖率门禁 95%+
+- Python 与前端自动化测试，每个模块的语句覆盖率门禁 95%，前端分支覆盖率门禁 92%
+- 部署脚本用替身环境做行为测试
 - npm 与全部 Python 依赖清单进行漏洞扫描
 - Docker 镜像、Actions 和模型 revision 固定版本
 - Web、Docker 控制器和 LibreOffice 转换器隔离运行
@@ -173,7 +172,7 @@ cp env.docker env.txt
 - 一个本地入口覆盖图片、PDF、Word 和 PowerPoint，而不是为每个模型维护一套命令。
 - 单 GPU 严格串行切换，避免多个大模型意外同时占满显存。
 - 输出可继续编辑、批量处理和接入 API，适合个人工作流与内部工具。
-- 不默认上传文档或收集遥测；硬件兼容性按真实报告逐步补充。
+- 不默认上传文档，也不收集遥测，vLLM 自带的匿名使用统计已关闭；硬件兼容性按真实报告逐步补充。
 
 ## 社区与支持
 
@@ -182,6 +181,6 @@ cp env.docker env.txt
 - 想报告硬件表现：按[兼容性模板](docs/compatibility.md#提交兼容性结果)提交。
 - 想参与简单任务：在 Issues 中筛选 `good first issue`。
 
-欢迎 Star、Fork、提交 Issue 和 Pull Request。项目采用 [Apache-2.0](LICENSE) 许可证。
+欢迎 Star、Fork、提交 Issue 和 Pull Request。项目代码采用 [Apache-2.0](LICENSE) 许可证。PDF 处理使用的 PyMuPDF 采用 AGPL-3.0 或商业许可，修改后对外提供服务或分发镜像前，请先阅读[第三方说明](THIRD_PARTY_NOTICES.md)。
 
 > PaddleOCR Local 是社区项目，并非 PaddlePaddle 官方产品。PaddleOCR 及其他模型名称归各自权利人所有。

@@ -66,7 +66,7 @@ def test_legacy_restore_keeps_merged_document_aggregate(nested):
 
 def test_invalid_raw_cannot_authorize_legacy_reconstruction():
     task = legacy_task()
-    task['ocrResults'][0]['rawOutput'] = '[{"category":"chart","bbox":[0,0,1001,100],"content":"bad"}]'
+    task['ocrResults'][0]['rawOutput'] = '[{"category":"chart","bbox":[0,0,5000,100],"content":"bad"}]'
     task['ocrResults'][0].pop('taskResult')
     enrich_ovis_pdf_result(task, source_pdf())
     assert 'modelLayoutBlocks' not in task['ocrResults'][0]

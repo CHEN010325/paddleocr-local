@@ -1,3 +1,41 @@
+# A fixed project name: the folder may have any name, and a new copy in another
+# folder replaces the containers of the old one instead of colliding with them.
+name: paddleocr-local
+
+x-logging: &logging
+  # Without a limit, a container that runs for months fills the disk.
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "3"
+
+# server.py creates the same containers through the Docker API. Keep the
+# settings below in step with container_payload_for(); a test compares them.
+x-model-service: &model-service
+  restart: unless-stopped
+  logging: *logging
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+
+x-gpu-model-service: &gpu-model-service
+  <<: *model-service
+  user: root
+  # What root still needs to write to the mounted caches of another user.
+  cap_add:
+    - CHOWN
+    - DAC_OVERRIDE
+    - FOWNER
+    - KILL
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            device_ids: ["${PANDOCR_GPU_DEVICE_ID:-0}"]
+            capabilities: [gpu]
+
 x-unlimited-ocr-transformers-image: &unlimited-ocr-transformers-image
   pull_policy: build
   build:
@@ -27,14 +65,14 @@ x-hpd-parsing-adapter-image: &hpd-parsing-adapter-image
   build:
     context: .
     dockerfile: Dockerfile.hpd-parsing-adapter
-  image: pandocr-hpd-parsing-adapter:latest
+  image: ${HPD_PARSING_ADAPTER_IMAGE:-pandocr-hpd-parsing-adapter:latest}
 
 x-navidc-ocr-image: &navidc-ocr-image
   pull_policy: build
   build:
     context: .
     dockerfile: Dockerfile.navidc-ocr
-  image: pandocr-navidc-ocr:latest
+  image: ${NAVIDC_OCR_IMAGE:-pandocr-navidc-ocr:latest}
 
 services:
   pandocr-controller:
@@ -47,11 +85,12 @@ services:
         PANDOCR_GIT_COMMIT: ${PANDOCR_GIT_COMMIT:-}
     image: pandocr-web:latest
     container_name: pandocr-controller
-    command: uvicorn controller:app --host 0.0.0.0 --port 8001
+    command: uvicorn controller:app --host 0.0.0.0 --port 8001 --timeout-graceful-shutdown 6
     restart: unless-stopped
+    logging: *logging
     environment:
       - PANDOCR_MODEL_CONTROL=docker
-      - PANDOCR_MODEL_CONTROLLER_TOKEN=${PANDOCR_MODEL_CONTROLLER_TOKEN:-local-dev-controller-token}
+      - PANDOCR_MODEL_CONTROLLER_TOKEN=${PANDOCR_MODEL_CONTROLLER_TOKEN:?run scripts/prepare-runtime-env and add tmp/pandocr-runtime.env as a second --env-file}
       - PANDOCR_TASK_DATA_DIR=/app/data/tasks
       - PANDOCR_RUNTIME_SETTINGS_FILE=/app/data/runtime-settings.json
       - PANDOCR_CONTROLLER_OCR_LEASE_STORE_ENABLED=1
@@ -85,7 +124,6 @@ services:
       - UNLIMITED_OCR_BACKEND=${UNLIMITED_OCR_BACKEND:-transformers}
       - UNLIMITED_OCR_PRELOAD=${UNLIMITED_OCR_PRELOAD:-1}
       - UNLIMITED_OCR_API_PORT=${UNLIMITED_OCR_API_PORT:-8083}
-      - UNLIMITED_OCR_SGLANG_PORT=${UNLIMITED_OCR_SGLANG_PORT:-10000}
       - UNLIMITED_OCR_CONTEXT_LENGTH=${UNLIMITED_OCR_CONTEXT_LENGTH:-32768}
       - UNLIMITED_OCR_MEM_FRACTION_STATIC=${UNLIMITED_OCR_MEM_FRACTION_STATIC:-0.65}
       - UNLIMITED_OCR_MAX_TOKENS=${UNLIMITED_OCR_MAX_TOKENS:-28672}
@@ -106,15 +144,15 @@ services:
       - OVISOCR3_MAX_RENDER_PIXELS=${OVISOCR3_MAX_RENDER_PIXELS:-60000000}
       - OVISOCR3_MIN_PIXELS=${OVISOCR3_MIN_PIXELS:-200704}
       - OVISOCR2_MAX_PAGES_PER_REQUEST=${OVISOCR3_MAX_PAGES_PER_REQUEST:-${OVISOCR2_MAX_PAGES_PER_REQUEST:-50}}
-      - OVISOCR3_BACKEND=${OVISOCR3_BACKEND:-vllm}
+      - OVISOCR3_BACKEND=${OVISOCR3_BACKEND:-}
       - OVISOCR3_DOCKERFILE=${OVISOCR3_DOCKERFILE:-Dockerfile.ovisocr3}
       - OVISOCR3_IMAGE=${OVISOCR3_IMAGE:-}
-      - OVISOCR3_TRANSFORMERS_DTYPE=${OVISOCR3_TRANSFORMERS_DTYPE:-auto}
+      - OVISOCR3_TRANSFORMERS_DTYPE=${OVISOCR3_TRANSFORMERS_DTYPE:-}
       - OVISOCR3_TRANSFORMERS_DEVICE=${OVISOCR3_TRANSFORMERS_DEVICE:-auto}
-      - OVISOCR3_MAX_PIXELS=${OVISOCR3_MAX_PIXELS:-8294400}
-      - OVISOCR3_RELEASE_CUDA_CACHE=${OVISOCR3_RELEASE_CUDA_CACHE:-0}
+      - OVISOCR3_MAX_PIXELS=${OVISOCR3_MAX_PIXELS:-}
+      - OVISOCR3_RELEASE_CUDA_CACHE=${OVISOCR3_RELEASE_CUDA_CACHE:-}
       - OVISOCR3_DOCUMENT_TOOL_MAX_TOKENS=${OVISOCR3_DOCUMENT_TOOL_MAX_TOKENS:-2048}
-      - OVISOCR3_ATTENTION_IMPLEMENTATION=${OVISOCR3_ATTENTION_IMPLEMENTATION:-auto}
+      - OVISOCR3_ATTENTION_IMPLEMENTATION=${OVISOCR3_ATTENTION_IMPLEMENTATION:-}
       - OVISOCR2_API_PORT=${OVISOCR3_API_PORT:-${OVISOCR2_API_PORT:-8084}}
       - HPD_PARSING_MODEL_NAME=${HPD_PARSING_MODEL_NAME:-PaddlePaddle/HPD-Parsing}
       - HPD_PARSING_MODEL_REVISION=${HPD_PARSING_MODEL_REVISION:-91de80054c23ab4238e3d7073fa2b83c2a7e301e}
@@ -131,7 +169,7 @@ services:
       - NAVIDC_OCR_MAX_IMAGE_EDGE=${NAVIDC_OCR_MAX_IMAGE_EDGE:-8000}
       - NAVIDC_OCR_MAX_CONCURRENCY=${NAVIDC_OCR_MAX_CONCURRENCY:-8}
       - NAVIDC_OCR_MAX_MODEL_LEN=${NAVIDC_OCR_MAX_MODEL_LEN:-32768}
-      - NAVIDC_OCR_GPU_MEMORY_UTILIZATION=${NAVIDC_OCR_GPU_MEMORY_UTILIZATION:-0.90}
+      - NAVIDC_OCR_GPU_MEMORY_UTILIZATION=${NAVIDC_OCR_GPU_MEMORY_UTILIZATION:-auto}
       - NAVIDC_OCR_LAYOUT_MODE=${NAVIDC_OCR_LAYOUT_MODE:-Detection}
       - NAVIDC_OCR_DTYPE=${NAVIDC_OCR_DTYPE:-bfloat16}
       - NAVIDC_OCR_BACKEND=${NAVIDC_OCR_BACKEND:-vllm-async-engine}
@@ -158,6 +196,10 @@ services:
       - OVISOCR2_PDF_DPI=${OVISOCR3_PDF_DPI:-${OVISOCR2_PDF_DPI:-200}}
       - OVISOCR2_GDN_PREFILL_BACKEND=${OVISOCR3_GDN_PREFILL_BACKEND:-${OVISOCR2_GDN_PREFILL_BACKEND:-triton}}
       - HF_ENDPOINT=${HF_ENDPOINT:-https://huggingface.co}
+      - PADDLEOCR_VL_API_PORT=${PADDLEOCR_VL_API_PORT:-8081}
+      - PPOCR_V6_API_PORT=${PPOCR_V6_API_PORT:-8082}
+      - HPD_PARSING_ADAPTER_IMAGE=${HPD_PARSING_ADAPTER_IMAGE:-}
+      - NAVIDC_OCR_IMAGE=${NAVIDC_OCR_IMAGE:-}
       - HPD_PARSING_SERVED_MODEL_NAME=${HPD_PARSING_SERVED_MODEL_NAME:-HPD-Parsing}
       - HPD_PARSING_MAX_MODEL_LEN=${HPD_PARSING_MAX_MODEL_LEN:-16384}
       - HPD_PARSING_GPU_MEMORY_UTILIZATION=${HPD_PARSING_GPU_MEMORY_UTILIZATION:-auto}
@@ -166,8 +208,10 @@ services:
       - HPD_PARSING_PDF_DPI=${HPD_PARSING_PDF_DPI:-200}
       - HPD_PARSING_MAX_PAGES_PER_REQUEST=${HPD_PARSING_MAX_PAGES_PER_REQUEST:-50}
       - HPD_PARSING_MAX_RENDER_PIXELS=${HPD_PARSING_MAX_RENDER_PIXELS:-60000000}
+      - HPD_PARSING_MAX_PAGE_EDGE=${HPD_PARSING_MAX_PAGE_EDGE:-4096}
       - HPD_PARSING_MAX_CONCURRENCY=${HPD_PARSING_MAX_CONCURRENCY:-1}
       - HPD_PARSING_REQUEST_TIMEOUT=${HPD_PARSING_REQUEST_TIMEOUT:-1200}
+      - UNLIMITED_OCR_SGLANG_CUDA_BASE_IMAGE=${UNLIMITED_OCR_SGLANG_CUDA_BASE_IMAGE:-}
       - UNLIMITED_OCR_SGLANG_WHEEL_URL=${UNLIMITED_OCR_SGLANG_WHEEL_URL:-https://huggingface.co/baidu/Unlimited-OCR-2/resolve/9cf077c4b206e0e2a31879df937b0b0bcba3661c/wheel/sglang-0.5.20.dev10%2Bg8d62f5fb9c-py3-none-any.whl?download=true#sha256=a3f3e2c94e09de90b61b43d01475fd5d1aa818d16eec05204b8079c09c2ba70d}
       - PANDOCR_MAX_CONCURRENT_OCR=${PANDOCR_MAX_CONCURRENT_OCR:-1}
     volumes:
@@ -200,6 +244,7 @@ services:
       - ./ovisocr3_reference.py:/app/ovisocr3_reference.py:ro
       - ./requirements-ovisocr3-render.txt:/app/requirements-ovisocr3-render.txt:ro
       - ./requirements-bootstrap.txt:/app/requirements-bootstrap.txt:ro
+      - ./requirements-hpd-adapter.lock:/app/requirements-hpd-adapter.lock:ro
       - ./hpd_parsing_adapter.py:/app/hpd_parsing_adapter.py:ro
       - ./Dockerfile.hpd-parsing-adapter:/app/Dockerfile.hpd-parsing-adapter:ro
       - ./navidc_ocr_adapter.py:/app/navidc_ocr_adapter.py:ro
@@ -232,12 +277,19 @@ services:
     image: pandocr-office-converter:latest
     container_name: pandocr-office-converter
     restart: unless-stopped
+    logging: *logging
     environment:
       - PANDOCR_MAX_UPLOAD_MB=${PANDOCR_MAX_UPLOAD_MB:-512}
       - PANDOCR_MAX_HTTP_BODY_MB=${PANDOCR_MAX_HTTP_BODY_MB:-0}
+      - PANDOCR_OFFICE_TIMEOUT_SECONDS=${PANDOCR_OFFICE_TIMEOUT_SECONDS:-180}
+      - PANDOCR_OFFICE_CONCURRENCY=${PANDOCR_OFFICE_CONCURRENCY:-2}
     read_only: true
     tmpfs:
-      - /tmp:size=1g,mode=1777
+      # Holds the upload, its unpacked parts and the finished PDF.
+      - /tmp:size=${PANDOCR_OFFICE_TMP_SIZE:-2g},mode=1777
+    # A hostile document must not exhaust the machine that also runs the models.
+    mem_limit: ${PANDOCR_OFFICE_MEMORY:-4g}
+    pids_limit: 512
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -252,12 +304,22 @@ services:
       - pandocr-document-network
 
   paddleocr-vlm-server:
+    <<: *gpu-model-service
     profiles: ["paddleocr-vl"]
     image: ccr-2vdh3abv-pub.cnc.bj.baidubce.com/paddlepaddle/paddleocr-genai-${VLM_BACKEND:-vllm}-server:${VLM_IMAGE_TAG_SUFFIX:-paddleocr3.8-nvidia-gpu-vllm0.19.0-offline}${VLM_IMAGE_DIGEST:-}
     container_name: paddleocr-vlm-server
     shm_size: 64g
     command: /bin/bash /home/paddleocr/start-vlm.sh
     environment:
+      - CUDA_VISIBLE_DEVICES=0
+      - VLLM_NO_USAGE_STATS=1
+      - DO_NOT_TRACK=1
+      - HF_HUB_DISABLE_TELEMETRY=1
+      # Compiled GPU code stays on the host. New containers then start minutes faster.
+      - CUDA_CACHE_PATH=/home/paddleocr/.paddleocr/compiled-vlm/cuda
+      - CUDA_CACHE_MAXSIZE=4294967296
+      - TRITON_CACHE_DIR=/home/paddleocr/.paddleocr/compiled-vlm/triton
+      - VLLM_CACHE_ROOT=/home/paddleocr/.paddleocr/compiled-vlm/vllm
       - PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True
       - PADDLEOCR_VL_MODEL_NAME=${PADDLEOCR_VL_MODEL_NAME:-PaddleOCR-VL-1.8-0.9B}
       - PANDOCR_VLLM_MIN_TOTAL_MIB=${PANDOCR_VLLM_MIN_TOTAL_MIB:-11264}
@@ -265,15 +327,6 @@ services:
       - PANDOCR_VLLM_RESERVE_MIB=${PANDOCR_VLLM_RESERVE_MIB:-6144}
       - PANDOCR_VLLM_PREFERRED_MIB=${PANDOCR_VLLM_PREFERRED_MIB:-8704}
       - PANDOCR_VLLM_MAX_RATIO=${PANDOCR_VLLM_MAX_RATIO:-0.88}
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              device_ids: ["${PANDOCR_GPU_DEVICE_ID:-0}"]
-              capabilities: [gpu]
-    user: root
-    restart: unless-stopped
     volumes:
       - ./model_cache_ocr:/home/paddleocr/.paddleocr
       - ./start-vlm.sh:/home/paddleocr/start-vlm.sh:ro
@@ -287,30 +340,30 @@ services:
       - paddleocr-network
 
   paddleocr-vl-api:
+    <<: *gpu-model-service
     profiles: ["paddleocr-vl"]
     image: ccr-2vdh3abv-pub.cnc.bj.baidubce.com/paddlepaddle/paddleocr-vl:${API_IMAGE_TAG_SUFFIX:-paddleocr3.8-nvidia-gpu-offline}${API_IMAGE_DIGEST:-}
     container_name: paddleocr-vl-api
     shm_size: 64g
     ports:
-      - "127.0.0.1:8081:8080"
+      - "127.0.0.1:${PADDLEOCR_VL_API_PORT:-8081}:8080"
     depends_on:
       paddleocr-vlm-server:
         condition: service_healthy
     environment:
+      - CUDA_VISIBLE_DEVICES=0
+      - VLLM_NO_USAGE_STATS=1
+      - DO_NOT_TRACK=1
+      - HF_HUB_DISABLE_TELEMETRY=1
+      - CUDA_CACHE_PATH=/home/paddleocr/.paddleocr/compiled-api/cuda
+      - CUDA_CACHE_MAXSIZE=4294967296
+      - TRITON_CACHE_DIR=/home/paddleocr/.paddleocr/compiled-api/triton
+      - VLLM_CACHE_ROOT=/home/paddleocr/.paddleocr/compiled-api/vllm
       - VLM_BACKEND=${VLM_BACKEND:-vllm}
       - PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              device_ids: ["${PANDOCR_GPU_DEVICE_ID:-0}"]
-              capabilities: [gpu]
-    user: root
-    restart: unless-stopped
     volumes:
       - ./model_cache_ocr:/home/paddleocr/.paddleocr
-      - ./pipeline_config_vllm.yaml:/home/paddleocr/pipeline_config_vllm.yaml
+      - ./pipeline_config_vllm.yaml:/home/paddleocr/pipeline_config_vllm.yaml:ro
     command: /bin/bash -c "paddlex --serve --pipeline /home/paddleocr/pipeline_config_${VLM_BACKEND:-vllm}.yaml"
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://localhost:8080/health || exit 1"]
@@ -322,6 +375,7 @@ services:
       - paddleocr-network
 
   paddleocr-ocr-api:
+    <<: *gpu-model-service
     profiles: ["pp-ocrv6"]
     pull_policy: build
     build:
@@ -333,18 +387,17 @@ services:
     image: pandocr-ocr-api:latest
     container_name: paddleocr-ocr-api
     ports:
-      - "127.0.0.1:8082:8080"
+      - "127.0.0.1:${PPOCR_V6_API_PORT:-8082}:8080"
     environment:
+      - CUDA_VISIBLE_DEVICES=0
+      - VLLM_NO_USAGE_STATS=1
+      - DO_NOT_TRACK=1
+      - HF_HUB_DISABLE_TELEMETRY=1
+      - CUDA_CACHE_PATH=/home/paddleocr/.paddleocr/compiled-api/cuda
+      - CUDA_CACHE_MAXSIZE=4294967296
+      - TRITON_CACHE_DIR=/home/paddleocr/.paddleocr/compiled-api/triton
+      - VLLM_CACHE_ROOT=/home/paddleocr/.paddleocr/compiled-api/vllm
       - PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              device_ids: ["${PANDOCR_GPU_DEVICE_ID:-0}"]
-              capabilities: [gpu]
-    user: root
-    restart: unless-stopped
     volumes:
       - ./model_cache_ppocrv6:/home/paddleocr/.paddlex
       - ./model_cache_ppocrv6_ocr:/home/paddleocr/.paddleocr
@@ -360,14 +413,21 @@ services:
       - paddleocr-network
 
   unlimited-ocr-sglang:
-    <<: *unlimited-ocr-sglang-image
+    <<: [*gpu-model-service, *unlimited-ocr-sglang-image]
     profiles: ["unlimited-ocr"]
     container_name: unlimited-ocr-sglang
-    ports:
-      - "127.0.0.1:${UNLIMITED_OCR_SGLANG_PORT:-10000}:10000"
+    # No host port: SGLang has no authentication and only the adapter uses it.
     environment:
-      - HF_HOME=/root/.cache/huggingface
       - CUDA_VISIBLE_DEVICES=0
+      - VLLM_NO_USAGE_STATS=1
+      - DO_NOT_TRACK=1
+      - HF_HUB_DISABLE_TELEMETRY=1
+      - CUDA_CACHE_PATH=/root/.cache/huggingface/compiled-sglang/cuda
+      - CUDA_CACHE_MAXSIZE=4294967296
+      - TRITON_CACHE_DIR=/root/.cache/huggingface/compiled-sglang/triton
+      - VLLM_CACHE_ROOT=/root/.cache/huggingface/compiled-sglang/vllm
+      - HF_HOME=/root/.cache/huggingface
+      - HF_ENDPOINT=${HF_ENDPOINT:-https://huggingface.co}
       - SGLANG_UOCR_EANABLE_DOC_LIMIT=1
       - SGLANG_UOCR_DOC_GUNDAM_PAGE_WINDOW=10
       - SGLANG_UOCR_DOC_BASE_PAGE_WINDOW=10
@@ -380,20 +440,14 @@ services:
       - SGLANG_UOCR_GRAPH_METADATA_INPUTS=1
       - SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=0
       - PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              device_ids: ["${PANDOCR_GPU_DEVICE_ID:-0}"]
-              capabilities: [gpu]
-    user: root
-    restart: unless-stopped
     shm_size: "32gb"
     volumes:
       - ./model_cache_unlimited_ocr:/root/.cache/huggingface
+    # The same as SGLANG_LAUNCH in server.py: read the weights in one go if 14 GiB are free.
     command: >
-      python3 -m sglang.launch_server
+      sh -c 'awk "/^MemAvailable/ {exit (\$$2 < 14680064)}" /proc/meminfo
+      && set -- "$$@" --weight-loader-disable-mmap;
+      exec python3 -m sglang.launch_server "$$@"' sglang
       --model-path ${UNLIMITED_OCR_MODEL_NAME:-baidu/Unlimited-OCR-2}
       --revision ${UNLIMITED_OCR_MODEL_REVISION:-9cf077c4b206e0e2a31879df937b0b0bcba3661c}
       --served-model-name ${UNLIMITED_OCR_SERVED_MODEL_NAME:-Unlimited-OCR-2}
@@ -427,13 +481,22 @@ services:
       - paddleocr-network
 
   unlimited-ocr-api:
-    <<: *unlimited-ocr-transformers-image
+    <<: [*gpu-model-service, *unlimited-ocr-transformers-image]
     profiles: ["unlimited-ocr"]
     container_name: unlimited-ocr-api
     ports:
       - "127.0.0.1:${UNLIMITED_OCR_API_PORT:-8083}:8080"
     environment:
+      - CUDA_VISIBLE_DEVICES=0
+      - VLLM_NO_USAGE_STATS=1
+      - DO_NOT_TRACK=1
+      - HF_HUB_DISABLE_TELEMETRY=1
+      - CUDA_CACHE_PATH=/root/.cache/huggingface/compiled-transformers/cuda
+      - CUDA_CACHE_MAXSIZE=4294967296
+      - TRITON_CACHE_DIR=/root/.cache/huggingface/compiled-transformers/triton
+      - VLLM_CACHE_ROOT=/root/.cache/huggingface/compiled-transformers/vllm
       - HF_HOME=/root/.cache/huggingface
+      - HF_ENDPOINT=${HF_ENDPOINT:-https://huggingface.co}
       - UNLIMITED_OCR_BACKEND=${UNLIMITED_OCR_BACKEND:-transformers}
       - UNLIMITED_OCR_PRELOAD=${UNLIMITED_OCR_PRELOAD:-1}
       - UNLIMITED_OCR_SGLANG_URL=http://unlimited-ocr-sglang:10000
@@ -456,21 +519,10 @@ services:
       - UNLIMITED_OCR_SUPPORTED_BACKENDS=${UNLIMITED_OCR_SUPPORTED_BACKENDS:-transformers,sglang}
       - UNLIMITED_OCR_RECOMMENDED_PDF_BATCH_SIZE=${UNLIMITED_OCR_RECOMMENDED_PDF_BATCH_SIZE:-5}
       - UNLIMITED_OCR_MINIMUM_FREE_MIB=${UNLIMITED_OCR_MINIMUM_FREE_MIB:-6656}
-      - PANDOCR_RUNTIME_SETTINGS_FILE=/app/data/runtime-settings.json
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              device_ids: ["${PANDOCR_GPU_DEVICE_ID:-0}"]
-              capabilities: [gpu]
-    user: root
-    restart: unless-stopped
     volumes:
       - ./ocr_pages.py:/app/ocr_pages.py:ro
       - ./unlimited_ocr_adapter.py:/app/unlimited_ocr_adapter.py:ro
       - ./model_cache_unlimited_ocr:/root/.cache/huggingface
-      - ./data:/app/data
     command: uvicorn unlimited_ocr_adapter:app --host 0.0.0.0 --port 8080
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://localhost:8080/health || exit 1"]
@@ -482,33 +534,37 @@ services:
       - paddleocr-network
 
   ovisocr2-api:
-    <<: *ovisocr2-image
+    <<: [*gpu-model-service, *ovisocr2-image]
     profiles: ["ovisocr2"]
     container_name: ovisocr2-api
     ports:
       - "127.0.0.1:${OVISOCR3_API_PORT:-${OVISOCR2_API_PORT:-8084}}:8080"
     environment:
-      - HF_HOME=/root/.cache/huggingface
       - CUDA_VISIBLE_DEVICES=0
+      - VLLM_NO_USAGE_STATS=1
+      - DO_NOT_TRACK=1
+      - HF_HUB_DISABLE_TELEMETRY=1
+      - CUDA_CACHE_PATH=/root/.cache/vllm/cuda
+      - CUDA_CACHE_MAXSIZE=4294967296
+      - TRITON_CACHE_DIR=/root/.cache/vllm/triton
+      - VLLM_CACHE_ROOT=/root/.cache/vllm
+      - HF_HOME=/root/.cache/huggingface
+      - HF_ENDPOINT=${HF_ENDPOINT:-https://huggingface.co}
       - VLLM_USE_FLASHINFER_SAMPLER=0
       - OVISOCR2_MODEL_NAME=${OVISOCR3_MODEL_NAME:-${OVISOCR2_MODEL_NAME:-ATH-MaaS/OvisOCR3}}
       - OVISOCR2_MODEL_REVISION=${OVISOCR3_MODEL_REVISION:-${OVISOCR2_MODEL_REVISION:-4833d5d2afa6e769ee933f024504d67ace80a24c}}
-      - OVISOCR3_MODEL_NAME=${OVISOCR3_MODEL_NAME:-}
-      - OVISOCR3_MODEL_REVISION=${OVISOCR3_MODEL_REVISION:-}
       - OVISOCR3_OUTPUT_FORMAT=${OVISOCR3_OUTPUT_FORMAT:-structured}
       - OVISOCR3_MAX_DOCUMENT_PAGES=${OVISOCR3_MAX_DOCUMENT_PAGES:-400}
       - OVISOCR3_MAX_RENDER_PIXELS=${OVISOCR3_MAX_RENDER_PIXELS:-60000000}
       - OVISOCR3_MIN_PIXELS=${OVISOCR3_MIN_PIXELS:-200704}
       - OVISOCR2_MAX_PAGES_PER_REQUEST=${OVISOCR3_MAX_PAGES_PER_REQUEST:-${OVISOCR2_MAX_PAGES_PER_REQUEST:-50}}
-      - OVISOCR3_BACKEND=${OVISOCR3_BACKEND:-vllm}
-      - OVISOCR3_DOCKERFILE=${OVISOCR3_DOCKERFILE:-Dockerfile.ovisocr3}
-      - OVISOCR3_IMAGE=${OVISOCR3_IMAGE:-}
-      - OVISOCR3_TRANSFORMERS_DTYPE=${OVISOCR3_TRANSFORMERS_DTYPE:-auto}
+      - OVISOCR3_BACKEND=${OVISOCR3_BACKEND:-}
+      - OVISOCR3_TRANSFORMERS_DTYPE=${OVISOCR3_TRANSFORMERS_DTYPE:-}
       - OVISOCR3_TRANSFORMERS_DEVICE=${OVISOCR3_TRANSFORMERS_DEVICE:-auto}
-      - OVISOCR3_MAX_PIXELS=${OVISOCR3_MAX_PIXELS:-8294400}
-      - OVISOCR3_RELEASE_CUDA_CACHE=${OVISOCR3_RELEASE_CUDA_CACHE:-0}
+      - OVISOCR3_MAX_PIXELS=${OVISOCR3_MAX_PIXELS:-}
+      - OVISOCR3_RELEASE_CUDA_CACHE=${OVISOCR3_RELEASE_CUDA_CACHE:-}
       - OVISOCR3_DOCUMENT_TOOL_MAX_TOKENS=${OVISOCR3_DOCUMENT_TOOL_MAX_TOKENS:-2048}
-      - OVISOCR3_ATTENTION_IMPLEMENTATION=${OVISOCR3_ATTENTION_IMPLEMENTATION:-auto}
+      - OVISOCR3_ATTENTION_IMPLEMENTATION=${OVISOCR3_ATTENTION_IMPLEMENTATION:-}
       - OVISOCR2_KV_CACHE_MEMORY_MB=${OVISOCR3_KV_CACHE_MEMORY_MB:-${OVISOCR2_KV_CACHE_MEMORY_MB:-512}}
       - OVISOCR2_STARTUP_MEMORY_FRACTION=${OVISOCR3_STARTUP_MEMORY_FRACTION:-${OVISOCR2_STARTUP_MEMORY_FRACTION:-0.50}}
       - OVISOCR2_MAX_MODEL_LEN=${OVISOCR3_MAX_MODEL_LEN:-${OVISOCR2_MAX_MODEL_LEN:-32768}}
@@ -516,15 +572,6 @@ services:
       - OVISOCR2_MAX_TOKENS=${OVISOCR3_MAX_TOKENS:-${OVISOCR2_MAX_TOKENS:-16384}}
       - OVISOCR2_PDF_DPI=${OVISOCR3_PDF_DPI:-${OVISOCR2_PDF_DPI:-200}}
       - OVISOCR2_GDN_PREFILL_BACKEND=${OVISOCR3_GDN_PREFILL_BACKEND:-${OVISOCR2_GDN_PREFILL_BACKEND:-triton}}
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              device_ids: ["${PANDOCR_GPU_DEVICE_ID:-0}"]
-              capabilities: [gpu]
-    user: root
-    restart: unless-stopped
     shm_size: "16gb"
     volumes:
       - ./model_cache_ovisocr3:/root/.cache/huggingface
@@ -540,31 +587,30 @@ services:
       - paddleocr-network
 
   hpd-parsing-server:
+    <<: *gpu-model-service
     profiles: ["hpd-parsing"]
     image: ${HPD_PARSING_IMAGE:-ccr-2vdh3abv-pub.cnc.bj.baidubce.com/paddlepaddle/hpd-parsing-vllm:latest-nvidia-gpu@sha256:87496aa5dd702a7df6c70bb00c29d5bf8d1a0f0505d66b613fafa6f71cd72de2}
     container_name: hpd-parsing-server
-    user: root
     entrypoint: ["/bin/bash"]
     command: ["/home/hpd/start-pandocr.sh"]
     environment:
+      - CUDA_VISIBLE_DEVICES=0
+      - VLLM_NO_USAGE_STATS=1
+      - DO_NOT_TRACK=1
+      - HF_HUB_DISABLE_TELEMETRY=1
+      - CUDA_CACHE_PATH=/home/hpd/.cache/huggingface/compiled/cuda
+      - CUDA_CACHE_MAXSIZE=4294967296
+      - TRITON_CACHE_DIR=/home/hpd/.cache/huggingface/compiled/triton
+      - VLLM_CACHE_ROOT=/home/hpd/.cache/huggingface/compiled/vllm
       - HF_HOME=/home/hpd/.cache/huggingface
       - HF_ENDPOINT=${HF_ENDPOINT:-https://huggingface.co}
       - MAX_PATCHES_WITH_RESIZE=true
-      - CUDA_VISIBLE_DEVICES=0
       - HPD_PARSING_MODEL_NAME=${HPD_PARSING_MODEL_NAME:-PaddlePaddle/HPD-Parsing}
       - HPD_PARSING_MODEL_REVISION=${HPD_PARSING_MODEL_REVISION:-91de80054c23ab4238e3d7073fa2b83c2a7e301e}
       - HPD_PARSING_SERVED_MODEL_NAME=${HPD_PARSING_SERVED_MODEL_NAME:-HPD-Parsing}
       - HPD_PARSING_MAX_MODEL_LEN=${HPD_PARSING_MAX_MODEL_LEN:-16384}
       - HPD_PARSING_GPU_MEMORY_UTILIZATION=${HPD_PARSING_GPU_MEMORY_UTILIZATION:-auto}
       - HPD_PARSING_GPU_MEMORY_TARGET_MIB=${HPD_PARSING_GPU_MEMORY_TARGET_MIB:-6656}
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              device_ids: ["${PANDOCR_GPU_DEVICE_ID:-0}"]
-              capabilities: [gpu]
-    restart: unless-stopped
     shm_size: "32gb"
     volumes:
       - ./model_cache_hpd_parsing:/home/hpd/.cache/huggingface
@@ -581,7 +627,7 @@ services:
       - paddleocr-network
 
   hpd-parsing-api:
-    <<: *hpd-parsing-adapter-image
+    <<: [*model-service, *hpd-parsing-adapter-image]
     profiles: ["hpd-parsing"]
     container_name: hpd-parsing-api
     ports:
@@ -593,12 +639,12 @@ services:
       - HPD_PARSING_PDF_DPI=${HPD_PARSING_PDF_DPI:-200}
       - HPD_PARSING_MAX_PAGES_PER_REQUEST=${HPD_PARSING_MAX_PAGES_PER_REQUEST:-50}
       - HPD_PARSING_MAX_RENDER_PIXELS=${HPD_PARSING_MAX_RENDER_PIXELS:-60000000}
+      - HPD_PARSING_MAX_PAGE_EDGE=${HPD_PARSING_MAX_PAGE_EDGE:-4096}
       - HPD_PARSING_MAX_CONCURRENCY=${HPD_PARSING_MAX_CONCURRENCY:-1}
       - HPD_PARSING_REQUEST_TIMEOUT=${HPD_PARSING_REQUEST_TIMEOUT:-1200}
     depends_on:
       hpd-parsing-server:
         condition: service_healthy
-    restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8080/health')\" || exit 1"]
       interval: 30s
@@ -609,14 +655,22 @@ services:
       - paddleocr-network
 
   navidc-ocr-api:
-    <<: *navidc-ocr-image
+    <<: [*gpu-model-service, *navidc-ocr-image]
     profiles: ["navidc-ocr"]
     container_name: navidc-ocr-api
     ports:
       - "127.0.0.1:${NAVIDC_OCR_API_PORT:-8086}:8080"
     environment:
-      - HF_HOME=/root/.cache/huggingface
       - CUDA_VISIBLE_DEVICES=0
+      - VLLM_NO_USAGE_STATS=1
+      - DO_NOT_TRACK=1
+      - HF_HUB_DISABLE_TELEMETRY=1
+      - CUDA_CACHE_PATH=/root/.cache/huggingface/compiled/cuda
+      - CUDA_CACHE_MAXSIZE=4294967296
+      - TRITON_CACHE_DIR=/root/.cache/huggingface/compiled/triton
+      - VLLM_CACHE_ROOT=/root/.cache/huggingface/compiled/vllm
+      - HF_HOME=/root/.cache/huggingface
+      - HF_ENDPOINT=${HF_ENDPOINT:-https://huggingface.co}
       - NAVIDC_OCR_MODEL_NAME=${NAVIDC_OCR_MODEL_NAME:-StarDoc-AI/NaviDC-OCR}
       - NAVIDC_OCR_MODEL_REVISION=${NAVIDC_OCR_MODEL_REVISION:-c7179051a52a0a54a549388de89c6aa715cfd0af}
       - NAVIDC_OCR_SOURCE_REVISION=${NAVIDC_OCR_SOURCE_REVISION:-737e185c7b74288091cd4395ea80c14b1f71422b}
@@ -628,18 +682,9 @@ services:
       - NAVIDC_OCR_MAX_IMAGE_EDGE=${NAVIDC_OCR_MAX_IMAGE_EDGE:-8000}
       - NAVIDC_OCR_MAX_CONCURRENCY=${NAVIDC_OCR_MAX_CONCURRENCY:-8}
       - NAVIDC_OCR_MAX_MODEL_LEN=${NAVIDC_OCR_MAX_MODEL_LEN:-32768}
-      - NAVIDC_OCR_GPU_MEMORY_UTILIZATION=${NAVIDC_OCR_GPU_MEMORY_UTILIZATION:-0.90}
+      - NAVIDC_OCR_GPU_MEMORY_UTILIZATION=${NAVIDC_OCR_GPU_MEMORY_UTILIZATION:-auto}
       - NAVIDC_OCR_LAYOUT_MODE=${NAVIDC_OCR_LAYOUT_MODE:-Detection}
       - NAVIDC_OCR_BACKEND=${NAVIDC_OCR_BACKEND:-vllm-async-engine}
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              device_ids: ["${PANDOCR_GPU_DEVICE_ID:-0}"]
-              capabilities: [gpu]
-    user: root
-    restart: unless-stopped
     shm_size: "16gb"
     volumes:
       - ./model_cache_navidc_ocr:/root/.cache/huggingface
@@ -669,8 +714,9 @@ services:
       pandocr-office-converter:
         condition: service_healthy
     ports:
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:${PANDOCR_WEB_PORT:-8000}:8000"
     restart: unless-stopped
+    logging: *logging
     environment:
       - PANDOCR_HOST=0.0.0.0
       - PADDLE_SERVICE_URL=http://paddleocr-vl-api:8080/layout-parsing
@@ -688,7 +734,6 @@ services:
       - UNLIMITED_OCR_BACKEND=${UNLIMITED_OCR_BACKEND:-transformers}
       - UNLIMITED_OCR_PRELOAD=${UNLIMITED_OCR_PRELOAD:-1}
       - UNLIMITED_OCR_API_PORT=${UNLIMITED_OCR_API_PORT:-8083}
-      - UNLIMITED_OCR_SGLANG_PORT=${UNLIMITED_OCR_SGLANG_PORT:-10000}
       - UNLIMITED_OCR_CONTEXT_LENGTH=${UNLIMITED_OCR_CONTEXT_LENGTH:-32768}
       - UNLIMITED_OCR_MEM_FRACTION_STATIC=${UNLIMITED_OCR_MEM_FRACTION_STATIC:-0.65}
       - UNLIMITED_OCR_MAX_TOKENS=${UNLIMITED_OCR_MAX_TOKENS:-28672}
@@ -697,6 +742,7 @@ services:
       - UNLIMITED_OCR_SUPPORTED_BACKENDS=${UNLIMITED_OCR_SUPPORTED_BACKENDS:-transformers,sglang}
       - UNLIMITED_OCR_RECOMMENDED_PDF_BATCH_SIZE=${UNLIMITED_OCR_RECOMMENDED_PDF_BATCH_SIZE:-5}
       - UNLIMITED_OCR_MINIMUM_FREE_MIB=${UNLIMITED_OCR_MINIMUM_FREE_MIB:-6656}
+      - UNLIMITED_OCR_SGLANG_CUDA_BASE_IMAGE=${UNLIMITED_OCR_SGLANG_CUDA_BASE_IMAGE:-}
       - UNLIMITED_OCR_SGLANG_WHEEL_URL=${UNLIMITED_OCR_SGLANG_WHEEL_URL:-https://huggingface.co/baidu/Unlimited-OCR-2/resolve/9cf077c4b206e0e2a31879df937b0b0bcba3661c/wheel/sglang-0.5.20.dev10%2Bg8d62f5fb9c-py3-none-any.whl?download=true#sha256=a3f3e2c94e09de90b61b43d01475fd5d1aa818d16eec05204b8079c09c2ba70d}
       - PADDLEOCR_VL_MODEL_NAME=${PADDLEOCR_VL_MODEL_NAME:-PaddleOCR-VL-1.8-0.9B}
       - PANDOCR_VLLM_MIN_TOTAL_MIB=${PANDOCR_VLLM_MIN_TOTAL_MIB:-11264}
@@ -716,15 +762,15 @@ services:
       - OVISOCR3_MAX_RENDER_PIXELS=${OVISOCR3_MAX_RENDER_PIXELS:-60000000}
       - OVISOCR3_MIN_PIXELS=${OVISOCR3_MIN_PIXELS:-200704}
       - OVISOCR2_MAX_PAGES_PER_REQUEST=${OVISOCR3_MAX_PAGES_PER_REQUEST:-${OVISOCR2_MAX_PAGES_PER_REQUEST:-50}}
-      - OVISOCR3_BACKEND=${OVISOCR3_BACKEND:-vllm}
+      - OVISOCR3_BACKEND=${OVISOCR3_BACKEND:-}
       - OVISOCR3_DOCKERFILE=${OVISOCR3_DOCKERFILE:-Dockerfile.ovisocr3}
       - OVISOCR3_IMAGE=${OVISOCR3_IMAGE:-}
-      - OVISOCR3_TRANSFORMERS_DTYPE=${OVISOCR3_TRANSFORMERS_DTYPE:-auto}
+      - OVISOCR3_TRANSFORMERS_DTYPE=${OVISOCR3_TRANSFORMERS_DTYPE:-}
       - OVISOCR3_TRANSFORMERS_DEVICE=${OVISOCR3_TRANSFORMERS_DEVICE:-auto}
-      - OVISOCR3_MAX_PIXELS=${OVISOCR3_MAX_PIXELS:-8294400}
-      - OVISOCR3_RELEASE_CUDA_CACHE=${OVISOCR3_RELEASE_CUDA_CACHE:-0}
+      - OVISOCR3_MAX_PIXELS=${OVISOCR3_MAX_PIXELS:-}
+      - OVISOCR3_RELEASE_CUDA_CACHE=${OVISOCR3_RELEASE_CUDA_CACHE:-}
       - OVISOCR3_DOCUMENT_TOOL_MAX_TOKENS=${OVISOCR3_DOCUMENT_TOOL_MAX_TOKENS:-2048}
-      - OVISOCR3_ATTENTION_IMPLEMENTATION=${OVISOCR3_ATTENTION_IMPLEMENTATION:-auto}
+      - OVISOCR3_ATTENTION_IMPLEMENTATION=${OVISOCR3_ATTENTION_IMPLEMENTATION:-}
       - OVISOCR2_API_PORT=${OVISOCR3_API_PORT:-${OVISOCR2_API_PORT:-8084}}
       - OVISOCR2_KV_CACHE_MEMORY_MB=${OVISOCR3_KV_CACHE_MEMORY_MB:-${OVISOCR2_KV_CACHE_MEMORY_MB:-512}}
       - OVISOCR2_STARTUP_MEMORY_FRACTION=${OVISOCR3_STARTUP_MEMORY_FRACTION:-${OVISOCR2_STARTUP_MEMORY_FRACTION:-0.50}}
@@ -742,6 +788,7 @@ services:
       - HPD_PARSING_PDF_DPI=${HPD_PARSING_PDF_DPI:-200}
       - HPD_PARSING_MAX_PAGES_PER_REQUEST=${HPD_PARSING_MAX_PAGES_PER_REQUEST:-50}
       - HPD_PARSING_MAX_RENDER_PIXELS=${HPD_PARSING_MAX_RENDER_PIXELS:-60000000}
+      - HPD_PARSING_MAX_PAGE_EDGE=${HPD_PARSING_MAX_PAGE_EDGE:-4096}
       - HPD_PARSING_MAX_CONCURRENCY=${HPD_PARSING_MAX_CONCURRENCY:-1}
       - HPD_PARSING_GPU_MEMORY_UTILIZATION=${HPD_PARSING_GPU_MEMORY_UTILIZATION:-auto}
       - HPD_PARSING_GPU_MEMORY_TARGET_MIB=${HPD_PARSING_GPU_MEMORY_TARGET_MIB:-6656}
@@ -754,18 +801,23 @@ services:
       - PADDLE_REQUEST_TIMEOUT=${PADDLE_REQUEST_TIMEOUT:-3600}
       - PANDOCR_MODEL_CONTROL=remote
       - PANDOCR_MODEL_CONTROLLER_URL=http://pandocr-controller:8001
-      - PANDOCR_MODEL_CONTROLLER_TOKEN=${PANDOCR_MODEL_CONTROLLER_TOKEN:-local-dev-controller-token}
+      - PANDOCR_MODEL_CONTROLLER_TOKEN=${PANDOCR_MODEL_CONTROLLER_TOKEN:?run scripts/prepare-runtime-env and add tmp/pandocr-runtime.env as a second --env-file}
       - PANDOCR_OFFICE_CONVERTER_URL=http://pandocr-office-converter:8080/convert
       - PANDOCR_ACTIVE_MODEL_ON_START=${PANDOCR_ACTIVE_MODEL_ON_START:-paddleocr-vl-1.8}
       - PANDOCR_MODEL_SWITCH_TIMEOUT=${PANDOCR_MODEL_SWITCH_TIMEOUT:-1200}
       - PANDOCR_TASK_DATA_DIR=/app/data/tasks
-      - PANDOCR_CORS_ORIGINS=${PANDOCR_CORS_ORIGINS:-http://localhost:8000,http://127.0.0.1:8000}
+      - PANDOCR_CORS_ORIGINS=${PANDOCR_CORS_ORIGINS:-http://localhost:${PANDOCR_WEB_PORT:-8000},http://127.0.0.1:${PANDOCR_WEB_PORT:-8000}}
+      - PANDOCR_ALLOWED_HOSTS=${PANDOCR_ALLOWED_HOSTS:-pandocr-web}
       - PANDOCR_MAX_UPLOAD_MB=${PANDOCR_MAX_UPLOAD_MB:-512}
       - PANDOCR_MAX_HTTP_BODY_MB=${PANDOCR_MAX_HTTP_BODY_MB:-0}
       - PANDOCR_MAX_CONCURRENT_OCR=${PANDOCR_MAX_CONCURRENT_OCR:-1}
       - PANDOCR_ENFORCE_ORIGIN_CHECK=${PANDOCR_ENFORCE_ORIGIN_CHECK:-1}
       - PANDOCR_API_TOKEN=${PANDOCR_API_TOKEN:-}
       - PANDOCR_ENABLE_API_DOCS=${PANDOCR_ENABLE_API_DOCS:-0}
+      - PANDOCR_DOCX_FORMULA_MODE=${PANDOCR_DOCX_FORMULA_MODE:-native}
+      - PANDOCR_LOG_LEVEL=${PANDOCR_LOG_LEVEL:-}
+      - UNLIMITED_OCR_MAX_PAGES_PER_REQUEST=${UNLIMITED_OCR_MAX_PAGES_PER_REQUEST:-50}
+      - NAVIDC_OCR_MAX_PAGES_PER_REQUEST=${NAVIDC_OCR_MAX_PAGES_PER_REQUEST:-50}
     volumes:
       - ./static:/app/static:ro
       - ./server.py:/app/server.py:ro
@@ -787,7 +839,7 @@ services:
     cap_drop:
       - ALL
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:8000/ || exit 1"]
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8000/readyz || exit 1"]
       interval: 30s
       timeout: 10s
       retries: 3

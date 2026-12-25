@@ -1,5 +1,6 @@
 import base64
 import io
+import json
 from pathlib import Path
 
 import pytest
@@ -10,26 +11,26 @@ from openpyxl import load_workbook
 from pypdf import PdfReader, PdfWriter
 from reportlab.pdfgen import canvas
 
+import exporters
 from exporters import (
     ExportError,
-    _image_bytes,
     _load_formula_rasterizer,
     _formula_image,
-    extract_html_table_specs,
-    _invisible_overlay,
+    _iter_formula_matches,
+    _prepare_html_table_markers,
     _formula_omml,
     _normalize_latex_source,
     _parse_html_image_line,
     _page_number,
     _preferred_cjk_font,
-    _result_text_lines,
+    _result_lines,
     _split_formula_cells,
     _split_formula_rows,
-    _task_page_text,
+    _TaskImages,
+    _task_lines,
     build_docx,
     build_searchable_pdf,
     build_xlsx,
-    extract_html_tables,
     extract_markdown_tables,
     plain_markdown_text,
     split_markdown_table_row,
@@ -65,7 +66,7 @@ def test_xlsx_ignores_fenced_html_and_markdown_tables(fence):
     markdown = (fence + 'html\n<table><tr><td>FAKE_HTML</td></tr></table>\n'
                 '| FAKE_MD | Value |\n| --- | --- |\n| x | y |\n' + fence
                 + '\n\n<table><tr><td>REAL_CELL</td></tr></table>')
-    assert extract_html_tables(markdown) == [[['REAL_CELL']]]
+    assert [table.rows for table in _prepare_html_table_markers(markdown)[1]] == [[['REAL_CELL']]]
     assert extract_markdown_tables(markdown) == []
     workbook = load_workbook(io.BytesIO(build_xlsx({'markdown': markdown})))
     assert len(workbook.worksheets) == 1
@@ -92,6 +93,14 @@ SAMPLE_MARKDOWN = """# 项目报告
 
 > 本地离线处理。
 """
+
+
+def page_text(task, page_count):
+    return [[line.text for line in page] for page in _task_lines(task, page_count)]
+
+
+def result_text(result):
+    return [line.text for line in _result_lines(result)]
 
 
 def sample_task(**updates):
@@ -164,7 +173,7 @@ def test_plain_markdown_text_preserves_currency_and_escaped_dollars():
     # Markdown-escaped dollars are literal text, even when another valid
     # formula follows later in the same paragraph.
     assert plain_markdown_text(r"Literal \$x\$ and \$5; formula $y^2$") == (
-        "Literal $x$ and $5; formula y^2"
+        "Literal $x$ and $5; formula y²"
     )
     assert plain_markdown_text(r"Literal \$x then $y$") == "Literal $x then y"
 
@@ -237,7 +246,7 @@ def test_html_table_br_is_preserved_in_docx_and_xlsx():
         "<table><tr><th>Method</th><th>Details</th></tr>"
         "<tr><td>A</td><td>line one<br>line two</td></tr></table>"
     )
-    spec = extract_html_table_specs(markdown)[0]
+    spec = _prepare_html_table_markers(markdown)[1][0]
     assert spec.rows[1][1] == "line one\nline two"
     document = Document(io.BytesIO(build_docx(sample_task(markdown=markdown))))
     assert document.tables[0].cell(1, 1).text == "line one\nline two"
@@ -316,7 +325,7 @@ def test_docx_export_resolves_paddleocr_vl_html_images_and_tag_star_formulas(ima
             }
         ],
     )
-    assert _parse_html_image_line(markdown.splitlines()[0]) == ("Chart", "imgs/chart.jpg", pytest.approx(2.25))
+    assert _parse_html_image_line(markdown.splitlines()[0]) == ("Chart", "imgs/chart.jpg", "36%")
     assert __import__("exporters")._formula_parts(r"\mathrm{m o d e l}\tag*{(1)}") == (
         r"\mathrm{model}",
         "1",
@@ -325,7 +334,11 @@ def test_docx_export_resolves_paddleocr_vl_html_images_and_tag_star_formulas(ima
     math_to_image, _ = _load_formula_rasterizer()
     if math_to_image is not None:
         assert len(document.inline_shapes) == 2
-    assert "Chart" in "\n".join(paragraph.text for paragraph in document.paragraphs)
+    chart = document.inline_shapes[0]
+    assert chart.width.inches == pytest.approx(2.25, abs=0.01)
+    # A label that only names the kind of block is not a caption.
+    assert "Chart" not in "\n".join(paragraph.text for paragraph in document.paragraphs)
+    assert chart._inline.docPr.get("descr") == "Chart"
 
 
 def test_docx_export_handles_unclosed_fence_and_requires_markdown():
@@ -376,10 +389,10 @@ C:\temp\file.txt and \alpha + \beta
 
 def test_image_payload_validation_rejects_unknown_invalid_and_oversized_data(monkeypatch):
     task = {"images": {"invalid": "not-base64", "too-big": "payload"}}
-    assert _image_bytes(task, "missing") is None
-    assert _image_bytes(task, "invalid") is None
+    assert _TaskImages(task).data("missing") is None
+    assert _TaskImages(task).data("invalid") is None
     monkeypatch.setattr("exporters.base64.b64decode", lambda *_args, **_kwargs: b"x" * (25 * 1024 * 1024 + 1))
-    assert _image_bytes(task, "too-big") is None
+    assert _TaskImages(task).data("too-big") is None
 
 
 def test_xlsx_export_preserves_tables_and_neutralizes_formulas():
@@ -387,8 +400,8 @@ def test_xlsx_export_preserves_tables_and_neutralizes_formulas():
     workbook = load_workbook(io.BytesIO(payload), data_only=False)
     sheet = workbook["Table 1"]
     assert sheet["A1"].value == "名称"
-    assert sheet["B2"].value == "12"
-    assert sheet["B3"].value == "'=2+2"
+    assert sheet["B2"].value == 12
+    assert (sheet["B3"].value, sheet["B3"].data_type, sheet["B3"].quotePrefix) == ("=2+2", "s", 1)
     assert sheet.freeze_panes == "A2"
     assert sheet.auto_filter.ref == "A1:C3"
 
@@ -403,9 +416,36 @@ def test_xlsx_export_supports_multiple_tables_and_caps_column_width():
     workbook = load_workbook(io.BytesIO(build_xlsx(sample_task(markdown=markdown))))
     assert workbook.sheetnames == ["Table 1", "Table 2"]
     assert workbook["Table 1"].column_dimensions["A"].width == 60
-    assert workbook["Table 1"]["B2"].value == "'@cmd"
-    assert workbook["Table 2"]["A2"].value == "'+1"
-    assert workbook["Table 2"]["B2"].value == "'-2"
+    assert workbook["Table 1"]["B2"].value == "@cmd"
+    assert workbook["Table 2"]["A2"].value == "+1"
+    assert workbook["Table 2"]["B2"].value == -2
+
+
+def test_xlsx_numbers_are_summable_and_display_as_recognized():
+    cells = {
+        "-12.50": (-12.5, "0.00"), "1,234.50": (1234.5, "#,##0.00"), "-1,234": (-1234, "#,##0"),
+        "15%": (0.15, "0%"), "3.25%": (0.0325, "0.00%"), "2026": (2026, "0"), "0": (0, "0"),
+    }
+    texts = ["-", "--", "-0", "+86 138", "010-1234", "1,23", "12.", "2026-12-24", "$5.00", "#N/A", "=1+1", ""]
+    values = [*cells, *texts]
+    markdown = "\n".join(["| " + " | ".join("c" * len(values)) + " |", "|" + " --- |" * len(values),
+                          "| " + " | ".join(values) + " |"])
+    sheet = load_workbook(io.BytesIO(build_xlsx(sample_task(markdown=markdown))))["Table 1"]
+    row = sheet[2]
+    assert [(cell.value, cell.number_format) for cell in row[:len(cells)]] == list(cells.values())
+    assert [cell.value or "" for cell in row[len(cells):]] == texts
+    assert not {"f", "e"} & {cell.data_type for cell in row}
+
+
+def test_xlsx_keeps_codes_as_text_for_the_whole_column():
+    markdown = ("| 2025 | 电话 | 卡号 | 数量 |\n| --- | --- | --- | --- |\n"
+                "| 00123 | 13800138000 | 6222020200112233445 | 7 |\n| 456 | 114 | 1 | 8 |")
+    sheet = load_workbook(io.BytesIO(build_xlsx(sample_task(markdown=markdown))))["Table 1"]
+    assert list(sheet.values) == [
+        ("2025", "电话", "卡号", "数量"),
+        ("00123", "13800138000", "6222020200112233445", 7),
+        ("456", "114", "1", 8),
+    ]
 
 
 def test_searchable_pdf_keeps_pages_and_adds_text_layer(tmp_path):
@@ -432,7 +472,7 @@ def test_searchable_pdf_uses_manually_edited_paginated_markdown(tmp_path):
         ],
     )
 
-    assert _task_page_text(task, 2) == [["Corrected first page"], ["Corrected second page"]]
+    assert page_text(task, 2) == [["Corrected first page"], ["Corrected second page"]]
     reader = PdfReader(io.BytesIO(build_searchable_pdf(task, source)))
     first_page = reader.pages[0].extract_text() or ""
     second_page = reader.pages[1].extract_text() or ""
@@ -507,34 +547,36 @@ def test_page_text_helpers_map_formats_deduplicate_and_fallback_to_markdown():
     assert _page_number({"pageIndex": 1.9}, 3) == 2
     assert _page_number({"page_index": 4}, 3) == 5
     assert _page_number({"sourcePage": True}, 3) == 3
-    assert _result_text_lines(
+    assert result_text(
         {
             "ocrLines": [{"text": "same"}, "ignored"],
             "parsing_res_list": [{"block_content": "same\nnew"}, "ignored"],
             "text": "unused",
         }
     ) == ["same", "new"]
-    assert _result_text_lines({"parsingResList": [{"blockContent": "block"}]}) == ["block"]
-    assert _result_text_lines({"markdown": {"text": "md line"}}) == ["md line"]
-    assert _result_text_lines({"text": "plain line"}) == ["plain line"]
+    assert result_text({"parsingResList": [{"blockContent": "block"}]}) == ["block"]
+    assert result_text({"markdown": {"text": "md line"}}) == ["md line"]
+    assert result_text({"text": "plain line"}) == ["plain line"]
 
     task = {"ocrResults": ["ignored"], "markdown": "first\n\n---\n\nsecond"}
-    assert _task_page_text(task, 2) == [["first"], ["second"]]
-    assert _task_page_text({"markdown": "single\npage"}, 2) == [["single", "page"], []]
-    assert _task_page_text({"markdown": ""}, 1) == [[]]
+    assert page_text(task, 2) == [["first"], ["second"]]
+    assert page_text({"markdown": "single\npage"}, 2) == [["single", "page"], []]
+    assert page_text({"markdown": ""}, 1) == [[]]
 
 
-def test_invisible_overlay_wraps_long_text_and_remains_extractable():
+def test_unpositioned_long_text_is_wrapped_and_remains_extractable(tmp_path):
+    source = tmp_path / "source.pdf"
+    make_pdf(source, pages=1)
     long_text = "Searchable " + "x" * 1000 + "\x00 control"
-    reader = PdfReader(io.BytesIO(_invisible_overlay((72, 72), [long_text])))
-    extracted = reader.pages[0].extract_text() or ""
+    output = build_searchable_pdf({"ocrResults": [{"text": long_text}]}, source)
+    extracted = PdfReader(io.BytesIO(output)).pages[0].extract_text() or ""
     assert "Searchable" in extracted
     assert "control" in extracted
 
 
 def test_html_tables_remain_structured_in_docx_and_xlsx():
     markdown = "Before\n\n<table><tr><th>Methods</th><th>ACC</th></tr><tr><td>FLARE</td><td>0.82</td></tr></table>\n\nAfter"
-    assert extract_html_tables(markdown) == [[['Methods', 'ACC'], ['FLARE', '0.82']]]
+    assert [table.rows for table in _prepare_html_table_markers(markdown)[1]] == [[['Methods', 'ACC'], ['FLARE', '0.82']]]
     task = sample_task(markdown=markdown)
     document = Document(io.BytesIO(build_docx(task)))
     assert len(document.tables) == 1
@@ -542,7 +584,7 @@ def test_html_tables_remain_structured_in_docx_and_xlsx():
         ['Methods', 'ACC'], ['FLARE', '0.82']
     ]
     workbook = load_workbook(io.BytesIO(build_xlsx(task)))
-    assert list(workbook['Table 1'].values) == [('Methods', 'ACC'), ('FLARE', '0.82')]
+    assert list(workbook['Table 1'].values) == [('Methods', 'ACC'), ('FLARE', 0.82)]
 
 
 def test_html_table_spans_are_expanded_and_merged_in_docx():
@@ -550,7 +592,7 @@ def test_html_table_spans_are_expanded_and_merged_in_docx():
         '<table><tr><td rowspan="2">Method</td><td colspan="2">Score</td></tr>'
         '<tr><td>EM</td><td>ACC</td></tr><tr><td>Demo</td><td>1</td><td>2</td></tr></table>'
     )
-    spec = extract_html_table_specs(markdown)[0]
+    spec = _prepare_html_table_markers(markdown)[1][0]
     assert len(spec.rows) == 3
     assert len(spec.rows[0]) == 3
     assert spec.merges == [(0, 0, 1, 0), (0, 1, 0, 2)]
@@ -762,3 +804,144 @@ def test_native_accents_attach_to_the_base_without_changing_named_limits(monkeyp
     assert root.xpath(".//m:acc/m:accPr/m:chr/@m:val") == ["\u0302", "\u0303", "\u0307", "\u0308"]
     assert root.xpath(".//m:acc/m:e//m:t/text()") == ["y", "x", "r", "a"]
     assert root.xpath(".//m:limUpp/m:lim//m:t/text()") == ["N"]
+
+
+INLINE_MATH_SAMPLES = json.loads((Path(__file__).parent / "fixtures/inline_math.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(("text", "formulas"), INLINE_MATH_SAMPLES, ids=[text for text, _ in INLINE_MATH_SAMPLES])
+def test_exports_find_the_same_formulas_as_the_preview(text, formulas):
+    assert [match.group(0) for match in _iter_formula_matches(text)] == formulas
+
+
+def docx_blocks(markdown):
+    """Return (style, text, formulas) for every paragraph after the title and model lines."""
+    document = Document(io.BytesIO(build_docx(sample_task(markdown=markdown, images={}))))
+    return [
+        (paragraph.style.name, paragraph.text, [
+            prop.get("descr").removeprefix("LaTeX formula: ") for prop in paragraph._p.xpath(".//wp:docPr")
+        ])
+        for paragraph in document.paragraphs[2:]
+    ], document
+
+
+@pytest.mark.parametrize(("markdown", "before", "formula", "after"), [
+    ("$$\nf(x) = a\n- b\n+ c\n$$", "", "f(x) = a - b + c", ""),
+    ("$$ a\n- b $$", "", "a - b", ""),
+    ("$$\nx =\n1. 5 + y\n$$", "", "x = 1. 5 + y", ""),
+    ("$$\na\n> b\n$$", "", "a > b", ""),
+    ("$$\na = b\n\n- c\n$$", "", "a = b - c", ""),
+    ("\\[\na = b\n- c\n\\]", "", "a = b - c", ""),
+    ("\\begin{cases}\na\n- b\n\\end{cases}", "", "\\begin{cases} a - b \\end{cases}", ""),
+    ("$$\n\\begin{array}{l} a \\\\[2pt]\n- b \\end{array}\n$$", "", "\\begin{array}{l} a \\\\  - b \\end{array}", ""),
+    ("where $$\na\n- b\n$$ holds", "where ", "a - b", " holds"),
+])
+def test_docx_keeps_multiline_formulas_in_one_piece(markdown, before, formula, after, monkeypatch):
+    monkeypatch.setenv("PANDOCR_DOCX_FORMULA_MODE", "image")
+    blocks, _ = docx_blocks(f"Intro\n\n{markdown}\n\n- real item")
+    assert blocks == [
+        ("Normal", "Intro", []), ("Normal", before + after, [formula]), ("List Bullet", "real item", [])
+    ]
+
+
+def test_docx_multiline_formulas_in_lists_and_native_mode(monkeypatch):
+    markdown = "- so $$\n  a\n  - b\n  $$\n- next"
+    monkeypatch.setenv("PANDOCR_DOCX_FORMULA_MODE", "image")
+    assert docx_blocks(markdown)[0] == [("List Bullet", "so ", ["a - b"]), ("List Bullet", "next", [])]
+    monkeypatch.setenv("PANDOCR_DOCX_FORMULA_MODE", "native")
+    blocks, document = docx_blocks(markdown)
+    assert [style for style, _, _ in blocks] == ["List Bullet", "List Bullet"]
+    assert document.element.xml.count("<m:oMath>") == 1
+
+
+@pytest.mark.parametrize(("markdown", "expected"), [
+    ("- Cafe: $$\n- Hotel: $$", [("List Bullet", "Cafe: $$"), ("List Bullet", "Hotel: $$")]),
+    ("# Cafe $$\n# Hotel $$", [("Heading 1", "Cafe $$"), ("Heading 1", "Hotel $$")]),
+    ("Cafe $$\n\nHotel $$", [("Normal", "Cafe $$"), ("Normal", "Hotel $$")]),
+    ("Use `$$` first\n- and `$$` last", [("Normal", "Use $$ first"), ("List Bullet", "and $$ last")]),
+    ("$$ a = b\n\n- item\n\nSome text", [("Normal", "$$ a = b"), ("List Bullet", "item"), ("Normal", "Some text")]),
+    ("$$ a\n\nSome more text\n\n$$", [("Normal", "$$ a"), ("Normal", "Some more text"), ("Normal", "$$")]),
+    ("```\n$$\na\n- b\n$$\n```", [("Normal", "$$\na\n- b\n$$")]),
+    ("$$ a\n```\n- b $$\n```", [("Normal", "$$ a"), ("Normal", "- b $$")]),
+])
+def test_docx_does_not_join_ordinary_lines_with_dollar_signs(markdown, expected):
+    assert docx_blocks(markdown)[0] == [(*block, []) for block in expected]
+
+
+def test_docx_keeps_price_level_tables():
+    _, document = docx_blocks("| Name | Level |\n| --- | --- |\n| Cafe | $$ |\n| Hotel | $$ |")
+    assert [[cell.text for cell in row.cells] for row in document.tables[0].rows] == [
+        ["Name", "Level"], ["Cafe", "$$"], ["Hotel", "$$"]
+    ]
+
+
+needs_cjk_font = pytest.mark.skipif(exporters._cjk_font_face() is None, reason="no Chinese font installed")
+
+
+@needs_cjk_font
+@pytest.mark.parametrize("template", [
+    "{}=v", r"S_{{\text{{{}}}}}=ab", r"\frac{{{}}}{{t}}", r"\begin{{cases}} 1, & \text{{{}}} \\ 0, & x \end{{cases}}",
+])
+def test_formula_images_draw_chinese_characters(template, caplog):
+    # Every missing character used to become the same placeholder symbol.
+    images = {exporters._formula_image(template.format(word)) for word in ("路程", "时间", "，；", "¤¤")}
+    assert None not in images and len(images) == 4
+    assert "dummy symbol" not in caplog.text
+
+
+@pytest.fixture
+def without_cjk_font(monkeypatch):
+    from matplotlib.mathtext import MathTextParser
+
+    monkeypatch.setattr(exporters, "_CJK_FONT_FILES", ())
+    monkeypatch.setattr(exporters, "_MATH_RENDERER_READY", False)
+    monkeypatch.setitem(MathTextParser._font_type_mapping, "custom", None)
+    exporters._formula_image.cache_clear()
+    yield
+    exporters._formula_image.cache_clear()
+
+
+@pytest.mark.parametrize("formula", ["速度 = \\frac{s}{t}", "\\begin{cases} 1, & 速度 \\\\ 0, & x \\end{cases}"])
+def test_docx_formula_stays_editable_when_no_font_can_draw_it(formula, without_cjk_font, monkeypatch):
+    monkeypatch.setenv("PANDOCR_DOCX_FORMULA_MODE", "image")
+    _, document = docx_blocks(f"where ${formula}$ and $x^2$")
+    paragraph = document.paragraphs[2]._p
+    assert "速度" in "".join(paragraph.xpath(".//m:t/text()"))
+    assert len(paragraph.xpath(".//w:drawing")) == 1, "x^2 is still an image"
+
+
+def test_docx_formula_becomes_text_when_it_can_be_neither_drawn_nor_converted(without_cjk_font, monkeypatch):
+    monkeypatch.setenv("PANDOCR_DOCX_FORMULA_MODE", "image")
+    monkeypatch.setattr(exporters, "_formula_omml", lambda *_args, **_kwargs: None)
+    assert docx_blocks("where $\\unknowncommand{速度}=v$")[0] == [("Normal", "where \\unknowncommand{速度}=v", [])]
+
+
+def test_cjk_font_face_is_selected_by_name_in_a_collection(tmp_path, monkeypatch):
+    from fontTools.ttLib import TTCollection, TTFont
+    from matplotlib import get_data_path
+
+    collection = TTCollection()
+    collection.fonts = [TTFont(Path(get_data_path(), "fonts/ttf", name)) for name in ("DejaVuSans.ttf", "STIXGeneral.ttf")]
+    collection.save(tmp_path / "fonts.ttc")
+    monkeypatch.setattr(exporters, "_CJK_FONT_FILES", (
+        (tmp_path / "missing.ttc", "STIXGeneral"), (tmp_path / "fonts.ttc", "Other"), (tmp_path / "fonts.ttc", "STIXGeneral"),
+    ))
+    assert exporters._cjk_font_face() == (str(tmp_path / "fonts.ttc"), 1)
+
+
+@pytest.mark.parametrize("mode", ["image", "native"])
+def test_docx_keeps_prices_as_text_beside_real_formulas(mode, monkeypatch):
+    monkeypatch.setenv("PANDOCR_DOCX_FORMULA_MODE", mode)
+    prose = "Revenue rose from $12.5 million to a mid-year $15.2 million, or $5-$10 per unit."
+    markdown = (
+        f"{prose}\n\nwhere $x^2$ holds\n\n"
+        "<table><tr><td>Sales</td><td>$1,234.00 - $5,678.00</td></tr></table>\n\n"
+        "| Plan | Price |\n| --- | --- |\n| A | $5/month or $50/year |"
+    )
+    document = Document(io.BytesIO(build_docx(sample_task(markdown=markdown, images={}))))
+    assert prose in [paragraph.text for paragraph in document.paragraphs]
+    assert [table.rows[-1].cells[1].text for table in document.tables] == [
+        "$1,234.00 - $5,678.00", "$5/month or $50/year"
+    ]
+    xml = document.element.xml
+    assert (xml.count("<w:drawing>"), xml.count("<m:oMath>")) == ((1, 0) if mode == "image" else (0, 1))

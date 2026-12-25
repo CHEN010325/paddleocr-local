@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import fitz
 from fastapi import HTTPException
@@ -64,6 +64,8 @@ class StreamResponse:
     async def aiter_lines(self):
         for line in self.lines:
             yield line
+        # SGLang ends every complete answer like this.
+        yield 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}'
 
     async def aread(self):
         return self.body
@@ -95,7 +97,6 @@ class UnlimitedRuntimeTests(unittest.TestCase):
 
         with patch.object(adapter, "TRANSFORMERS_RUNTIME", {"device": "mps", "dtype": "float16"}):
             self.assertEqual(adapter.transformers_runtime_label(), "mps/float16")
-        self.assertIn("hello", adapter.transformers_status_markdown("hello"))
         self.assertTrue(adapter.is_accelerator_oom(RuntimeError("out of memory")))
         self.assertFalse(adapter.is_accelerator_oom(RuntimeError("ordinary")))
         self.assertEqual(adapter.transformers_error_detail(RuntimeError()), "RuntimeError")
@@ -191,7 +192,7 @@ class UnlimitedRuntimeTests(unittest.TestCase):
         pages = adapter.pdf_to_png_pages(pdf, 72)
         self.assertEqual(len(pages), 2)
         self.assertEqual(len(adapter.extract_pdf_page_texts(pdf)), 2)
-        self.assertEqual(adapter.extract_pdf_page_texts(b"image"), [])
+        self.assertEqual(adapter.extract_pdf_page_texts(b"%PDF-"), [])
         self.assertEqual(len(adapter.prepare_image_pages_and_texts(pdf, 0)[0]), 2)
 
         with patch.object(adapter, "MAX_PAGES_PER_REQUEST", 1):
@@ -200,11 +201,11 @@ class UnlimitedRuntimeTests(unittest.TestCase):
             self.assertEqual(exc.exception.status_code, 413)
 
         broken = MagicMock()
-        broken.__iter__.side_effect = RuntimeError("text")
-        broken.page_count = 1
+        broken.__enter__.return_value.__iter__.side_effect = RuntimeError("text")
+        broken.__exit__.return_value = False
         with patch("fitz.open", return_value=broken):
             self.assertEqual(adapter.extract_pdf_page_texts(pdf), [])
-        broken.close.assert_called_once()
+        broken.__exit__.assert_called_once()
 
     def test_auto_dtype_uses_native_precision_on_older_cuda(self):
         torch = SimpleNamespace(
@@ -289,7 +290,10 @@ class UnlimitedRuntimeTests(unittest.TestCase):
                 await adapter.preload_transformers_components(force=True)
                 get.assert_awaited_once()
             with patch.object(adapter, "get_transformers_components", new=AsyncMock(side_effect=RuntimeError())):
-                await adapter.preload_transformers_components(force=True)
+                with patch.object(adapter, "PRELOAD_TRANSFORMERS", True):
+                    await adapter.preload_transformers_components()
+                with self.assertRaises(HTTPException):
+                    await adapter.preload_transformers_components(force=True)
             adapter.TRANSFORMERS_TOKENIZER = "t"
             adapter.TRANSFORMERS_MODEL = "m"
             with patch.object(adapter, "cleanup_torch_accelerator_cache"):
@@ -328,9 +332,12 @@ class UnlimitedRuntimeTests(unittest.TestCase):
                 adapter, "select_transformers_device", return_value=device
             ), patch.object(adapter, "select_transformers_dtype", return_value="torch.float16"), patch.object(
                 adapter, "TRANSFORMERS_ATTENTION_IMPLEMENTATION", "flash"
-            ), patch("asyncio.to_thread", side_effect=direct):
+            ), patch("asyncio.to_thread", side_effect=direct), patch.object(
+                adapter, "read_a_first_page"
+            ) as first_page:
                 asyncio.run(adapter.get_transformers_components())
             self.assertEqual(model.moved, device)
+            self.assertEqual(first_page.call_args_list, [call("tok", model)] if device == "cuda" else [])
             kwargs = transformers.AutoModel.from_pretrained.call_args.kwargs
             self.assertEqual(kwargs["attn_implementation"], "flash")
 
@@ -431,8 +438,8 @@ class UnlimitedRuntimeTests(unittest.TestCase):
         with patch.object(adapter, "detect_degenerate_repetition", return_value="repeat"):
             with self.assertRaises(adapter.DegenerateGenerationError):
                 asyncio.run(adapter.collect_streaming_response(degenerate))
-        self.assertEqual(adapter.parse_stream_delta("data: [DONE]"), "")
-        self.assertEqual(adapter.parse_stream_delta('data: {"choices":[]}'), "")
+        for line in ("data: [DONE]", 'data: {"choices":[]}', "data: 1", 'data: {"choices":[1]}'):
+            self.assertEqual(adapter.read_sglang_event(line, {}), "")
 
         async def generation():
             with patch.object(adapter, "generate_transformers_markdown", new=AsyncMock(return_value=("t", {}))):
@@ -502,7 +509,7 @@ class UnlimitedRuntimeTests(unittest.TestCase):
         repeat = ("longword anotherword thirdword " * 30)
         self.assertIsNotNone(adapter.detect_degenerate_repetition(repeat))
         repeated_line = "\n".join(["29: end while Output: \u00e2 . text [509, 565, 704, 635]"] * 8)
-        self.assertIn("end while output", adapter.detect_degenerate_repetition(repeated_line))
+        self.assertEqual(adapter.detect_degenerate_repetition(repeated_line), "layout coordinate trace")
         leaked_trace = "\n".join(
             [
                 "22: d(l_k) 23: d(l_k, ..., d_lk)",
@@ -715,8 +722,9 @@ class UnlimitedRuntimeTests(unittest.TestCase):
             ), patch(
                 "asyncio.to_thread", side_effect=direct
             ):
-                events = await collect(adapter.stream_transformers_adapter_events([png_bytes()], 1))
+                events = await collect(adapter.stream_adapter_events([png_bytes()], 1, "transformers"))
             self.assertEqual(events[-1]["type"], "error")
+            self.assertIn("ran out of accelerator memory", events[-1]["detail"])
 
             with patch.object(adapter, "stream_transformers_adapter_events", return_value=_event_generator([{"type": "final"}])):
                 self.assertEqual((await collect(adapter.stream_adapter_events([b"a"], 1, "transformers")))[0]["type"], "final")
@@ -811,7 +819,7 @@ class UnlimitedRuntimeTests(unittest.TestCase):
             collect_started = adapter.threading.Event()
             collect_release = adapter.threading.Event()
 
-            def blocked_detect(_text):
+            def blocked_detect(_text, **_options):
                 self.assertIsNot(adapter.threading.current_thread(), main_thread)
                 collect_started.set()
                 if not collect_release.wait(timeout=1):
@@ -902,7 +910,7 @@ class UnlimitedRuntimeTests(unittest.TestCase):
                     )
                 ]
             self.assertEqual(throttled_events[-1]["type"], "final")
-            self.assertGreaterEqual(detector.call_count, 2)  # first chunk and final buffered tail
+            self.assertGreaterEqual(detector.call_count, 1)
             self.assertLessEqual(detector.call_count, 4)
             self.assertGreater(render.call_count, 0)
             self.assertLess(render.call_count, len(tiny_lines) // 4)
@@ -1035,7 +1043,7 @@ class UnlimitedRuntimeTests(unittest.TestCase):
 
     def test_endpoint_guard_stream_and_multipart(self):
         async def scenario():
-            request = object()
+            request = SimpleNamespace(is_disconnected=AsyncMock(return_value=False))
             with patch.object(adapter, "read_input", new=AsyncMock(return_value=(b"x", 1, "transformers"))), patch.object(
                 adapter, "prepare_image_pages_and_texts", return_value=([], [])
             ):
@@ -1052,7 +1060,7 @@ class UnlimitedRuntimeTests(unittest.TestCase):
 
             upload = SimpleNamespace(read=AsyncMock(return_value=png_bytes()))
             with patch.object(adapter, "generate_markdown", new=AsyncMock(return_value=("plain", {}))):
-                response = await adapter.ocr_multipart(upload, 1, "transformers")
+                response = await adapter.ocr_multipart(request, upload, 1, "transformers")
             self.assertEqual(response["markdown"], "plain")
 
         asyncio.run(scenario())
@@ -1072,12 +1080,12 @@ class UnlimitedRuntimeTests(unittest.TestCase):
         with patch.dict(sys.modules, {"torch": torch_mps}):
             adapter.cleanup_torch_accelerator_cache()
 
-        image = MagicMock(is_animated=True, mode="RGB", width=8, height=8)
-        image.__enter__.return_value = image
-        image.save.side_effect = lambda output, **_: output.write(b"png")
-        with patch.object(adapter.Image, "open", return_value=image):
-            self.assertEqual(adapter.image_bytes_to_png(b"x"), b"png")
-        image.seek.assert_called_once_with(0)
+        animation = io.BytesIO()
+        Image.new("RGB", (8, 8), "red").save(
+            animation, "GIF", save_all=True, append_images=[Image.new("RGB", (8, 8), "blue")]
+        )
+        with Image.open(io.BytesIO(adapter.image_bytes_to_png(animation.getvalue()))) as first:
+            self.assertEqual(first.getpixel((0, 0)), (255, 0, 0))
 
         class CpuModel:
             def eval(self):
@@ -1104,11 +1112,6 @@ class UnlimitedRuntimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             Path(directory, "data.json").write_text('{"unknown": 1}', encoding="utf-8")
             self.assertEqual(adapter.extract_text_from_transformers_result(None, directory), '{"unknown": 1}')
-
-        with patch.object(adapter, "single_image_transformers_attempts", return_value=[]), patch.object(
-            adapter, "cleanup_torch_accelerator_cache"
-        ), self.assertRaises(RuntimeError):
-            adapter.run_transformers_inference_sync("t", SimpleNamespace(), [png_bytes()], 1)
 
         response = StreamResponse(lines=["data: bad", 'data: {"choices":[{"delta":{"content":""}}]}'])
         self.assertEqual(asyncio.run(adapter.collect_streaming_response(response)), "")

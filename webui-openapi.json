@@ -225,7 +225,7 @@
       },
       "get": {
         "summary": "Get Task Source",
-        "description": "Return the original uploaded source file for previewing or resumable parsing.",
+        "description": "Return the stored source for previewing or resumable parsing.\n\nOffice documents and multi-page TIFF scans are stored as converted PDFs.",
         "operationId": "get_task_source_api_tasks__task_id__source_get",
         "parameters": [
           {
@@ -370,6 +370,27 @@
         "summary": "List Tasks",
         "description": "List locally persisted document parsing task summaries.",
         "operationId": "list_tasks_api_tasks_get",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 200
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only tasks whose name or text contains this",
+              "title": "Q"
+            },
+            "description": "Only tasks whose name or text contains this"
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -378,12 +399,22 @@
                 "schema": {}
               }
             }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
           }
         }
       },
       "delete": {
         "summary": "Clear Tasks",
-        "description": "Delete all locally persisted tasks.",
+        "description": "Delete all locally persisted tasks. `kept` lists those whose files are in use.",
         "operationId": "clear_tasks_api_tasks_delete",
         "responses": {
           "200": {
@@ -510,7 +541,7 @@
     "/api/tasks/{task_id}/export/{export_format}": {
       "get": {
         "summary": "Export Task",
-        "description": "Export a saved OCR task as DOCX, XLSX, or a searchable PDF.",
+        "description": "Export a saved OCR task as DOCX, XLSX, CSV, or a searchable PDF.",
         "operationId": "export_task_api_tasks__task_id__export__export_format__get",
         "parameters": [
           {
@@ -530,6 +561,7 @@
               "enum": [
                 "docx",
                 "xlsx",
+                "csv",
                 "searchable-pdf"
               ],
               "type": "string",
@@ -553,7 +585,19 @@
                   "format": "binary"
                 }
               },
+              "text/csv": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
               "application/pdf": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "application/zip": {
                 "schema": {
                   "type": "string",
                   "format": "binary"
@@ -576,7 +620,7 @@
     "/api/convert/to-pdf": {
       "post": {
         "summary": "Convert To Pdf",
-        "description": "Convert PPT/PPTX/DOC/DOCX to PDF using LibreOffice.",
+        "description": "Convert PPT/PPTX/DOC/DOCX, or a scanned TIFF, to PDF.",
         "operationId": "convert_to_pdf_api_convert_to_pdf_post",
         "requestBody": {
           "content": {
@@ -782,6 +826,12 @@
                         "type": "number"
                       },
                       {
+                        "additionalProperties": {
+                          "type": "number"
+                        },
+                        "type": "object"
+                      },
+                      {
                         "type": "null"
                       }
                     ],
@@ -804,6 +854,28 @@
                         "type": "number"
                       },
                       {
+                        "items": {
+                          "type": "number"
+                        },
+                        "type": "array"
+                      },
+                      {
+                        "additionalProperties": {
+                          "anyOf": [
+                            {
+                              "type": "number"
+                            },
+                            {
+                              "items": {
+                                "type": "number"
+                              },
+                              "type": "array"
+                            }
+                          ]
+                        },
+                        "type": "object"
+                      },
+                      {
                         "type": "null"
                       }
                     ],
@@ -815,10 +887,49 @@
                         "type": "string"
                       },
                       {
+                        "additionalProperties": {
+                          "type": "string"
+                        },
+                        "type": "object"
+                      },
+                      {
                         "type": "null"
                       }
                     ],
                     "title": "Layoutmergebboxesmode"
+                  },
+                  "pages": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 2000
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Pages",
+                    "description": "Pages of a PDF to recognize, for example 1-3,8,20-"
+                  },
+                  "promptLabel": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "enum": [
+                          "ocr",
+                          "formula",
+                          "table",
+                          "chart",
+                          "seal",
+                          "spotting"
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Promptlabel",
+                    "description": "What the whole picture shows, for useLayoutDetection=false."
                   },
                   "repetitionPenalty": {
                     "anyOf": [
@@ -1056,6 +1167,12 @@
                         "type": "number"
                       },
                       {
+                        "additionalProperties": {
+                          "type": "number"
+                        },
+                        "type": "object"
+                      },
+                      {
                         "type": "null"
                       }
                     ],
@@ -1078,6 +1195,28 @@
                         "type": "number"
                       },
                       {
+                        "items": {
+                          "type": "number"
+                        },
+                        "type": "array"
+                      },
+                      {
+                        "additionalProperties": {
+                          "anyOf": [
+                            {
+                              "type": "number"
+                            },
+                            {
+                              "items": {
+                                "type": "number"
+                              },
+                              "type": "array"
+                            }
+                          ]
+                        },
+                        "type": "object"
+                      },
+                      {
                         "type": "null"
                       }
                     ],
@@ -1089,10 +1228,49 @@
                         "type": "string"
                       },
                       {
+                        "additionalProperties": {
+                          "type": "string"
+                        },
+                        "type": "object"
+                      },
+                      {
                         "type": "null"
                       }
                     ],
                     "title": "Layoutmergebboxesmode"
+                  },
+                  "pages": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 2000
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Pages",
+                    "description": "Pages of a PDF to recognize, for example 1-3,8,20-"
+                  },
+                  "promptLabel": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "enum": [
+                          "ocr",
+                          "formula",
+                          "table",
+                          "chart",
+                          "seal",
+                          "spotting"
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Promptlabel",
+                    "description": "What the whole picture shows, for useLayoutDetection=false."
                   },
                   "repetitionPenalty": {
                     "anyOf": [

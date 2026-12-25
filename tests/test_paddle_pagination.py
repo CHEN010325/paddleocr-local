@@ -2,8 +2,10 @@
 
 import asyncio
 import base64
+import copy
 import io
 import json
+import math
 from unittest.mock import AsyncMock
 
 import httpx
@@ -373,3 +375,204 @@ def test_invalid_vl18_restructuring_fails_without_publishing_a_partial_result(mo
     else:
         assert len(urls) == 1
     release.assert_awaited_once_with("lease")
+
+
+def test_ppocr_pages_carry_the_size_their_positions_refer_to():
+    def page(angle=None):
+        pruned = {"rec_texts": ["a"], "rec_scores": [1.0], "rec_boxes": [[3000, 10, 3900, 60]]}
+        if angle is not None:
+            pruned["doc_preprocessor_res"] = {"model_settings": {"use_doc_unwarping": False}, "angle": angle}
+        return {"prunedResult": pruned, "inputImage": None}
+
+    def sizes(results, info):
+        pages = server.parse_ppocr_response({"result": {"ocrResults": results, "dataInfo": info}})
+        return [(item.get("width"), item.get("height")) for item in pages["layoutParsingResults"]]
+
+    # A photo is returned scaled down, so only the reported size is right.
+    assert sizes([page()], {"type": "image", "width": 4000, "height": 3000}) == [(4000, 3000)]
+    info = {"type": "pdf", "numPages": 3, "pages": [{"width": 400, "height": 600}] * 3}
+    assert sizes([page(0), page(90), page(180)], info) == [(400, 600), (600, 400), (400, 600)]
+    for unknown in (None, {}, {"pages": [None]}, {"width": "4000", "height": 3000}, {"width": 0, "height": 5}):
+        assert sizes([page()], unknown) == [(None, None)]
+
+
+def tilted_table(degrees, columns=((0, 200), (400, 90), (700, 300), (1000, 80)), rows=4, height=30):
+    """What PP-OCR returns for a table on a page turned by some degrees."""
+    cos, sin = math.cos(math.radians(degrees)), math.sin(math.radians(degrees))
+    cells = []
+    for row in range(rows):
+        for column, (left, width) in enumerate(columns):
+            top = 100 + row * 60
+            corners = ((left, top), (left + width, top), (left + width, top + height), (left, top + height))
+            poly = [[round(x * cos - y * sin + 90), round(x * sin + y * cos + 90)] for x, y in corners]
+            cells.append((f"r{row}c{column}", poly))
+    # PP-OCR sorts by the upper left corner and swaps neighbours less than ten pixels apart.
+    cells.sort(key=lambda cell: (cell[1][0][1], cell[1][0][0]))
+    for last in range(len(cells) - 1):
+        for at in range(last, -1, -1):
+            (_, one), (_, two) = cells[at], cells[at + 1]
+            if abs(two[0][1] - one[0][1]) >= 10 or two[0][0] >= one[0][0]:
+                break
+            cells[at], cells[at + 1] = cells[at + 1], cells[at]
+    polys = [poly for _, poly in cells]
+    return {
+        "rec_texts": [text for text, _ in cells],
+        "rec_scores": [int(text[1]) + int(text[3]) / 10 for text, _ in cells],
+        "rec_polys": polys,
+        "rec_boxes": [[min(x for x, _ in p), min(y for _, y in p), max(x for x, _ in p), max(y for _, y in p)]
+                      for p in polys],
+    }
+
+
+@pytest.mark.parametrize("degrees", [-3, -1.3, 1.3, 3])
+def test_the_rows_of_a_tilted_photo_are_read_from_left_to_right(degrees):
+    expected = [f"r{row}c{column}" for row in range(4) for column in range(4)]
+    pruned = tilted_table(degrees)
+    # Rows that slope down a little are still sorted correctly by PP-OCR.
+    assert (pruned["rec_texts"] == expected) == (degrees == 1.3)
+    place = dict(zip(pruned["rec_texts"], pruned["rec_boxes"], strict=True))
+    page = server.parse_ppocr_response({"result": {"ocrResults": [{"prunedResult": pruned}]}})["layoutParsingResults"][0]
+    assert page["markdown"]["text"].split("\n") == expected
+    # Corrections are stored by position, so every list has to keep the same order.
+    assert page["prunedResult"]["rec_texts"] == [line["text"] for line in page["ocrLines"]] == expected
+    for line in page["ocrLines"]:
+        assert line["box"] == place[line["text"]]
+        assert line["score"] == int(line["text"][1]) + int(line["text"][3]) / 10
+
+
+def test_the_order_of_other_pages_is_left_to_ppocr():
+    upright = {"rec_texts": ["second", "first", "third"],
+               "rec_polys": [[[0, y], [400, y], [400, y + 30], [0, y + 30]] for y in (100, 0, 200)]}
+    sideways = {"rec_texts": ["a", "b", "c"],
+                "rec_polys": [[[x, 0], [x + 100, 400], [x + 70, 410], [x - 30, 10]] for x in (300, 0, 600)]}
+    broken = {"rec_texts": ["a", "b", "c"], "rec_polys": [[1], [2], [3]]}
+    short = {**tilted_table(3), "rec_polys": tilted_table(3)["rec_polys"][:-1]}
+    words = {"rec_texts": ["b", "a"], "rec_polys": tilted_table(3)["rec_polys"][:2]}
+    for pruned in (upright, sideways, broken, short, words, {}):
+        before = copy.deepcopy(pruned)
+        server.order_tilted_lines(pruned)
+        assert pruned == before
+
+
+def test_ppocr_does_not_ask_for_page_pictures_unless_told_to():
+    payload = server.build_ppocr_payload(server.OCRRequest(), "data", 1)
+    assert payload["visualize"] is False
+    assert server.build_ppocr_payload(server.OCRRequest(visualize=True), "data", 1)["visualize"] is True
+
+
+def test_every_managed_model_declares_the_options_it_uses():
+    catalog = {model["id"]: model["capabilities"]["parsingOptions"] for model in server.model_catalog()}
+    assert "markdownIgnoreLabels" in catalog["paddleocr-vl-1.8"]
+    assert catalog["pp-ocrv6"] == ["useDocUnwarping", "useDocOrientationClassify"]
+    assert all(set(options) <= set(server.OCRRequest.model_fields) for options in catalog.values())
+
+
+def adapter_document(request, name):
+    """What the services answer: pages, images and numbers count from one."""
+    payload = json.loads(request.content)
+    widths = [int(page.mediabox.width) - 200 for page in PdfReader(io.BytesIO(base64.b64decode(payload["file"]))).pages]
+    pages = [{
+        "pageIndex": index, "page_index": index + 1, "page_count": len(widths), "task": payload.get("task"),
+        "rawOutput": f"raw {number}", "sourceHash": str(number), "documentExtras": {},
+        "markdown": {"text": f"P{number} ![](images/{index + 1}.jpg)", "images": {f"images/{index + 1}.jpg": f"data {number}"}},
+    } for index, number in enumerate(widths)]
+    images = {key: value for page in pages for key, value in page["markdown"]["images"].items()}
+    return payload, {
+        "task": payload.get("task"), "markdown": "\n\n---\n\n".join(page["markdown"]["text"] for page in pages),
+        "images": images, "layoutParsingResults": pages, "rawOutputs": [f"raw {number}" for number in widths],
+    }
+
+
+def check_joined_document(result, count):
+    pages = result["layoutParsingResults"]
+    assert [(page["pageIndex"], page["page_index"], page["page_count"]) for page in pages] == [
+        (index, index + 1, count) for index in range(count)]
+    for index, page in enumerate(pages):
+        (name, data), = page["markdown"]["images"].items()
+        assert data == result["images"][name] == f"data {index}"
+        assert page["markdown"]["text"] == f"P{index} ![]({name})"
+    assert result["markdown"] == "\n\n---\n\n".join(page["markdown"]["text"] for page in pages)
+    assert len(result["images"]) == count and result["rawOutputs"] == [f"raw {index}" for index in range(count)]
+
+
+@pytest.mark.parametrize("function, model_id", [
+    ("run_hpd_parsing_request", "hpd-parsing"), ("run_navidc_ocr_request", "navidc-ocr"),
+])
+def test_long_documents_are_sent_in_parts_the_service_accepts(monkeypatch, function, model_id):
+    sizes = []
+
+    def serve(request):
+        _, document = adapter_document(request, model_id)
+        sizes.append(len(document["layoutParsingResults"]))
+        return httpx.Response(200, json=document)
+
+    release = install_service(monkeypatch, serve)
+    monkeypatch.setattr(server, "ENABLE_" + model_id.upper().replace("-", "_"), True)
+    monkeypatch.setattr(server, "document_page_limit", lambda _: 3)
+    result = asyncio.run(getattr(server, function)(server.OCRRequest(), pdf(8)))
+    assert sizes == [3, 3, 2]
+    check_joined_document(result, 8)
+    server.acquire_ocr_slot.assert_awaited_once()  # Another model cannot take over in the middle.
+    release.assert_awaited_once()
+
+
+def test_an_error_names_the_pages_of_the_document(monkeypatch):
+    calls = []
+
+    def serve(request):
+        calls.append(request)
+        if len(calls) == 2:
+            return httpx.Response(502, json={"detail": "Page 1 was truncated"})
+        return httpx.Response(200, json=adapter_document(request, "")[1])
+
+    install_service(monkeypatch, serve)
+    monkeypatch.setattr(server, "ENABLE_HPD_PARSING", True)
+    monkeypatch.setattr(server, "document_page_limit", lambda _: 2)
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(server.run_hpd_parsing_request(server.OCRRequest(), pdf(5)))
+    assert error.value.status_code == 502
+    assert error.value.detail.startswith("Pages 3-4: ") and "truncated" in error.value.detail
+
+
+@pytest.mark.parametrize("outcome", ["joined", "nothing to join", "failed", "too long"])
+def test_ovis_joins_tables_across_the_parts(monkeypatch, outcome):
+    requests = []
+
+    def serve(request):
+        payload, document = adapter_document(request, "ovisocr2")
+        requests.append(payload)
+        if not payload["enhanceOnly"]:
+            assert payload["crossPageTables"] is False
+            return httpx.Response(200, json=document)
+        assert [page["pageIndex"] for page in payload["pageResults"]] == list(range(5))
+        assert [page["rawOutput"] for page in payload["pageResults"]] == [f"raw {index}" for index in range(5)]
+        if outcome == "failed":
+            return httpx.Response(500, json={"detail": "no renderer"})
+        tables = [{"pages": [1, 2]}] if outcome == "joined" else []
+        return httpx.Response(200, json={
+            "task": payload["task"], "markdown": "One table", "images": {"table.png": "x"}, "layoutParsingResults": [],
+            "enhancement": {"status": "complete", "crossPageTables": tables, "warnings": []},
+        })
+
+    install_service(monkeypatch, serve)
+    monkeypatch.setattr(server, "ENABLE_OVISOCR2", True)
+    monkeypatch.setattr(server, "document_page_limit", lambda _: 2)
+    monkeypatch.setitem(server.OVISOCR3_PAGE_LIMITS, "maxDocumentPages", 4 if outcome == "too long" else 400)
+    result = asyncio.run(server.run_ovisocr2_request(server.OCRRequest(), pdf(5)))
+    assert len(requests) == (3 if outcome == "too long" else 4)
+    if outcome == "joined":
+        assert result["markdown"] == "One table" and result["images"].pop("table.png") == "x"
+        result["markdown"] = result.pop("originalMarkdown")
+    else:
+        assert "originalMarkdown" not in result
+    check_joined_document(result, 5)
+    assert result["enhancement"]["status"] == ("partial" if outcome in ("failed", "too long") else "complete")
+    assert bool(result["enhancement"]["warnings"]) is (outcome in ("failed", "too long"))
+
+
+def test_page_limits_come_from_the_catalog(monkeypatch):
+    monkeypatch.setattr(server, "model_catalog", lambda: [
+        {"id": "a", "recommendedPdfBatchSize": 5, "capabilities": {"maxPages": 50}},
+        {"id": "b", "capabilities": {"maxPages": 40}}, {"id": "c", "capabilities": {}},
+    ])
+    assert [server.document_page_limit(name) for name in "abcd"] == [5, 40, None, None]

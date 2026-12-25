@@ -64,22 +64,7 @@ Browser
 
 ## 关键配置
 
-`env.txt` 用于 RTX 50 / Blackwell：
-
-```text
-API_IMAGE_TAG_SUFFIX=paddleocr3.8-nvidia-gpu-sm120-offline
-VLM_BACKEND=vllm
-VLM_IMAGE_TAG_SUFFIX=paddleocr3.8-nvidia-gpu-vllm0.19.0-offline
-PADDLEOCR_VL_MODEL_NAME=PaddleOCR-VL-1.8-0.9B
-PPOCR_V6_MODEL_NAME=PP-OCRv6_medium
-PANDOCR_MODEL_CONTROL=docker
-PANDOCR_ACTIVE_MODEL_ON_START=paddleocr-vl-1.8
-PADDLE_REQUEST_TIMEOUT=3600
-PANDOCR_MAX_CONCURRENT_OCR=1
-PANDOCR_ENFORCE_ORIGIN_CHECK=1
-```
-
-`PADDLE_REQUEST_TIMEOUT` 建议保持较大值，大 PDF 按页处理时整体耗时仍可能较长。
+`env.txt` 用于 RTX 50 / Blackwell，`env.docker` 用于其他 NVIDIA 显卡。常用变量和端口见 [Docker 部署说明](DOCKER_DEPLOY.md#设置文件)。
 
 ## 主要文件
 
@@ -97,21 +82,13 @@ PANDOCR_ENFORCE_ORIGIN_CHECK=1
 
 ## 验证建议
 
-代码检查和覆盖率见[贡献指南](CONTRIBUTING.md)，真实推理范围见[审查报告](docs/project-review-2026-12-23.md)。以下命令适用于已配置的 RTX 50 Docker 环境，会重新创建控制器和工作台容器。
+代码检查和覆盖率见[贡献指南](CONTRIBUTING.md)，真实推理范围见[审查报告](docs/project-review-2026-12-23.md)。改动后运行：
 
-```powershell
+```bash
 make check
-node --check static/app.js
-python -m py_compile server.py
-$baseEnv = "env.txt"
-$runtimeEnv = & .\scripts\prepare-runtime-env.ps1 -BaseEnvFile $baseEnv
-docker compose --env-file $baseEnv --env-file $runtimeEnv config --quiet
-docker compose --env-file $baseEnv --env-file $runtimeEnv build pandocr-web
-docker compose --env-file $baseEnv --env-file $runtimeEnv up -d --no-deps --force-recreate pandocr-controller pandocr-web
-curl http://localhost:8000/api/models
-curl http://localhost:8000/api/model-runtime
-curl http://localhost:8081/health
 ```
+
+需要在现有 Docker 部署中查看效果时，运行 `build` 和 `deploy` 脚本，它们沿用当前的模型和设置。
 
 涉及前端预览时，额外检查：
 

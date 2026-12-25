@@ -1,6 +1,5 @@
 import json
-import asyncio
-from unittest.mock import patch, AsyncMock, MagicMock
+from unittest.mock import patch, MagicMock
 import sys
 from types import SimpleNamespace
 
@@ -18,12 +17,16 @@ def test_windows_port_resolution_matches_compose_empty_fallback(tmp_path):
     shell = shutil.which('powershell') or shutil.which('pwsh')
     if not shell:
         pytest.skip('PowerShell unavailable')
-    source = str(Path(__file__).resolve().parents[1] / 'scripts/windows-one-click.ps1').replace("'", "''")
+    source = str(Path(__file__).resolve().parents[1] / 'scripts/deployment-common.ps1').replace("'", "''")
     probe = tmp_path / 'port.ps1'
     probe.write_text(r"""
 $ErrorActionPreference='Stop'
-$ast=[System.Management.Automation.Language.Parser]::ParseFile('SOURCE',[ref]$null,[ref]$null)
-$ast.FindAll({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in @('Get-EnvLineValue','Resolve-OvisApiPort')},$true) | ForEach-Object { Invoke-Expression $_.Extent.Text }
+. 'SOURCE'
+function Resolve-OvisApiPort([string[]]$Lines) {
+    [IO.File]::WriteAllLines("$PSScriptRoot\settings.env", $Lines)
+    $script:EnvFiles = @("$PSScriptRoot\settings.env")
+    Get-ServicePort 'ovisocr2'
+}
 $env:OVISOCR2_API_PORT=''; $env:OVISOCR3_API_PORT=''
 $values=@()
 $values+=Resolve-OvisApiPort @()
@@ -38,7 +41,7 @@ ConvertTo-Json -InputObject $values -Compress
 """.replace('SOURCE', source), encoding='utf-8')
     result = subprocess.run([shell, '-NoProfile', '-File', str(probe)], capture_output=True, text=True, timeout=20)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert json.loads(result.stdout.strip()) == ['8084', '8084', '18082', '18083', '18084']
+    assert json.loads(result.stdout.strip()) == [8084, 8084, 18082, 18083, 18084]
 
 
 def test_default_model_and_official_structured_prompt():
@@ -80,8 +83,7 @@ def test_structured_document_preserves_regions_and_builds_markdown_and_crops():
 
 @pytest.mark.parametrize('value',[
     'not JSON','{}','[{}]','[1]',
-    '[{"bbox":[0,0,1001,200],"category":"text","content":"bad"}]',
-    '[{"bbox":[50,20,10,100],"category":"text","content":"bad"}]',
+    '[{"bbox":[0,0,5000,200],"category":"text","content":"bad"}]',
     '[{"bbox":[0,0,100,100],"category":"unknown","content":"bad"}]',
     '[{"bbox":[0,0,100,100],"category":"text","content":null}]',
 ])
@@ -111,25 +113,6 @@ def test_container_selects_physical_gpu_but_uses_internal_zero():
     assert config['HostConfig']['DeviceRequests'][0]['DeviceIDs']==['3']
 
 
-def test_existing_second_generation_container_is_recreated_without_volumes():
-    import server
-    calls=[]
-    async def api(method,path,**kwargs):
-        calls.append((method,path))
-        return type('Response',(),{'status_code':204 if method=='DELETE' else 201,'text':''})()
-    with patch.object(server,'inspect_container',AsyncMock(return_value={'exists':True,'running':True,'image':'pandocr-ovisocr2:latest'})), patch.object(server,'docker_container_action',AsyncMock()) as stop, patch.object(server,'assert_containers_stopped_twice',AsyncMock()), patch.object(server,'docker_api_request',side_effect=api):
-        asyncio.run(server.docker_create_container('ovisocr2-api',{'Image':'pandocr-ovisocr3:latest'}))
-    stop.assert_awaited_once_with('ovisocr2-api','stop')
-    assert calls[0]==('DELETE','/containers/ovisocr2-api?v=0')
-
-
-@pytest.mark.parametrize('image,expected',[('pandocr-ovisocr2:latest',True),('pandocr-ovisocr3:latest',False)])
-def test_ovis_generation_probe(image,expected):
-    import server
-    with patch.object(server,'inspect_container',AsyncMock(return_value={'exists':True,'image':image})):
-        assert asyncio.run(server.ovisocr_generation_upgrade_needed()) is expected
-
-
 def test_old_weights_cannot_report_third_generation_ready():
     import server
     assert server.model_health_ready_state('ovisocr2',True,{'model':'ATH-MaaS/OvisOCR2'}) == (False,'generation-mismatch')
@@ -144,7 +127,7 @@ def test_cuda_transformers_selects_sdpa_in_auto_attention_mode():
     assert loader.call_args.kwargs['attn_implementation']=='sdpa'
 
 
-@pytest.mark.parametrize('outputs',[[],[SimpleNamespace(outputs=[SimpleNamespace(finish_reason='length')])]])
+@pytest.mark.parametrize('outputs',[[],[SimpleNamespace(outputs=[SimpleNamespace(finish_reason='length',text='cut off in the mid')])]])
 def test_missing_or_truncated_vllm_generation_is_an_error(outputs):
     parser=object.__new__(adapter.VllmOvisOCR3Parser)
     parser.prompt='prompt';parser.sampling_params='params'

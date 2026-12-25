@@ -15,15 +15,21 @@ import json
 import logging
 import math
 import os
+import subprocess
 from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from PIL import Image
-from ocr_pages import input_file_type, page_count as pdf_page_count, render_pages, run_inference
+from ocr_pages import (
+    RequestLog, configure_logging,
+    check_engine, input_file_type, load_image, page_count as pdf_page_count, render_pages, resolve_file_type,
+    pinned_model, run_inference, stop_if_disconnected,
+)
 
 
-logging.basicConfig(level=os.getenv("NAVIDC_OCR_LOG_LEVEL", "INFO"))
+LOG_LEVEL = os.getenv("NAVIDC_OCR_LOG_LEVEL", "INFO")
+configure_logging(LOG_LEVEL)
 logger = logging.getLogger("navidc-ocr-adapter")
 
 MODEL_NAME = os.getenv("NAVIDC_OCR_MODEL_NAME", "StarDoc-AI/NaviDC-OCR")
@@ -42,8 +48,38 @@ PDF_DPI = max(36, int(os.getenv("NAVIDC_OCR_PDF_DPI", "200")))
 MAX_PAGES = max(1, int(os.getenv("NAVIDC_OCR_MAX_PAGES_PER_REQUEST", "50")))
 MAX_RENDER_PIXELS = max(1_000_000, int(os.getenv("NAVIDC_OCR_MAX_RENDER_PIXELS", "60000000")))
 MAX_IMAGE_EDGE = max(512, int(os.getenv("NAVIDC_OCR_MAX_IMAGE_EDGE", "8000")))
+MAX_CONCURRENCY = max(1, int(os.getenv("NAVIDC_OCR_MAX_CONCURRENCY", "8")))
 MAX_MODEL_LEN = max(4096, int(os.getenv("NAVIDC_OCR_MAX_MODEL_LEN", "32768")))
-GPU_MEMORY_UTILIZATION = min(0.98, max(0.5, float(os.getenv("NAVIDC_OCR_GPU_MEMORY_UTILIZATION", "0.90"))))
+GPU_MEMORY_UTILIZATION = os.getenv("NAVIDC_OCR_GPU_MEMORY_UTILIZATION", "").strip() or "auto"
+GPU_MEMORY_TARGET_MIB = 10240
+# Weights, picture encoder and one request of 32768 tokens. With less, vLLM does not start.
+GPU_MEMORY_FULL_MIB = 9728
+
+def gpu_limits() -> dict:
+    """What vLLM may use. "auto" takes what the model needs, not 90 percent of any card.
+
+    A GPU without room for the largest pictures gets smaller limits instead of
+    a service that never starts.
+    """
+    command = ["nvidia-smi", "--query-gpu=memory.total,memory.free", "--format=csv,noheader,nounits"]
+    if device := os.getenv("PANDOCR_GPU_DEVICE_ID"):
+        command.append(f"--id={device}")
+    output = subprocess.run(command, capture_output=True, text=True, check=True, timeout=60).stdout
+    total, free = (float(value) for value in output.splitlines()[0].split(","))
+    if GPU_MEMORY_UTILIZATION != "auto":
+        share = min(0.98, max(0.1, float(GPU_MEMORY_UTILIZATION)))
+    else:
+        # vLLM refuses to start when its share is not free.
+        wanted = min(GPU_MEMORY_TARGET_MIB, free - 512, total * 0.9)
+        share = max(0.1, math.floor(wanted / total * 1000) / 1000)
+    limits = {"gpu_memory_utilization": share, "max_model_len": MAX_MODEL_LEN}
+    if share * total < GPU_MEMORY_FULL_MIB:
+        # 6.4 megapixels are an A4 page at 250 dpi, more than PDF_DPI asks for.
+        limits["max_model_len"] = min(MAX_MODEL_LEN, 16384)
+        limits["mm_processor_kwargs"] = {"max_pixels": 8192 * 28 * 28}
+    logger.info("GPU limits for %d of %d MiB: %s", share * total, total, limits)
+    return limits
+
 
 PARSER = None
 PARSER_ERROR: str | None = None
@@ -105,35 +141,14 @@ async def read_input(request: Request) -> tuple[bytes, int | None, list[str]]:
     return decode_file_payload(str(raw_file)), file_type, parse_ignore_labels(payload.get("markdownIgnoreLabels"))
 
 
-def infer_file_type(file_bytes: bytes, file_type: int | None) -> int:
-    if file_type in (0, 1):
-        return file_type
-    return 0 if file_bytes.startswith(b"%PDF-") else 1
-
-
-def _limit_image(image: Image.Image) -> Image.Image:
-    width, height = image.size
-    scale = min(1.0, (MAX_RENDER_PIXELS / max(1, width * height)) ** 0.5, MAX_IMAGE_EDGE / max(width, height))
-    if scale < 1.0:
-        image = image.resize((max(1, round(width * scale)), max(1, round(height * scale))), Image.Resampling.LANCZOS)
-    return image.convert("RGB")
-
-
 def render_pdf(file_bytes: bytes, start_page=0) -> list[Image.Image]:
     return render_pages(file_bytes, dpi=PDF_DPI, max_pages=MAX_PAGES, max_pixels=MAX_RENDER_PIXELS,
                         start=start_page, max_edge=MAX_IMAGE_EDGE, batch_pixels=MAX_RENDER_PIXELS)
 
 
 def prepare_images(file_bytes: bytes, file_type: int | None) -> tuple[list[Image.Image], int]:
-    resolved_type = infer_file_type(file_bytes, file_type)
-    if resolved_type == 0:
-        pages = render_pdf(file_bytes)
-    else:
-        try:
-            with Image.open(io.BytesIO(file_bytes)) as source:
-                pages = [_limit_image(source)]
-        except Exception as error:
-            raise HTTPException(status_code=400, detail="Unsupported or corrupt image") from error
+    resolved_type = resolve_file_type(file_bytes, file_type)
+    pages = render_pdf(file_bytes) if resolved_type == 0 else [load_image(file_bytes, MAX_RENDER_PIXELS, MAX_IMAGE_EDGE)]
     if not pages:
         raise HTTPException(status_code=400, detail="Input contains no pages")
     return pages, resolved_type
@@ -146,6 +161,39 @@ def _dtype_name():
     if dtype not in {"auto", "float16", "float32", "bfloat16"}:
         raise RuntimeError(f"Unsupported NAVIDC_OCR_DTYPE: {DTYPE_NAME}")
     return dtype
+
+
+class OutputTruncated(RuntimeError):
+    """The model reached its output limit before the content was complete."""
+
+
+def report_truncation(model):
+    """Make Transformers report what vLLM reports as ``finish_reason=length``."""
+    generate = model.generate
+
+    def checked(*args, **kwargs):
+        output = generate(*args, **kwargs)
+        limit = kwargs.get("max_new_tokens")
+        prompt = kwargs["input_ids"].shape[-1]
+        if limit is None:
+            prompt, limit = 0, kwargs.get("max_length")
+        stops = model.generation_config.eos_token_id
+        stops = set(stops if isinstance(stops, (list, tuple)) else [stops])
+        if limit is not None and any(
+                len(ids) - prompt >= limit and ids[-1] not in stops for ids in output.cpu().tolist()):
+            raise OutputTruncated("The output was truncated due to length limit.")
+        return output
+
+    model.generate = checked
+
+
+async def engine_result(work):
+    """Await a vLLM call and restart the service when the engine itself has died."""
+    try:
+        return await work
+    except Exception as error:
+        check_engine(error)
+        raise
 
 
 class NaviDCOCRParser:
@@ -165,8 +213,17 @@ class NaviDCOCRParser:
         config.LAYOUT_MODE = os.getenv("NAVIDC_OCR_LAYOUT_MODE", "Detection")
         config.MAX_PIXELS = MAX_RENDER_PIXELS
         sampling_params = copy.deepcopy(DEFAULT_SAMPLING_PARAMS)
-        for params in sampling_params.values():
-            params.max_new_tokens = MAX_TOKENS
+        prompts = dict(DEFAULT_PROMPTS)
+        for settings in (prompts, sampling_params):
+            # The layout step calls a formula "equation". This version of the client
+            # looks for that name, does not find it, and asks for plain text instead.
+            if "formula" in settings:
+                settings.setdefault("equation", settings["formula"])
+        for task, params in sampling_params.items():
+            # The layout step lists every region of the page. It may use the
+            # whole context, because a shorter list would drop regions.
+            if task != "layout":
+                params.max_new_tokens = MAX_TOKENS
         if BACKEND == "vllm-async-engine":
             # This is the backend used by the official NaviDC-OCR README. It
             # overlaps region extraction requests instead of stepping through
@@ -174,20 +231,27 @@ class NaviDCOCRParser:
             from vllm.engine.arg_utils import AsyncEngineArgs
             from vllm.v1.engine.async_llm import AsyncLLM
             self.engine = AsyncLLM.from_engine_args(AsyncEngineArgs(
-                model=MODEL_NAME,
-                revision=MODEL_REVISION,
+                model=pinned_model(MODEL_NAME, MODEL_REVISION),
+                # Every request has one new picture. Room for videos and for
+                # pictures seen before would only take memory.
+                limit_mm_per_prompt={"image": 1, "video": 0},
+                mm_processor_cache_gb=0,
                 dtype=dtype,
                 trust_remote_code=True,
-                max_model_len=MAX_MODEL_LEN,
-                gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
+                # vLLM prepares its graphs for every batch up to this size.
+                max_num_seqs=MAX_CONCURRENCY,
+                **gpu_limits(),
+                # Docker Desktop reads a mounted file ten times faster in one go
+                # than through the usual memory map.
+                safetensors_load_strategy="eager",
             ))
             try:
                 self.client = NaviOCRClient(
                     backend=BACKEND,
                     vllm_async_llm=self.engine,
-                    prompts=DEFAULT_PROMPTS,
+                    prompts=prompts,
                     sampling_params=sampling_params,
-                    max_concurrency=max(1, int(os.getenv("NAVIDC_OCR_MAX_CONCURRENCY", "8"))),
+                    max_concurrency=MAX_CONCURRENCY,
                     use_tqdm=False,
                 )
             except BaseException:
@@ -210,11 +274,14 @@ class NaviDCOCRParser:
                 torch_dtype=dtype if dtype == "auto" else getattr(torch, dtype), low_cpu_mem_usage=True,
             ).to("cuda")
             model.eval()
+            report_truncation(model)
             self.client = NaviOCRClient(
                 backend=BACKEND, model=model, processor=processor,
-                prompts=DEFAULT_PROMPTS, sampling_params=sampling_params,
+                prompts=prompts, sampling_params=sampling_params,
                 batch_size=1, max_concurrency=1, use_tqdm=False,
             )
+        # The client accepts cut-off output by default and only prints a warning.
+        self.client.client.allow_truncated_content = False
 
     def close(self):
         if self.engine is not None:
@@ -226,7 +293,7 @@ class NaviDCOCRParser:
 
     async def parse_async(self, image: Image.Image) -> list[dict[str, Any]]:
         if BACKEND == "vllm-async-engine":
-            blocks = await self.client.aio_two_step_extract(image)
+            blocks = await engine_result(self.client.aio_two_step_extract(image))
         else:
             blocks = await run_inference(self.client.two_step_extract, image)
         return [block_to_dict(block) for block in blocks]
@@ -244,7 +311,7 @@ class NaviDCOCRParser:
         if len(images) == 1:
             return [await self.parse_async(images[0])]
         if BACKEND == "vllm-async-engine":
-            blocks_by_page = await self.client.aio_batch_two_step_extract(images=images)
+            blocks_by_page = await engine_result(self.client.aio_batch_two_step_extract(images=images))
         else:
             blocks_by_page = await run_inference(self.client.batch_two_step_extract, images=images)
         return [
@@ -419,6 +486,7 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="NaviDC-OCR Adapter", version="0.1.0", lifespan=lifespan)
+app.add_middleware(RequestLog, level=LOG_LEVEL)
 
 
 @app.get("/health")
@@ -450,7 +518,7 @@ async def ocr(request: Request) -> dict[str, Any]:
     # these defaults when the user disables a switch.
     if not requested_ignore_labels:
         ignore_labels.update(DEFAULT_IGNORE_LABELS)
-    resolved_type = infer_file_type(file_bytes, file_type)
+    resolved_type = resolve_file_type(file_bytes, file_type)
     total = await asyncio.to_thread(pdf_page_count, file_bytes, MAX_PAGES) if resolved_type == 0 else 1
     response = {"markdown": "", "images": {}, "layoutParsingResults": [], "model": MODEL_NAME,
                 "modelRevision": MODEL_REVISION, "fileType": resolved_type}
@@ -458,6 +526,7 @@ async def ocr(request: Request) -> dict[str, Any]:
     offset = 0
     async with INFERENCE_LOCK:
         while offset < total:
+            await stop_if_disconnected(request)
             if resolved_type == 0:
                 pages = await asyncio.to_thread(render_pdf, file_bytes, offset)
             else:
@@ -466,7 +535,15 @@ async def ocr(request: Request) -> dict[str, Any]:
                 raise HTTPException(400, "Input contains no pages")
             try:
                 parser = await get_parser()
-                parsed = await parser.parse_batch_async(pages)
+                try:
+                    parsed = await parser.parse_batch_async(pages)
+                except Exception as error:
+                    if "truncated" not in str(error):
+                        raise
+                    where = f"page {offset + 1}" if len(pages) == 1 else f"pages {offset + 1}-{offset + len(pages)}"
+                    raise HTTPException(
+                        502, f"NaviDC-OCR reached its output limit on {where}, so content would be missing. "
+                             "Increase NAVIDC_OCR_MAX_TOKENS.") from error
                 group = build_response(pages, parsed, ignore_labels, page_offset=offset)
             finally:
                 for page in pages:

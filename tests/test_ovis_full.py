@@ -112,9 +112,9 @@ def test_crosspage_three_pages_reuses_stage_one_preserves_non_table_and_rerender
     result=enhance_document(images,raws,'document_markdown',infer,renderer)
     assert result['status']=='complete' and renderer.calls == 1 and len(calls)==2
     assert result['crossPageTables'][0]['source_pages']==[1,2,3]
-    assert result['markdown'].count('<table>') == 1
+    assert ''.join(result['pages']).count('<table>') == 1
     for n in range(1,4):
-        assert f'lead{n}' in result['markdown'] and f'tail{n}' in result['markdown']
+        assert f'lead{n}' in result['pages'][n-1] and f'tail{n}' in result['pages'][n-1]
 
 
 def test_crosspage_negative_and_failure_preserve_pages():
@@ -125,7 +125,9 @@ def test_crosspage_negative_and_failure_preserve_pages():
     result=enhance_document(images,raws,'document_markdown',lambda *a: '[{"source_pages":[],"html":"No cross-page table exists between these pages."}]',object())
     assert result['status']=='complete' and not result['crossPageTables']
     result=enhance_document(images,raws,'document_markdown',lambda *a: 'invalid JSON',object())
-    assert result['status']=='partial' and result['warnings'] and result['markdown'].count('original')==2
+    # The model answers the same way again, so the document is as complete as it can be.
+    assert result['status']=='complete' and result['failedPairs']==[[1,2]] and result['warnings']
+    assert [page.count('original') for page in result['pages']]==[1,1]
 
 
 TASK_SAMPLES = {
@@ -185,13 +187,12 @@ def test_invalid_option_types_and_limits(task,options):
     ('word_spotting','[{"bbox":[1,2,3,4],"text":null}]',{}),
     ('reference_grounding','[{"bbox":[1,2,3,4],"reference":"wrong"}]',{'references':['expected']}),
     ('reference_grounding','[]',{'references':['expected']}),
-    ('kie_open','{"nested":{}}',{}), ('kie_open','{"total":[1]}',{}),
+    ('kie_open','"text"',{}), ('kie_open','[1]',{}),
     ('kie_fields','{"other":""}',{'fields':['total']}),
     ('kie_schema','{"items":[{"wrong":""}]}',{'schema':{'items':[{'amount':''}]}}),
     ('chart_parsing','{}',{}),
     ('chart_parsing','{"title":"c","source":"None","x_title":"x","y_title":"y","values":{"x":1}}',{}),
     ('position_aware_vqa','{"answer":1,"bbox":"(1,2,3,4)"}',{'question':'x'}),
-    ('position_aware_vqa','{"answer":"a","bbox":"(900,2,1,4)"}',{'question':'x'}),
     ('crosspage_table','[{"source_pages":[1,3],"html":"<table></table>"}]',{}),
 ])
 def test_malformed_outputs_are_not_reported_as_success(task,raw,options):
@@ -272,7 +273,7 @@ def test_crosspage_input_validation_and_caption_projection():
     with pytest.raises(HTTPException): enhance_document([image],['text'],'plain_ocr',None)
     raw=json.dumps([{'bbox':[1,2,40,45],'category':'image','content':'<caption>图像 😀</caption><mermaid>graph TD; A-->B</mermaid>'}])
     result=enhance_document([image],[raw],'figure_captioning',None,object())
-    assert result['status']=='complete' and '```mermaid' in result['markdown']
+    assert result['status']=='complete' and '```mermaid' in result['pages'][0]
 
 
 def test_structured_enhancement_preserves_headings_and_formula_delimiters_without_merges():
@@ -285,9 +286,10 @@ def test_structured_enhancement_preserves_headings_and_formula_delimiters_withou
     ])
     result=enhance_document([Image.new('RGB',(50,50))]*2,[raw,raw],'document_structured',None,object())
     assert result['status']=='complete'
-    assert result['markdown'].count('# Title')==2
-    assert result['markdown'].count('$$\nx^2\n$$')==2
-    assert result['markdown'].count('$y+1$')==2
+    for page in result['pages']:
+        assert page.count('# Title')==1
+        assert page.count('$$\nx^2\n$$')==1
+        assert page.count('$y+1$')==1
 
 
 def test_complete_blank_pages_do_not_become_permanent_partial_results():

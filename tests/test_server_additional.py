@@ -169,7 +169,7 @@ class ServerAdditionalCoverageTests(unittest.TestCase):
         )
         converted = Image.open(io.BytesIO(base64.b64decode(gif_b64)))
         self.assertEqual(image_type, 1)
-        self.assertEqual(converted.format, "JPEG")
+        self.assertEqual(converted.format, "PNG")
 
     def test_raw_input_helpers_accept_data_urls_and_reject_invalid_base64(self):
         data_url = "data:text/plain;base64,SGVsbG8="
@@ -250,12 +250,12 @@ class ServerAdditionalCoverageTests(unittest.TestCase):
         self.assertEqual(missing_multipart_file.json()["detail"], "Missing multipart field: file")
 
     def test_office_conversion_checks_runtime_and_extension(self):
-        with patch.object(self.server.shutil, "which", return_value=None):
+        with patch.object(self.server, "find_soffice", return_value=None):
             missing_runtime = self.client.post(
                 "/api/convert/to-pdf",
                 files={"file": ("sample.docx", b"document", "application/octet-stream")},
             )
-        with patch.object(self.server.shutil, "which", return_value="/usr/bin/soffice"):
+        with patch.object(self.server, "find_soffice", return_value="/usr/bin/soffice"):
             unsupported = self.client.post(
                 "/api/convert/to-pdf",
                 files={"file": ("sample.txt", b"text", "text/plain")},

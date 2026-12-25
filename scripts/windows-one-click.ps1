@@ -11,115 +11,54 @@ param(
     [switch]$SkipPull,
     [switch]$SkipBuild,
     [switch]$SkipClean,
+    # These two are always on now. They remain so that existing commands work.
     [switch]$ReuseManagedGpu,
     [switch]$AutoUnlimitedOcrHardware,
     [switch]$NoOpen
 )
 
 $ErrorActionPreference = "Stop"
-Set-StrictMode -Version 2.0
+. (Join-Path $PSScriptRoot "deployment-common.ps1")
 
-$script:RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$script:RequestedModel = $Model
-$script:RequestedModels = $Models
+# The parameters are script variables as well: keep what the user asked for.
 $script:RequestedActiveModel = $ActiveModel
-$script:RequestedUnlimitedOcrBackend = $UnlimitedOcrBackend
+$script:RequestedBackend = $UnlimitedOcrBackend
 $script:RuntimeEnv = ""
 $script:DiagnosticsShown = $false
 $script:ActiveModel = "paddleocr-vl-1.8"
-$script:EnableUnlimitedOcr = $false
-$script:EnableOvisOcr2 = $false
-$script:EnableHpdParsing = $false
-$script:EnableNavidcOcr = $false
 $script:UnlimitedOcrBackend = "transformers"
-$script:UnlimitedOcrBackendExplicit = $false
 $script:UnlimitedOcrHardwareProfile = $null
-$script:OvisApiPort = '8084'
 $script:DeployModelIds = @("paddleocr-vl-1.8")
-$script:ModelCatalogIds = @("paddleocr-vl-1.8", "pp-ocrv6", "unlimited-ocr", "ovisocr2", "hpd-parsing", "navidc-ocr")
-$script:RuntimeModelCatalogIds = @($script:ModelCatalogIds)
-Set-Location $script:RepoRoot
-
-function Write-Section {
-    param([string]$Message)
-    Write-Host ""
-    Write-Host "==> $Message" -ForegroundColor Cyan
+# All models are offered in the WebUI, whichever ones are prepared now.
+$script:ModelCatalogIds = [string[]]@($script:ModelServices.Keys)
+$script:ModelNames = @{
+    "paddleocr-vl-1.8" = "PaddleOCR-VL 1.8"
+    "pp-ocrv6" = "PP-OCRv6"
+    "unlimited-ocr" = "Unlimited-OCR-2"
+    "ovisocr2" = "OvisOCR3"
+    "hpd-parsing" = "HPD-Parsing"
+    "navidc-ocr" = "NaviDC-OCR"
 }
-
-function Write-Ok {
-    param([string]$Message)
-    Write-Host "[OK] $Message" -ForegroundColor Green
-}
-
-function Write-Warn {
-    param([string]$Message)
-    Write-Host "[WARN] $Message" -ForegroundColor Yellow
-}
-
-function Invoke-Checked {
-    param(
-        [string]$File,
-        [string[]]$Arguments,
-        [string]$Description
-    )
-
-    Write-Section $Description
-    & $File @Arguments
-    if ($LASTEXITCODE -ne 0) {
-        throw "$Description failed with exit code $LASTEXITCODE."
-    }
-}
-
-function Get-RequiredCommand {
-    param([string]$Name, [string]$InstallHint)
-
-    if (-not (Get-Command $Name -ErrorAction SilentlyContinue)) {
-        throw "$Name was not found. $InstallHint"
-    }
-}
-
-function Normalize-WorkspaceHostPath {
-    param([string]$Path)
-    $normalized = $Path.Replace('\', '/').TrimEnd('/').ToLowerInvariant()
-    if ($normalized -match '^/(?:run/desktop/mnt/host|host_mnt)/([a-z])/(.*)$') {
-        $normalized = "$($Matches[1]):/$($Matches[2])"
-    }
-    return $normalized
-}
-
-function Test-ManagedGpuWorkspace {
-    param([object]$State, [object]$Labels, [object[]]$Mounts, [string]$RepoRoot)
-    if (-not $State.Running) { return $false }
-    $root = Normalize-WorkspaceHostPath $RepoRoot
-    if ($Labels) {
-        $directory = $Labels.PSObject.Properties['com.docker.compose.project.working_dir']
-        if ($directory -and (Normalize-WorkspaceHostPath $directory.Value) -eq $root) { return $true }
-    }
-    foreach ($mount in $Mounts) {
-        $source = Normalize-WorkspaceHostPath $mount.Source
-        if ($source -eq $root -or $source.StartsWith($root + '/')) { return $true }
-    }
-    return $false
-}
+Set-Location -LiteralPath $script:RepoRoot
 
 function Get-UnlimitedOcrHardwareProfile {
     param([object]$Gpu, [string]$RequestedBackend = "auto", [string]$DriverVersion)
     if ($null -eq $Gpu.ComputeCapability -or [double]$Gpu.ComputeCapability -lt 8.0) {
-        throw "Automatic Unlimited-OCR-2 deployment requires an NVIDIA Ampere-or-newer GPU (sm80+) for the BF16 CUDA 13 runtime. Older/unknown GPUs, AMD, Intel and CPU-only PCs should use the existing PP-OCRv6 CPU entry or an external OCR server."
+        throw "Unlimited-OCR-2 requires an NVIDIA Ampere-or-newer GPU (sm80+) for the BF16 CUDA 13 runtime. Older/unknown GPUs, AMD, Intel and CPU-only PCs should use the existing PP-OCRv6 CPU entry or an external OCR server."
     }
     try { $driver = [version]$DriverVersion.Trim() }
     catch { throw "Cannot validate the NVIDIA driver version. Update the driver before deploying Unlimited-OCR-2." }
     if ($driver -lt [version]'580.88') {
-        throw "The CUDA 13 automatic profile requires Windows NVIDIA driver 580.88 or newer. Detected $DriverVersion. Update the driver first."
+        throw "Unlimited-OCR-2 uses CUDA 13 and requires Windows NVIDIA driver 580.88 or newer. Detected $DriverVersion. Update the driver first."
     }
     if ($Gpu.TotalMiB -lt 11264) {
-        throw "The automatic Unlimited-OCR-2 profiles require a 12GB-or-larger GPU. This GPU has $($Gpu.TotalMiB) MiB. Use the existing PP-OCRv6 CPU/low-VRAM entry or an external OCR server."
+        throw "Unlimited-OCR-2 requires a 12GB-or-larger GPU. This GPU has $($Gpu.TotalMiB) MiB. Use the existing PP-OCRv6 CPU/low-VRAM entry or an external OCR server."
     }
     $backend = $RequestedBackend.Trim().ToLowerInvariant()
-    if ($backend -eq 'auto') { $backend = if ($Gpu.TotalMiB -ge 15360) { 'sglang' } else { 'transformers' } }
-    if ($backend -notin @('sglang','transformers')) { throw "Unsupported Unlimited-OCR-2 backend: $RequestedBackend" }
+    if ($backend -eq 'auto' -or -not $backend) { $backend = if ($Gpu.TotalMiB -ge 15360) { 'sglang' } else { 'transformers' } }
+    if ($backend -notin @('sglang','transformers')) { throw "Unsupported Unlimited-OCR-2 backend '$RequestedBackend'. Use auto, transformers or sglang." }
     if ($backend -eq 'sglang' -and $Gpu.TotalMiB -lt 15360) {
-        throw "The automatic SGLang profile requires a 16GB-or-larger GPU. Use -Backend transformers on this GPU."
+        throw "The SGLang backend requires a 16GB-or-larger GPU. Use -Backend transformers on this GPU."
     }
     $large = $Gpu.TotalMiB -ge 23040
     $small = $Gpu.TotalMiB -lt 15360
@@ -136,297 +75,124 @@ function Get-UnlimitedOcrHardwareProfile {
 }
 
 function Get-GpuList {
-    $args = @(
-        "--query-gpu=index,name,compute_cap,memory.total,memory.free",
-        "--format=csv,noheader,nounits"
-    )
-    $output = & nvidia-smi @args
-    if ($LASTEXITCODE -ne 0) {
-        $args = @(
-            "--query-gpu=index,name,memory.total,memory.free",
-            "--format=csv,noheader,nounits"
-        )
-        $output = & nvidia-smi @args
-        if ($LASTEXITCODE -ne 0) {
-            throw "nvidia-smi failed. Please install/update the NVIDIA driver first."
-        }
+    $fields = @("index", "uuid", "name", "compute_cap", "memory.total", "memory.free", "driver_version")
+    $output = Invoke-Quiet "nvidia-smi" @("--query-gpu=$($fields -join ',')", "--format=csv,noheader,nounits")
+    if ($null -eq $output) {
+        # Old drivers do not know compute_cap.
+        $output = Invoke-Quiet "nvidia-smi" @("--query-gpu=$(($fields -join ',') -replace 'compute_cap', 'pstate')", "--format=csv,noheader,nounits")
     }
-
-    $gpus = @()
-    foreach ($line in $output) {
-        if ([string]::IsNullOrWhiteSpace($line)) {
-            continue
-        }
-
-        $parts = $line -split ","
-        if ($parts.Count -lt 4) {
+    if ($null -eq $output) { throw "nvidia-smi failed. Please install/update the NVIDIA driver first." }
+    $gpus = @(foreach ($line in $output) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        $parts = @($line -split "," | ForEach-Object { $_.Trim() })
+        if ($parts.Count -ne $fields.Count -or $parts[4] -notmatch '^\d+' -or $parts[5] -notmatch '^\d+') {
             throw "Unexpected nvidia-smi output: $line"
         }
-
-        $hasComputeCapability = $parts.Count -ge 5
-        $computeCapability = $null
-        $memoryOffset = 2
-        if ($hasComputeCapability) {
-            $computeText = $parts[2].Trim()
-            if (-not [string]::IsNullOrWhiteSpace($computeText) -and $computeText -ne "[N/A]") {
-                $computeCapability = [double]$computeText
-            }
-            $memoryOffset = 3
+        [pscustomobject]@{
+            Index = [int]$parts[0]
+            Uuid = $parts[1]
+            Name = $parts[2]
+            ComputeCapability = $(if ($parts[3] -match '^\d+\.\d+$') { [double]$parts[3] } else { $null })
+            TotalMiB = [int][double]$parts[4]
+            FreeMiB = [int][double]$parts[5]
+            Driver = $parts[6]
         }
+    })
+    if ($gpus.Count -eq 0) { throw "No NVIDIA GPU was detected by nvidia-smi." }
+    return $gpus
+}
 
-        $gpus += [pscustomobject]@{
-            Index = [int]($parts[0].Trim())
-            Name = $parts[1].Trim()
-            ComputeCapability = $computeCapability
-            TotalMiB = [int]([double]($parts[$memoryOffset].Trim()))
-            FreeMiB = [int]([double]($parts[$memoryOffset + 1].Trim()))
-        }
-    }
-
-    if ($gpus.Count -eq 0) {
-        throw "No NVIDIA GPU was detected by nvidia-smi."
-    }
-
-    return @($gpus)
+function Get-DriverCudaVersion {
+    # The newest CUDA version that the driver supports, from the table header.
+    $text = (Invoke-Quiet "nvidia-smi" @()) -join "`n"
+    if ($text -match 'CUDA(?: UMD)? Version\s*:\s*(\d+\.\d+)') { return [version]$Matches[1] }
+    return $null
 }
 
 function Test-IsBlackwellGpu {
-    param([string]$Name)
-
-    $normalized = $Name.ToLowerInvariant()
-    return ($normalized -match "blackwell" -or $normalized -match "rtx\s+50(50|60|70|80|90)\b")
-}
-
-function Select-Gpu {
-    param([object[]]$Gpus, [int]$RequestedGpuId)
-
-    Write-Section "Detected NVIDIA GPUs"
-    foreach ($gpu in $Gpus) {
-        $compute = Format-ComputeCapability $gpu.ComputeCapability
-        Write-Host ("GPU {0}: {1} | {2} | total={3} MiB free={4} MiB" -f $gpu.Index, $gpu.Name, $compute, $gpu.TotalMiB, $gpu.FreeMiB)
-    }
-
-    if ($RequestedGpuId -ge 0) {
-        $requested = @($Gpus | Where-Object { $_.Index -eq $RequestedGpuId })
-        if ($requested.Count -eq 0) {
-            throw "Requested GPU $RequestedGpuId was not found."
-        }
-        return $requested[0]
-    }
-
-    return @($Gpus | Sort-Object -Property FreeMiB -Descending)[0]
+    param([object]$Gpu)
+    if ($null -ne $Gpu.ComputeCapability) { return [double]$Gpu.ComputeCapability -ge 12 }
+    return $Gpu.Name -match 'blackwell|rtx\s+50[5-9]0\b'
 }
 
 function Format-ComputeCapability {
     param($ComputeCapability)
-
-    if ($null -eq $ComputeCapability) {
-        return "sm=unknown"
-    }
-
-    $capability = [double]$ComputeCapability
-    $major = [int][Math]::Floor($capability)
-    $minor = [int][Math]::Round(($capability - $major) * 10)
-    return "sm$major$minor"
+    if ($null -eq $ComputeCapability) { return "sm=unknown" }
+    return "sm" + ([double]$ComputeCapability).ToString("0.0", [Globalization.CultureInfo]::InvariantCulture).Replace(".", "")
 }
 
-function Test-GpuSupportsSglang {
-    param([object]$Gpu)
+function Select-Gpu {
+    param([object[]]$Gpus, [int]$RequestedGpuId, [string[]]$ModelIds)
 
-    if ($null -eq $Gpu.ComputeCapability) {
-        Write-Warn "Could not detect GPU compute capability. SGLang requires sm75 or newer; deployment will continue and may fail if the GPU is older."
-        return
+    Write-Section "Detected NVIDIA GPUs"
+    foreach ($gpu in $Gpus) {
+        Write-Host ("GPU {0}: {1} | {2} | total={3} MiB free={4} MiB" -f $gpu.Index, $gpu.Name, (Format-ComputeCapability $gpu.ComputeCapability), $gpu.TotalMiB, $gpu.FreeMiB)
     }
-
-    if ([double]$Gpu.ComputeCapability -lt 7.5) {
-        $compute = Format-ComputeCapability $Gpu.ComputeCapability
-        throw "Unlimited-OCR-2 SGLang requires NVIDIA compute capability sm75 or newer. GPU $($Gpu.Index) ($($Gpu.Name)) is $compute. Use -UnlimitedOcrBackend transformers on this GPU."
+    if ($RequestedGpuId -ge 0) {
+        $requested = @($Gpus | Where-Object { $_.Index -eq $RequestedGpuId })
+        if ($requested.Count -eq 0) { throw "Requested GPU $RequestedGpuId was not found." }
+        return $requested[0]
     }
+    # The GPU with the most free memory, among those that can run the models.
+    $able = @($Gpus | Where-Object {
+        $candidate = $_
+        try { Assert-GpuSupportsModels $candidate $ModelIds; $true } catch { $false }
+    })
+    if ($able.Count -gt 0) { $Gpus = $able }
+    return @($Gpus | Sort-Object -Property FreeMiB -Descending)[0]
 }
 
 function Resolve-BaseEnvFile {
     param([object]$Gpu, [string]$RequestedEnvFile)
-
-    if (-not [string]::IsNullOrWhiteSpace($RequestedEnvFile)) {
-        if ([System.IO.Path]::IsPathRooted($RequestedEnvFile)) {
-            $path = $RequestedEnvFile
-        }
-        else {
-            $path = Join-Path $script:RepoRoot $RequestedEnvFile
-        }
-        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
-            throw "Env file not found: $RequestedEnvFile"
-        }
-        return (Resolve-Path -LiteralPath $path).Path
-    }
-
-    if (Test-IsBlackwellGpu $Gpu.Name) {
-        return (Resolve-Path (Join-Path $script:RepoRoot "env.txt")).Path
-    }
-
-    return (Resolve-Path (Join-Path $script:RepoRoot "env.docker")).Path
+    # Not Select-EnvFile: this script writes the file that a deployment uses.
+    if (-not [string]::IsNullOrWhiteSpace($RequestedEnvFile)) { return (Select-EnvFile $RequestedEnvFile) }
+    return Join-Path $script:RepoRoot $(if (Test-IsBlackwellGpu $Gpu) { "env.txt" } else { "env.docker" })
 }
 
 function Set-EnvLine {
-    param(
-        [string[]]$Lines,
-        [string]$Key,
-        [string]$Value
-    )
-
-    $updated = New-Object System.Collections.Generic.List[string]
-    $found = $false
+    param([string[]]$Lines, [string]$Key, [string]$Value)
     $pattern = "^\s*" + [regex]::Escape($Key) + "\s*="
-
-    foreach ($line in $Lines) {
-        if ($line -match $pattern) {
-            $updated.Add("$Key=$Value")
-            $found = $true
-        }
-        else {
-            $updated.Add($line)
-        }
-    }
-
-    if (-not $found) {
-        $updated.Add("$Key=$Value")
-    }
-
-    return [string[]]$updated.ToArray()
+    $kept = @($Lines | Where-Object { $_ -notmatch $pattern })
+    return [string[]]($kept + "$Key=$Value")
 }
 
 function Ensure-EnvLine {
-    param(
-        [string[]]$Lines,
-        [string]$Key,
-        [string]$Value
-    )
-
-    $pattern = "^\s*" + [regex]::Escape($Key) + "\s*="
-    foreach ($line in $Lines) {
-        if ($line -match $pattern) {
-            return $Lines
-        }
-    }
-
-    return [string[]]($Lines + "$Key=$Value")
-}
-
-function Get-EnvLineValue {
-    param(
-        [string[]]$Lines,
-        [string]$Key,
-        [string]$DefaultValue
-    )
-
-    $pattern = "^\s*" + [regex]::Escape($Key) + "\s*=\s*(.*)\s*$"
-    foreach ($line in $Lines) {
-        if ($line -match $pattern) {
-            return $Matches[1].Trim()
-        }
-    }
-
-    return $DefaultValue
-}
-
-function Test-EnabledValue {
-    param([string]$Value)
-    $normalized = $Value.Trim().ToLowerInvariant()
-    return ($normalized -in @("1", "true", "yes", "on"))
-}
-
-function Resolve-OvisApiPort {
-    param([string[]]$Lines)
-    $legacy = if ($env:OVISOCR2_API_PORT) { $env:OVISOCR2_API_PORT } else { Get-EnvLineValue $Lines 'OVISOCR2_API_PORT' '8084' }
-    if ([string]::IsNullOrWhiteSpace($legacy)) { $legacy = '8084' }
-    $selected = if ($env:OVISOCR3_API_PORT) { $env:OVISOCR3_API_PORT } else { Get-EnvLineValue $Lines 'OVISOCR3_API_PORT' $legacy }
-    if ([string]::IsNullOrWhiteSpace($selected)) { $selected = $legacy }
-    $number = 0
-    if (-not [int]::TryParse($selected, [ref]$number) -or $number -lt 1 -or $number -gt 65535) {
-        throw 'OvisOCR3 API port must be between 1 and 65535.'
-    }
-    return [string]$number
-}
-
-function Normalize-UnlimitedOcrBackend {
-    param([string]$Value)
-    $normalized = $Value.Trim().ToLowerInvariant()
-    if ([string]::IsNullOrWhiteSpace($normalized)) {
-        return "transformers"
-    }
-    if ($normalized -in @("transformers", "sglang")) {
-        return $normalized
-    }
-    throw "Unsupported Unlimited-OCR-2 backend '$Value'. Use transformers or sglang."
-}
-
-function Add-DeploymentModel {
-    param(
-        [System.Collections.Generic.List[string]]$Models,
-        [string]$ModelId
-    )
-    if (-not $Models.Contains($ModelId)) {
-        $Models.Add($ModelId)
-    }
+    param([string[]]$Lines, [string]$Key, [string]$Value)
+    if (Get-EnvLineValue $Lines $Key "") { return $Lines }
+    return Set-EnvLine $Lines $Key $Value
 }
 
 function Resolve-ModelId {
     param([string]$Value)
-
-    $normalized = $Value.Trim().ToLowerInvariant()
-    switch ($normalized) {
-        { $_ -in @("1", "vl", "paddleocr-vl", "paddleocr-vl-1.6", "paddleocr-vl-1.8", "paddleocrvl") } { return "paddleocr-vl-1.8" }
-        { $_ -in @("2", "ppocr", "ppocrv6", "pp-ocrv6", "ocr") } { return "pp-ocrv6" }
-        { $_ -in @("3", "unlimited", "unlimited-ocr", "unlimited-ocr-2", "uocr2", "uow") } { return "unlimited-ocr" }
-        { $_ -in @("4", "ovis", "ovisocr", "ovisocr2", "ovis-ocr2", "ovisocr3", "ovis-ocr3") } { return "ovisocr2" }
-        { $_ -in @("5", "hpd", "hpd-parsing", "hpdparsing") } { return "hpd-parsing" }
-        { $_ -in @("6", "navi", "navidc", "navidc-ocr") } { return "navidc-ocr" }
-        default { throw "Unknown model '$Value'. Use paddleocr-vl-1.8, pp-ocrv6, unlimited-ocr, ovisocr2, hpd-parsing, or navidc-ocr." }
+    switch -Regex ($Value.Trim().ToLowerInvariant()) {
+        '^(1|vl|paddleocr-?vl(-1\.[68])?)$' { return "paddleocr-vl-1.8" }
+        '^(2|ppocr|pp-?ocrv6|ocr)$' { return "pp-ocrv6" }
+        '^(3|unlimited|unlimited-ocr(-2)?|uocr2|uow)$' { return "unlimited-ocr" }
+        '^(4|ovis|ovisocr[23]?|ovis-ocr[23])$' { return "ovisocr2" }
+        '^(5|hpd|hpd-?parsing)$' { return "hpd-parsing" }
+        '^(6|navi|navidc(-ocr)?)$' { return "navidc-ocr" }
     }
+    throw "Unknown model '$Value'. Use $($script:ModelCatalogIds -join ', '), or its number in the menu (1-6)."
 }
 
-function Get-ModelDisplayName {
-    param([string]$ModelId)
-    switch ($ModelId) {
-        "paddleocr-vl-1.8" { return "PaddleOCR-VL 1.8" }
-        "pp-ocrv6" { return "PP-OCRv6" }
-        "unlimited-ocr" { return "Unlimited-OCR-2" }
-        "ovisocr2" { return "OvisOCR3" }
-        "hpd-parsing" { return "HPD-Parsing" }
-        "navidc-ocr" { return "NaviDC-OCR" }
-        default { return $ModelId }
-    }
-}
-
-function Get-ModelGpuRequirement {
-    param([string]$ModelId)
-
-    switch ($ModelId) {
-        "paddleocr-vl-1.8" { return [pscustomobject]@{ TotalMiB = 11264; FreeMiB = 6656 } }
-        "pp-ocrv6" { return [pscustomobject]@{ TotalMiB = 4096; FreeMiB = 4096 } }
-        "unlimited-ocr" {
-            if ($script:UnlimitedOcrHardwareProfile) { return $script:UnlimitedOcrHardwareProfile }
-            return [pscustomobject]@{ TotalMiB = 7680; FreeMiB = 6656 }
+function Resolve-DeploymentSelection {
+    # -Models: model ids or menu numbers, and the names of a few groups.
+    param([string]$RequestedModels, [string]$RequestedBackend)
+    $backend = $RequestedBackend.Trim().ToLowerInvariant()
+    $ids = @(foreach ($token in @($RequestedModels.ToLowerInvariant() -split "[,\s;]+" | Where-Object { $_ })) {
+        if ($token -match 'sglang$') { $backend = "sglang" }
+        elseif ($token -eq 'unlimited-ocr-transformers' -and -not $backend) { $backend = "transformers" }
+        switch -Regex ($token) {
+            '^(core|paddleocr|paddleocr-core)$' { $script:ModelCatalogIds[0..1]; break }
+            '^(three|first-three)$' { $script:ModelCatalogIds[0..2]; break }
+            '^(four|legacy-four|all-sglang|full-sglang)$' { $script:ModelCatalogIds[0..3]; break }
+            '^(all|full|all-five|full-five)$' { $script:ModelCatalogIds; break }
+            '^(sglang|unlimited-sglang|unlimited-ocr-(sglang|transformers))$' { "unlimited-ocr"; break }
+            default { Resolve-ModelId $token }
         }
-        "ovisocr2" { return [pscustomobject]@{ TotalMiB = 7680; FreeMiB = 6656 } }
-        "hpd-parsing" { return [pscustomobject]@{ TotalMiB = 7680; FreeMiB = 6656 } }
-        "navidc-ocr" { return [pscustomobject]@{ TotalMiB = 7680; FreeMiB = 6656 } }
-        default { throw "No GPU requirement is defined for model '$ModelId'." }
-    }
-}
-
-function Get-DeploymentGpuRequirement {
-    param([string[]]$ModelIds)
-
-    if (-not $ModelIds -or $ModelIds.Count -eq 0) {
-        throw "At least one deployment model is required for GPU validation."
-    }
-
-    $requirements = @($ModelIds | ForEach-Object { Get-ModelGpuRequirement $_ })
-    return [pscustomobject]@{
-        TotalMiB = [int](($requirements | Measure-Object -Property TotalMiB -Maximum).Maximum)
-        FreeMiB = [int](($requirements | Measure-Object -Property FreeMiB -Maximum).Maximum)
-    }
+    })
+    if ($ids.Count -eq 0) { throw "No models were given." }
+    return [pscustomobject]@{ ModelIds = [string[]]@($ids | Select-Object -Unique); Backend = $backend }
 }
 
 function Read-FriendlyDeploymentSelection {
@@ -440,917 +206,349 @@ function Read-FriendlyDeploymentSelection {
     Write-Host "  5) HPD-Parsing        High-throughput hierarchical document parsing"
     Write-Host "  6) NaviDC-OCR         Complex documents, tables, and formulas"
     Write-Host ""
-
-    $answer = Read-Host "Select a model [1]"
-    if ([string]::IsNullOrWhiteSpace($answer)) {
-        $answer = "1"
-    }
-    $initialModel = Resolve-ModelId $answer
-    $selected = New-Object System.Collections.Generic.List[string]
-    Add-DeploymentModel -Models $selected -ModelId $initialModel
-    Write-Ok "First model: $(Get-ModelDisplayName $initialModel)"
-
+    $answer = Read-Answer "Select a model [1]"
+    if ([string]::IsNullOrWhiteSpace($answer)) { $answer = "1" }
+    $first = Resolve-ModelId $answer
+    Write-Ok "First model: $($script:ModelNames[$first])"
     Write-Host ""
     Write-Host "Optional: prepare other models now (they will remain stopped)."
     Write-Host "Enter model numbers separated by commas, or press Enter to skip."
-    $additional = Read-Host "Additional models"
-    if (-not [string]::IsNullOrWhiteSpace($additional)) {
-        $tokens = @($additional -split "[,\s;]+" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-        foreach ($token in $tokens) {
-            if ($token.Trim().ToLowerInvariant() -eq "all") {
-                foreach ($modelId in $script:ModelCatalogIds) {
-                    Add-DeploymentModel -Models $selected -ModelId $modelId
-                }
-                continue
-            }
-            Add-DeploymentModel -Models $selected -ModelId (Resolve-ModelId $token)
-        }
-    }
-
-    return [pscustomobject]@{
-        ModelIds = [string[]]$selected.ToArray()
-        InitialModel = $initialModel
-        UnlimitedOcrBackend = "transformers"
-        UnlimitedOcrBackendExplicit = $false
-    }
+    $additional = Read-Answer "Additional models"
+    return Resolve-DeploymentSelection "$first,$additional" $script:RequestedBackend
 }
 
-function Resolve-DeploymentSelection {
-    param(
-        [string]$RequestedModels,
-        [string]$RequestedBackend
-    )
-
-    if ([string]::IsNullOrWhiteSpace($RequestedModels)) {
-        throw "No models were provided to the advanced -Models option."
-    }
-
-    $rawSelection = $RequestedModels
-    $backendExplicit = -not [string]::IsNullOrWhiteSpace($RequestedBackend)
-    $backend = Normalize-UnlimitedOcrBackend $RequestedBackend
-    $selected = New-Object System.Collections.Generic.List[string]
-    $tokens = @($rawSelection -split "[,\s;]+" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-
-    foreach ($token in $tokens) {
-        $normalized = $token.Trim().ToLowerInvariant()
-        switch ($normalized) {
-            { $_ -in @("1", "vl", "paddleocr-vl", "paddleocr-vl-1.6", "paddleocr-vl-1.8", "paddleocrvl") } {
-                Add-DeploymentModel -Models $selected -ModelId "paddleocr-vl-1.8"
-                continue
-            }
-            { $_ -in @("2", "ppocr", "ppocrv6", "pp-ocrv6", "ocr") } {
-                Add-DeploymentModel -Models $selected -ModelId "pp-ocrv6"
-                continue
-            }
-            { $_ -in @("3", "unlimited", "unlimited-ocr", "unlimited-ocr-2", "uocr2", "uow", "unlimited-ocr-transformers") } {
-                Add-DeploymentModel -Models $selected -ModelId "unlimited-ocr"
-                if (-not $backendExplicit) {
-                    $backend = "transformers"
-                }
-                continue
-            }
-            { $_ -in @("4", "sglang", "unlimited-sglang", "unlimited-ocr-sglang") } {
-                Add-DeploymentModel -Models $selected -ModelId "unlimited-ocr"
-                $backend = "sglang"
-                continue
-            }
-            { $_ -in @("5", "core", "paddleocr", "paddleocr-core") } {
-                Add-DeploymentModel -Models $selected -ModelId "paddleocr-vl-1.8"
-                Add-DeploymentModel -Models $selected -ModelId "pp-ocrv6"
-                continue
-            }
-            { $_ -in @("6", "three", "first-three") } {
-                Add-DeploymentModel -Models $selected -ModelId "paddleocr-vl-1.8"
-                Add-DeploymentModel -Models $selected -ModelId "pp-ocrv6"
-                Add-DeploymentModel -Models $selected -ModelId "unlimited-ocr"
-                if (-not $backendExplicit) {
-                    $backend = "transformers"
-                }
-                continue
-            }
-            { $_ -in @("7", "ovis", "ovisocr", "ovisocr2", "ovis-ocr2", "ovisocr3", "ovis-ocr3") } {
-                Add-DeploymentModel -Models $selected -ModelId "ovisocr2"
-                continue
-            }
-            { $_ -in @("8", "four", "legacy-four") } {
-                Add-DeploymentModel -Models $selected -ModelId "paddleocr-vl-1.8"
-                Add-DeploymentModel -Models $selected -ModelId "pp-ocrv6"
-                Add-DeploymentModel -Models $selected -ModelId "unlimited-ocr"
-                Add-DeploymentModel -Models $selected -ModelId "ovisocr2"
-                if (-not $backendExplicit) {
-                    $backend = "transformers"
-                }
-                continue
-            }
-            { $_ -in @("9", "all-sglang", "full-sglang") } {
-                Add-DeploymentModel -Models $selected -ModelId "paddleocr-vl-1.8"
-                Add-DeploymentModel -Models $selected -ModelId "pp-ocrv6"
-                Add-DeploymentModel -Models $selected -ModelId "unlimited-ocr"
-                Add-DeploymentModel -Models $selected -ModelId "ovisocr2"
-                $backend = "sglang"
-                continue
-            }
-            { $_ -in @("10", "hpd", "hpd-parsing", "hpdparsing") } {
-                Add-DeploymentModel -Models $selected -ModelId "hpd-parsing"
-                continue
-            }
-            { $_ -in @("navidc", "navi", "navidc-ocr") } {
-                Add-DeploymentModel -Models $selected -ModelId "navidc-ocr"
-                continue
-            }
-            { $_ -in @("11", "all-five", "full-five", "all", "full") } {
-                foreach ($modelId in $script:ModelCatalogIds) {
-                    Add-DeploymentModel -Models $selected -ModelId $modelId
-                }
-                if (-not $backendExplicit) {
-                    $backend = "transformers"
-                }
-                continue
-            }
-            default {
-                throw "Unknown model selection '$token'. Use 1-11 or model ids such as paddleocr-vl-1.8, pp-ocrv6, unlimited-ocr, ovisocr2, hpd-parsing, navidc-ocr."
-            }
-        }
-    }
-
-    if ($selected.Count -eq 0) {
-        Add-DeploymentModel -Models $selected -ModelId "paddleocr-vl-1.8"
-    }
-
-    return [pscustomobject]@{
-        ModelIds = [string[]]$selected.ToArray()
-        UnlimitedOcrBackend = $backend
-        UnlimitedOcrBackendExplicit = $backendExplicit
-    }
-}
-
-function Resolve-SingleDeploymentSelection {
-    param(
-        [string]$RequestedModel,
-        [string]$RequestedBackend
-    )
-
-    $modelId = Resolve-ModelId $RequestedModel
-    return [pscustomobject]@{
-        ModelIds = [string[]]@($modelId)
-        InitialModel = $modelId
-        UnlimitedOcrBackend = Normalize-UnlimitedOcrBackend $RequestedBackend
-        UnlimitedOcrBackendExplicit = -not [string]::IsNullOrWhiteSpace($RequestedBackend)
-    }
+function Read-Answer {
+    param([string]$Question)
+    $answer = Read-Host $Question
+    # Nobody can answer, for example in a scheduled task.
+    if ($null -eq $answer) { throw "No answer is possible here. Name the model instead, for example: -Model paddleocr-vl-1.8" }
+    return $answer
 }
 
 function Read-UnlimitedOcrBackendSelection {
     param([object]$Gpu)
-
-    $recommended = if (Test-IsBlackwellGpu $Gpu.Name) { "SGLang" } else { "Transformers" }
+    $recommended = Get-UnlimitedOcrHardwareProfile $Gpu "auto" $Gpu.Driver
+    if ($recommended.SupportedBackends -notmatch 'sglang') { return "auto" }
     Write-Section "Choose the Unlimited-OCR-2 backend"
-    Write-Host "  1) Auto          $recommended is recommended for this GPU"
+    Write-Host "  1) Auto          $($recommended.Backend) is recommended for this GPU"
     Write-Host "  2) Transformers  Simpler runtime"
-    Write-Host "  3) SGLang        CUDA optimized, requires sm75 or newer"
+    Write-Host "  3) SGLang        CUDA optimized"
     Write-Host ""
-    $answer = Read-Host "Select a backend [1]"
-    if ([string]::IsNullOrWhiteSpace($answer) -or $answer -eq "1") {
-        return
+    switch ((Read-Answer "Select a backend [1]").Trim()) {
+        { $_ -in @("", "1") } { return "auto" }
+        "2" { return "transformers" }
+        "3" { return "sglang" }
     }
-    if ($answer -eq "2") {
-        $script:UnlimitedOcrBackend = "transformers"
-        $script:UnlimitedOcrBackendExplicit = $true
-        return
-    }
-    if ($answer -eq "3") {
-        $script:UnlimitedOcrBackend = "sglang"
-        $script:UnlimitedOcrBackendExplicit = $true
-        return
-    }
-    throw "Unknown backend selection '$answer'. Use 1, 2, or 3."
+    throw "Unknown backend selection. Use 1, 2, or 3."
 }
 
 function Confirm-DeploymentPlan {
     Write-Section "Review deployment"
     Write-Host "GPU:                 $($script:SelectedGpu.Index) - $($script:SelectedGpu.Name)"
-    Write-Host "Starts first:        $(Get-ModelDisplayName $script:ActiveModel)"
-    Write-Host "Models prepared now: $((@($script:DeployModelIds | ForEach-Object { Get-ModelDisplayName $_ })) -join ', ')"
-    if ($script:EnableUnlimitedOcr) {
-        Write-Host "Unlimited backend:   $script:UnlimitedOcrBackend"
-    }
+    Write-Host "Starts first:        $($script:ModelNames[$script:ActiveModel])"
+    Write-Host "Models prepared now: $((@($script:DeployModelIds | ForEach-Object { $script:ModelNames[$_] })) -join ', ')"
+    if ($script:DeployModelIds -contains "unlimited-ocr") { Write-Host "Unlimited backend:   $script:UnlimitedOcrBackend" }
     Write-Host "Other models remain visible in the WebUI and can be deployed later."
     Write-Host ""
-    $answer = Read-Host "Start downloading and deploying? [Y/n]"
-    return ([string]::IsNullOrWhiteSpace($answer) -or $answer.Trim().ToLowerInvariant() -in @("y", "yes"))
+    $answer = Read-Answer "Start downloading and deploying? [Y/n]"
+    return $answer.Trim().ToLowerInvariant() -in @("", "y", "yes")
 }
 
-function Resolve-ActiveModel {
-    param(
-        [string]$RequestedActiveModel,
-        [string[]]$SelectedModels
-    )
-
-    if ([string]::IsNullOrWhiteSpace($RequestedActiveModel)) {
-        return $SelectedModels[0]
+function Get-ModelRequirement {
+    # Cuda is the version of the image. NVIDIA's images do not start with a driver
+    # that supports less. The Paddle images only document theirs.
+    param([string]$ModelId, [object]$Gpu)
+    $old = $null -ne $Gpu.ComputeCapability -and [double]$Gpu.ComputeCapability -lt 8.0
+    switch ($ModelId) {
+        "paddleocr-vl-1.8" { return @{ TotalMiB = 11264; FreeMiB = 6656; Compute = 7.0; Cuda = "" } }
+        "pp-ocrv6" { return @{ TotalMiB = 4096; FreeMiB = 4096; Compute = 7.0; Cuda = "" } }
+        "unlimited-ocr" { return @{ TotalMiB = 11264; FreeMiB = 8192; Compute = 8.0; Cuda = "13.0" } }
+        # Volta and Turing get the CUDA 12.6 Transformers image.
+        "ovisocr2" { return @{ TotalMiB = 7680; FreeMiB = 6656; Compute = 7.0; Cuda = $(if ($old) { "12.6" } else { "12.9" }) } }
+        "hpd-parsing" { return @{ TotalMiB = 7680; FreeMiB = 6656; Compute = 7.0; Cuda = "12.8" } }
+        "navidc-ocr" { return @{ TotalMiB = 7680; FreeMiB = 6656; Compute = 7.5; Cuda = "12.9" } }
     }
-
-    $resolved = Resolve-ModelId $RequestedActiveModel
-
-    if ($SelectedModels -notcontains $resolved) {
-        throw "Active model '$resolved' is not included in the deployment selection."
-    }
-    return $resolved
+    throw "No GPU requirement is defined for model '$ModelId'."
 }
 
-function Apply-GpuSpecificBackendDefaults {
-    param([object]$Gpu)
-
-    if (-not $script:EnableUnlimitedOcr) {
-        return
-    }
-
-    if (-not (Test-IsBlackwellGpu $Gpu.Name)) {
-        return
-    }
-
-    if (-not $script:UnlimitedOcrBackendExplicit -and $script:UnlimitedOcrBackend -eq "transformers") {
-        $script:UnlimitedOcrBackend = "sglang"
-        Write-Ok "RTX 50 / Blackwell GPU detected. Using the official Unlimited-OCR-2 SGLang serving backend."
-        return
-    }
-
-    if ($script:UnlimitedOcrBackend -eq "transformers") {
-        Write-Ok "Unlimited-OCR-2 Transformers selected with CUDA 13 support for RTX 50 / Blackwell."
-    }
-}
-
-function Get-DeployedModelServices {
-    $services = New-Object System.Collections.Generic.List[string]
-    if ($script:DeployModelIds -contains "paddleocr-vl-1.8") {
-        $services.Add("paddleocr-vlm-server")
-        $services.Add("paddleocr-vl-api")
-    }
-    if ($script:DeployModelIds -contains "pp-ocrv6") {
-        $services.Add("paddleocr-ocr-api")
-    }
-    foreach ($service in (Get-UnlimitedOcrServices)) {
-        if (-not $services.Contains($service)) {
-            $services.Add($service)
+function Assert-GpuSupportsModels {
+    # What another program cannot change, so before anything is downloaded.
+    param([object]$Gpu, [string[]]$ModelIds, $DriverCuda = $null)
+    foreach ($id in $ModelIds) {
+        $needs = Get-ModelRequirement $id $Gpu
+        $name = $script:ModelNames[$id]
+        if ($null -ne $Gpu.ComputeCapability -and [double]$Gpu.ComputeCapability -lt $needs.Compute) {
+            throw "$name requires compute capability $(Format-ComputeCapability $needs.Compute) or newer. GPU $($Gpu.Index) ($($Gpu.Name)) is $(Format-ComputeCapability $Gpu.ComputeCapability)."
+        }
+        if ($Gpu.TotalMiB -lt $needs.TotalMiB) {
+            throw "$name requires at least $($needs.TotalMiB) MiB of GPU memory. GPU $($Gpu.Index) ($($Gpu.Name)) has $($Gpu.TotalMiB) MiB."
+        }
+        if ($DriverCuda -and $needs.Cuda -and $DriverCuda -lt [version]$needs.Cuda) {
+            throw "$name uses CUDA $($needs.Cuda), but the NVIDIA driver $($Gpu.Driver) supports CUDA $DriverCuda. Update the driver first."
         }
     }
-    if ($script:EnableOvisOcr2) {
-        $services.Add("ovisocr2-api")
+}
+
+function Test-ManagedModelRunning {
+    # A model of ours holds GPU memory that the controller releases.
+    $names = @($script:ModelServices.Values | ForEach-Object { $_ })
+    foreach ($name in @(Invoke-Quiet "docker" @("ps", "--format", "{{.Names}}"))) {
+        if ($names -contains $name) { return $true }
     }
-    if ($script:EnableHpdParsing) {
-        $services.Add("hpd-parsing-server")
-        $services.Add("hpd-parsing-api")
-    }
-    if ($script:EnableNavidcOcr) {
-        $services.Add("navidc-ocr-api")
-    }
-    return [string[]]$services.ToArray()
+    return $false
 }
 
 function Get-DeploymentServiceList {
-    $services = New-Object System.Collections.Generic.List[string]
-    $services.Add("pandocr-controller")
-    $services.Add("pandocr-office-converter")
-    $services.Add("pandocr-web")
-    foreach ($service in (Get-DeployedModelServices)) {
-        if (-not $services.Contains($service)) {
-            $services.Add($service)
-        }
-    }
-    return [string[]]$services.ToArray()
-}
-
-function Get-GpuCheckService {
-    if ($script:DeployModelIds -contains "paddleocr-vl-1.8") {
-        return "paddleocr-vlm-server"
-    }
-    if ($script:DeployModelIds -contains "pp-ocrv6") {
-        return "paddleocr-ocr-api"
-    }
-    if ($script:DeployModelIds -contains "unlimited-ocr") {
-        return "unlimited-ocr-api"
-    }
-    if ($script:EnableOvisOcr2) {
-        return "ovisocr2-api"
-    }
-    if ($script:EnableHpdParsing) {
-        return "hpd-parsing-server"
-    }
-    if ($script:EnableNavidcOcr) {
-        return "navidc-ocr-api"
-    }
-    return "pandocr-web"
-}
-
-function Get-UnlimitedOcrServices {
-    if (-not $script:EnableUnlimitedOcr) {
-        return @()
-    }
-    if ($script:UnlimitedOcrBackend -eq "sglang") {
-        return @("unlimited-ocr-sglang", "unlimited-ocr-api")
-    }
-    return @("unlimited-ocr-api")
+    return [string[]](@($script:SupportServices) + @(Get-ServicesOfModels $script:DeployModelIds $script:UnlimitedOcrBackend))
 }
 
 function New-RuntimeEnvFile {
     param([string]$BaseEnvFile, [object]$Gpu)
 
-    $tmpDir = Join-Path $script:RepoRoot "tmp"
-    New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
-
-    $runtimeEnv = Join-Path $tmpDir "windows-one-click.env"
-    $controllerRuntimeEnv = Join-Path $tmpDir "pandocr-runtime.env"
-    $controllerRuntimeScript = Join-Path $script:RepoRoot "scripts\prepare-runtime-env.ps1"
-    $null = & $controllerRuntimeScript -BaseEnvFile $BaseEnvFile -RuntimeEnvFile $controllerRuntimeEnv
-    $controllerRuntimePrepared = $?
-    if (-not $controllerRuntimePrepared -or -not (Test-Path -LiteralPath $controllerRuntimeEnv -PathType Leaf)) {
-        throw "Failed to prepare the persistent model-controller credential."
-    }
-    $controllerLines = [string[]](Get-Content -LiteralPath $controllerRuntimeEnv -Encoding UTF8)
-    $controllerToken = Get-EnvLineValue -Lines $controllerLines -Key "PANDOCR_MODEL_CONTROLLER_TOKEN" -DefaultValue ""
-    if ([string]::IsNullOrWhiteSpace($controllerToken)) {
-        throw "Persistent model-controller credential is empty."
-    }
-
+    $controllerLines = [string[]](Get-Content -LiteralPath (Initialize-ControllerToken $BaseEnvFile) -Encoding UTF8)
+    $controllerToken = Get-EnvLineValue $controllerLines "PANDOCR_MODEL_CONTROLLER_TOKEN" ""
+    $runtimeEnv = Join-Path $script:RepoRoot "tmp\windows-one-click.env"
     $lines = [string[]](Get-Content -LiteralPath $BaseEnvFile -Encoding UTF8)
-    $lines = Set-EnvLine -Lines $lines -Key "PANDOCR_GPU_DEVICE_ID" -Value ([string]$Gpu.Index)
-    # Volta/Turing cannot use the default BF16/CUDA12.9 vLLM runtime. Keep
-    # the CUDA12.6 selection for later switches, even if Ovis starts inactive.
-    $computeProperty = $Gpu.PSObject.Properties['ComputeCapability']
-    if ($script:ModelCatalogIds -contains 'ovisocr2' -and $computeProperty -and
-        $null -ne $computeProperty.Value -and [double]$computeProperty.Value -lt 8.0) {
-        $lines = Set-EnvLine -Lines $lines -Key 'OVISOCR3_DOCKERFILE' -Value 'Dockerfile.ovisocr3-transformers'
-        $lines = Set-EnvLine -Lines $lines -Key 'OVISOCR3_IMAGE' -Value 'pandocr-ovisocr3-transformers-cu126:latest'
-        $lines = Set-EnvLine -Lines $lines -Key 'OVISOCR3_BACKEND' -Value 'transformers'
-        $lines = Set-EnvLine -Lines $lines -Key 'OVISOCR3_TRANSFORMERS_DTYPE' -Value 'float16'
-        $lines = Set-EnvLine -Lines $lines -Key 'OVISOCR3_TRANSFORMERS_DEVICE' -Value 'cuda'
-        $lines = Set-EnvLine -Lines $lines -Key 'OVISOCR3_MAX_PIXELS' -Value '1048576'
-        $lines = Set-EnvLine -Lines $lines -Key 'OVISOCR3_RELEASE_CUDA_CACHE' -Value '1'
+    $gitCommit = "$(if (Get-Command git -ErrorAction SilentlyContinue) { Invoke-Quiet 'git' @('-C', $script:RepoRoot, 'rev-parse', '--short', 'HEAD') })".Trim()
+
+    $settings = [ordered]@{
+        PANDOCR_GPU_DEVICE_ID = $Gpu.Index
+        PANDOCR_GIT_COMMIT = $gitCommit
+        PANDOCR_MODEL_CONTROLLER_TOKEN = $controllerToken
+        PANDOCR_ACTIVE_MODEL_ON_START = $script:ActiveModel
+        PANDOCR_MODEL_CATALOG = $script:ModelCatalogIds -join ","
+        PANDOCR_ENABLE_OVISOCR2 = 1
+        PANDOCR_ENABLE_HPD_PARSING = 1
+        PANDOCR_ENABLE_NAVIDC_OCR = 1
+        PANDOCR_ENABLE_UNLIMITED_OCR = [int]($script:DeployModelIds -contains "unlimited-ocr")
+        UNLIMITED_OCR_MODEL_NAME = "baidu/Unlimited-OCR-2"
+        UNLIMITED_OCR_MODEL_REVISION = "9cf077c4b206e0e2a31879df937b0b0bcba3661c"
+        UNLIMITED_OCR_BACKEND = $script:UnlimitedOcrBackend
     }
-    $lines = Ensure-EnvLine -Lines $lines -Key "PANDOCR_APP_VERSION" -Value "0.2.0"
-    $gitCommit = ""
-    try {
-        $gitCommitOutput = & git -C $script:RepoRoot rev-parse --short HEAD 2>$null
-        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($gitCommitOutput)) {
-            $gitCommit = ([string]$gitCommitOutput).Trim()
+    # Volta/Turing cannot use the default BF16/CUDA12.9 vLLM runtime. Keep the
+    # choice for later switches, even if these models are not prepared now.
+    if ($null -ne $Gpu.ComputeCapability -and [double]$Gpu.ComputeCapability -lt 8.0) {
+        $settings += [ordered]@{
+            OVISOCR3_DOCKERFILE = "Dockerfile.ovisocr3-transformers"
+            OVISOCR3_IMAGE = "pandocr-ovisocr3-transformers-cu126:latest"
+            OVISOCR3_BACKEND = "transformers"
+            OVISOCR3_TRANSFORMERS_DTYPE = "float16"
+            OVISOCR3_TRANSFORMERS_DEVICE = "cuda"
+            OVISOCR3_MAX_PIXELS = 1048576
+            OVISOCR3_RELEASE_CUDA_CACHE = 1
+            NAVIDC_OCR_BACKEND = "transformers"
+            NAVIDC_OCR_DTYPE = "float16"
         }
     }
-    catch {
-        $gitCommit = ""
-    }
-    $lines = Set-EnvLine -Lines $lines -Key "PANDOCR_GIT_COMMIT" -Value $gitCommit
-    $lines = Ensure-EnvLine -Lines $lines -Key "PANDOCR_MODEL_CONTROL" -Value "docker"
-    $lines = Set-EnvLine -Lines $lines -Key "PANDOCR_MODEL_CONTROLLER_TOKEN" -Value $controllerToken
-    $lines = Set-EnvLine -Lines $lines -Key "PANDOCR_ACTIVE_MODEL_ON_START" -Value $script:ActiveModel
-    $script:RuntimeModelCatalogIds = @($script:ModelCatalogIds)
-    if ($script:DeployModelIds -contains "unlimited-ocr") {
-        $script:RuntimeModelCatalogIds = @($script:RuntimeModelCatalogIds + "unlimited-ocr" | Select-Object -Unique)
-    }
-    $lines = Set-EnvLine -Lines $lines -Key "PANDOCR_MODEL_CATALOG" -Value ($script:RuntimeModelCatalogIds -join ",")
-    $lines = Set-EnvLine -Lines $lines -Key "UNLIMITED_OCR_MODEL_NAME" -Value "baidu/Unlimited-OCR-2"
-    $lines = Set-EnvLine -Lines $lines -Key "UNLIMITED_OCR_MODEL_REVISION" -Value "9cf077c4b206e0e2a31879df937b0b0bcba3661c"
-    $lines = Set-EnvLine -Lines $lines -Key "UNLIMITED_OCR_BACKEND" -Value $script:UnlimitedOcrBackend
-    $lines = Ensure-EnvLine -Lines $lines -Key "UNLIMITED_OCR_PRELOAD" -Value "1"
     if ($script:UnlimitedOcrHardwareProfile) {
-        $profile = $script:UnlimitedOcrHardwareProfile
-        foreach ($entry in @{
-            UNLIMITED_OCR_CONTEXT_LENGTH = $profile.ContextLength
-            UNLIMITED_OCR_MAX_TOKENS = $profile.MaxTokens
-            UNLIMITED_OCR_SGLANG_MAX_TOKENS = $profile.MaxTokens
-            UNLIMITED_OCR_MEM_FRACTION_STATIC = $profile.MemFraction
-            UNLIMITED_OCR_RECOMMENDED_PDF_BATCH_SIZE = $profile.PdfBatchSize
-            UNLIMITED_OCR_SUPPORTED_BACKENDS = $profile.SupportedBackends
-            UNLIMITED_OCR_MINIMUM_FREE_MIB = $profile.FreeMiB
+        $hardware = $script:UnlimitedOcrHardwareProfile
+        $settings += [ordered]@{
+            UNLIMITED_OCR_CONTEXT_LENGTH = $hardware.ContextLength
+            UNLIMITED_OCR_MAX_TOKENS = $hardware.MaxTokens
+            UNLIMITED_OCR_SGLANG_MAX_TOKENS = $hardware.MaxTokens
+            UNLIMITED_OCR_MEM_FRACTION_STATIC = $hardware.MemFraction
+            UNLIMITED_OCR_RECOMMENDED_PDF_BATCH_SIZE = $hardware.PdfBatchSize
+            UNLIMITED_OCR_SUPPORTED_BACKENDS = $hardware.SupportedBackends
+            UNLIMITED_OCR_MINIMUM_FREE_MIB = $hardware.FreeMiB
             PANDOCR_MAX_CONCURRENT_OCR = 1
-        }.GetEnumerator()) {
-            $lines = Set-EnvLine -Lines $lines -Key $entry.Key -Value ([string]$entry.Value)
         }
     }
-    $lines = Set-EnvLine -Lines $lines -Key "PANDOCR_ENABLE_UNLIMITED_OCR" -Value $(if ($script:DeployModelIds -contains "unlimited-ocr") { "1" } else { "0" })
-    $lines = Set-EnvLine -Lines $lines -Key "PANDOCR_ENABLE_OVISOCR2" -Value $(if ($script:RuntimeModelCatalogIds -contains "ovisocr2") { "1" } else { "0" })
-    $lines = Set-EnvLine -Lines $lines -Key "PANDOCR_ENABLE_HPD_PARSING" -Value $(if ($script:RuntimeModelCatalogIds -contains "hpd-parsing") { "1" } else { "0" })
-    $lines = Set-EnvLine -Lines $lines -Key "PANDOCR_ENABLE_NAVIDC_OCR" -Value $(if ($script:RuntimeModelCatalogIds -contains "navidc-ocr") { "1" } else { "0" })
-    $lines = Ensure-EnvLine -Lines $lines -Key "NAVIDC_OCR_MODEL_NAME" -Value "StarDoc-AI/NaviDC-OCR"
-    $lines = Ensure-EnvLine -Lines $lines -Key "NAVIDC_OCR_MODEL_REVISION" -Value "c7179051a52a0a54a549388de89c6aa715cfd0af"
-    $lines = Ensure-EnvLine -Lines $lines -Key "NAVIDC_OCR_SOURCE_REVISION" -Value "737e185c7b74288091cd4395ea80c14b1f71422b"
-    $lines = Ensure-EnvLine -Lines $lines -Key "PANDOCR_MODEL_SWITCH_TIMEOUT" -Value "1200"
-    $lines = Ensure-EnvLine -Lines $lines -Key "PANDOCR_MAX_UPLOAD_MB" -Value "512"
-    $lines = Ensure-EnvLine -Lines $lines -Key "PANDOCR_MAX_CONCURRENT_OCR" -Value "1"
-    $lines = Ensure-EnvLine -Lines $lines -Key "PANDOCR_ENFORCE_ORIGIN_CHECK" -Value "1"
-    $lines = Ensure-EnvLine -Lines $lines -Key "PANDOCR_API_TOKEN" -Value ""
-    $lines = Ensure-EnvLine -Lines $lines -Key "PANDOCR_ENABLE_API_DOCS" -Value "0"
-    $script:ActiveModel = Get-EnvLineValue -Lines $lines -Key "PANDOCR_ACTIVE_MODEL_ON_START" -DefaultValue $script:ActiveModel
-    $script:EnableUnlimitedOcr = $script:DeployModelIds -contains "unlimited-ocr"
-    $script:EnableOvisOcr2 = $script:DeployModelIds -contains "ovisocr2"
-    if ($script:EnableOvisOcr2) { $script:OvisApiPort = Resolve-OvisApiPort -Lines $lines }
-    $script:EnableHpdParsing = $script:DeployModelIds -contains "hpd-parsing"
-    $script:EnableNavidcOcr = $script:DeployModelIds -contains "navidc-ocr"
-    $script:UnlimitedOcrBackend = (Get-EnvLineValue -Lines $lines -Key "UNLIMITED_OCR_BACKEND" -DefaultValue "transformers").Trim().ToLowerInvariant()
+    foreach ($entry in $settings.GetEnumerator()) { $lines = Set-EnvLine $lines $entry.Key ([string]$entry.Value) }
+    # Everything else has its default in docker-compose.yml.
+    $lines = Ensure-EnvLine $lines "PANDOCR_MODEL_CONTROL" "docker"
     [System.IO.File]::WriteAllLines($runtimeEnv, $lines, [System.Text.UTF8Encoding]::new($false))
-    return (Resolve-Path -LiteralPath $runtimeEnv).Path
+    return $runtimeEnv
 }
 
 function Set-UnlimitedOcrRuntimeSetting {
-    if (-not $script:EnableUnlimitedOcr) {
-        return
+    # The WebUI's own choice of the backend would win over the environment file.
+    if ($script:DeployModelIds -notcontains "unlimited-ocr") { return }
+    $path = Join-Path $script:RepoRoot "data\runtime-settings.json"
+    $settings = [pscustomobject]@{}
+    if (Test-Path -LiteralPath $path) {
+        try { $settings = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json }
+        catch { Write-Warn "Could not read existing runtime settings. Rewriting $path." }
+        if ($settings -isnot [pscustomobject]) { $settings = [pscustomobject]@{} }
     }
-
-    $dataDir = Join-Path $script:RepoRoot "data"
-    New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
-    $settingsPath = Join-Path $dataDir "runtime-settings.json"
-    $settings = @{}
-
-    if (Test-Path $settingsPath) {
-        try {
-            $raw = Get-Content -Path $settingsPath -Raw -Encoding UTF8
-            if (-not [string]::IsNullOrWhiteSpace($raw)) {
-                $parsed = $raw | ConvertFrom-Json
-                foreach ($property in $parsed.PSObject.Properties) {
-                    $settings[$property.Name] = $property.Value
-                }
-            }
-        }
-        catch {
-            Write-Warn "Could not read existing runtime settings. Rewriting $settingsPath."
-        }
-    }
-
-    $settings["unlimitedOcrBackend"] = $script:UnlimitedOcrBackend
-    $settings | ConvertTo-Json -Depth 6 | Set-Content -Path $settingsPath -Encoding UTF8
+    $settings | Add-Member -NotePropertyName unlimitedOcrBackend -NotePropertyValue $script:UnlimitedOcrBackend -Force
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path) | Out-Null
+    [System.IO.File]::WriteAllText($path, ($settings | ConvertTo-Json -Depth 6), [System.Text.UTF8Encoding]::new($false))
     Write-Ok "Persisted Unlimited-OCR-2 backend: $script:UnlimitedOcrBackend"
-}
-
-function Get-ComposeArgs {
-    param(
-        [string[]]$Arguments,
-        [switch]$IncludeOptionalProfiles
-    )
-    $args = @("compose", "--env-file", $script:RuntimeEnv)
-    if ($script:DeployModelIds -contains "paddleocr-vl-1.8" -or $IncludeOptionalProfiles) {
-        $args += @("--profile", "paddleocr-vl")
-    }
-    if ($script:DeployModelIds -contains "pp-ocrv6" -or $IncludeOptionalProfiles) {
-        $args += @("--profile", "pp-ocrv6")
-    }
-    if ($script:EnableUnlimitedOcr -or $IncludeOptionalProfiles) {
-        $args += @("--profile", "unlimited-ocr")
-    }
-    if ($script:EnableOvisOcr2 -or $IncludeOptionalProfiles) {
-        $args += @("--profile", "ovisocr2")
-    }
-    if ($script:EnableHpdParsing -or $IncludeOptionalProfiles) {
-        $args += @("--profile", "hpd-parsing")
-    }
-    if ($script:EnableNavidcOcr -or $IncludeOptionalProfiles) {
-        $args += @("--profile", "navidc-ocr")
-    }
-    return $args + $Arguments
-}
-
-function Test-HttpOk {
-    param([string]$Url)
-
-    try {
-        $response = Invoke-WebRequest -Uri $Url -UseBasicParsing -TimeoutSec 5
-        return ($response.StatusCode -ge 200 -and $response.StatusCode -lt 300)
-    }
-    catch {
-        return $false
-    }
-}
-
-function Get-ModelRuntimePayload {
-    try {
-        return Invoke-RestMethod -Uri "http://localhost:8000/api/model-runtime" -UseBasicParsing -TimeoutSec 5
-    }
-    catch {
-        return $null
-    }
-}
-
-function Get-RuntimeModelStatus {
-    param([object]$Runtime, [string]$ModelId)
-
-    if (-not $Runtime -or -not $Runtime.models) {
-        return $null
-    }
-
-    $property = $Runtime.models.PSObject.Properties[$ModelId]
-    if (-not $property) {
-        return $null
-    }
-
-    return $property.Value
 }
 
 function Get-ContainerStatus {
     param([string]$Name)
-
-    $format = "{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}"
-    try {
-        $output = & docker inspect --format $format $Name 2>$null
-        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($output)) {
-            return "missing|none"
-        }
-    }
-    catch {
-        return "missing|none"
-    }
-
-    return $output.Trim()
-}
-
-function Test-ContainerStatusRunning {
-    param([string]$Status)
-
-    return $Status -match "^running\|"
-}
-
-function Get-RunningLogicalModels {
-    param(
-        [string]$VlmStatus,
-        [string]$VlApiStatus,
-        [string]$PpOcrStatus,
-        [string]$UnlimitedSglangStatus,
-        [string]$UnlimitedApiStatus,
-        [string]$OvisStatus,
-        [string]$HpdServerStatus,
-        [string]$HpdApiStatus,
-        [string]$NavidcStatus
-    )
-
-    $running = New-Object System.Collections.Generic.List[string]
-    if ((Test-ContainerStatusRunning $VlmStatus) -or (Test-ContainerStatusRunning $VlApiStatus)) {
-        $running.Add("paddleocr-vl-1.8")
-    }
-    if (Test-ContainerStatusRunning $PpOcrStatus) {
-        $running.Add("pp-ocrv6")
-    }
-    if ((Test-ContainerStatusRunning $UnlimitedSglangStatus) -or (Test-ContainerStatusRunning $UnlimitedApiStatus)) {
-        $running.Add("unlimited-ocr")
-    }
-    if (Test-ContainerStatusRunning $OvisStatus) {
-        $running.Add("ovisocr2")
-    }
-    if ((Test-ContainerStatusRunning $HpdServerStatus) -or (Test-ContainerStatusRunning $HpdApiStatus)) {
-        $running.Add("hpd-parsing")
-    }
-    if (Test-ContainerStatusRunning $NavidcStatus) {
-        $running.Add("navidc-ocr")
-    }
-    return [string[]]$running.ToArray()
+    $status = Invoke-Quiet "docker" @("inspect", "--type", "container", "--format", "{{.State.Status}}", $Name)
+    return $(if ($status) { "$status".Trim() } else { "missing" })
 }
 
 function Show-Diagnostics {
-    if ($script:DiagnosticsShown -or [string]::IsNullOrWhiteSpace($script:RuntimeEnv)) {
-        return
-    }
-
+    if ($script:DiagnosticsShown -or -not $script:RuntimeEnv) { return }
     $script:DiagnosticsShown = $true
+    $ErrorActionPreference = "Continue"
     Write-Section "Service status"
-    $statusArgs = Get-ComposeArgs @("ps", "-a")
-    & docker @statusArgs
-
-    $services = Get-DeploymentServiceList
-
-    foreach ($service in $services) {
+    & docker @(Get-ComposeCommand @("*") @("ps", "-a"))
+    foreach ($service in (Get-DeploymentServiceList)) {
         Write-Section "Recent logs: $service"
-        $logArgs = Get-ComposeArgs @("logs", "--tail=160", $service)
-        & docker @logArgs
+        & docker @(Get-ComposeCommand @("*") @("logs", "--tail=160", $service))
     }
 }
 
 function Wait-ForServices {
     param([int]$Timeout)
-
-    Write-Section "Waiting for WebUI runtime and active model ($script:ActiveModel)"
+    Write-Section "Waiting for the WebUI and $($script:ModelNames[$script:ActiveModel])"
     $deadline = (Get-Date).AddSeconds($Timeout)
     $lastLine = ""
-
     while ((Get-Date) -lt $deadline) {
-        $vlm = Get-ContainerStatus "paddleocr-vlm-server"
-        $api = Get-ContainerStatus "paddleocr-vl-api"
-        $ocr = Get-ContainerStatus "paddleocr-ocr-api"
-        $uow = Get-ContainerStatus "unlimited-ocr-sglang"
-        $uowApi = Get-ContainerStatus "unlimited-ocr-api"
-        $ovis = Get-ContainerStatus "ovisocr2-api"
-        $hpdServer = Get-ContainerStatus "hpd-parsing-server"
-        $hpdApi = Get-ContainerStatus "hpd-parsing-api"
-        $navidc = Get-ContainerStatus "navidc-ocr-api"
-        $web = Get-ContainerStatus "pandocr-web"
-        $apiOk = Test-HttpOk "http://localhost:8081/health"
-        $ocrOk = Test-HttpOk "http://localhost:8082/health"
-        $uowOk = if ($script:EnableUnlimitedOcr) { Test-HttpOk "http://localhost:8083/health" } else { $false }
-        $ovisOk = if ($script:EnableOvisOcr2) { Test-HttpOk "http://localhost:$($script:OvisApiPort)/health" } else { $false }
-        $hpdOk = if ($script:EnableHpdParsing) { Test-HttpOk "http://localhost:8085/health" } else { $false }
-        $navidcOk = if ($script:EnableNavidcOcr) { Test-HttpOk "http://localhost:8086/health" } else { $false }
-        $webOk = Test-HttpOk "http://localhost:8000/"
-        $runtime = if ($webOk) { Get-ModelRuntimePayload } else { $null }
-        $activeRuntimeStatus = Get-RuntimeModelStatus -Runtime $runtime -ModelId $script:ActiveModel
-        $runtimeReady = [bool]($activeRuntimeStatus -and $activeRuntimeStatus.ready)
-        $runtimeState = if ($activeRuntimeStatus) { [string]$activeRuntimeStatus.state } else { "unavailable" }
-        $operationState = if ($runtime -and $runtime.operation) { [string]$runtime.operation.state } else { "unavailable" }
-        $operationTarget = if ($runtime -and $runtime.operation) { [string]$runtime.operation.targetModelId } else { "" }
-        $runningLogicalModels = @(Get-RunningLogicalModels `
-            -VlmStatus $vlm `
-            -VlApiStatus $api `
-            -PpOcrStatus $ocr `
-            -UnlimitedSglangStatus $uow `
-            -UnlimitedApiStatus $uowApi `
-            -OvisStatus $ovis `
-            -HpdServerStatus $hpdServer `
-            -HpdApiStatus $hpdApi `
-            -NavidcStatus $navidc)
-
-        $activeStatuses = @()
-        if ($script:ActiveModel -eq "pp-ocrv6") {
-            $activeStatuses = @($ocr, $web)
+        $reply = Invoke-WebApi "/api/model-runtime"
+        if ($reply.Status -in @(401, 403)) {
+            throw "The WebUI refused the API token (HTTP $($reply.Status)). PANDOCR_API_TOKEN in this window or in $script:RuntimeEnv differs from the one in use."
         }
-        elseif ($script:ActiveModel -eq "unlimited-ocr") {
-            $activeStatuses = if ($script:UnlimitedOcrBackend -eq "sglang") { @($uow, $uowApi, $web) } else { @($uowApi, $web) }
-        }
-        elseif ($script:ActiveModel -eq "ovisocr2") {
-            $activeStatuses = @($ovis, $web)
-        }
-        elseif ($script:ActiveModel -eq "hpd-parsing") {
-            $activeStatuses = @($hpdServer, $hpdApi, $web)
-        }
-        elseif ($script:ActiveModel -eq "navidc-ocr") {
-            $activeStatuses = @($navidc, $web)
-        }
-        else {
-            $activeStatuses = @($vlm, $api, $web)
-        }
-
-        if ($runtime -and -not $runtime.controlAvailable) {
-            Show-Diagnostics
-            throw "WebUI is running, but Docker model runtime control is not available."
-        }
-
-        if ($runningLogicalModels.Count -gt 1) {
-            Show-Diagnostics
-            throw "Single-model invariant violated. Running logical models: $($runningLogicalModels -join ', ')."
-        }
-
-        if ($runtimeReady -and $webOk) {
-            if ($runningLogicalModels.Count -ne 1 -or $runningLogicalModels[0] -ne $script:ActiveModel) {
-                Show-Diagnostics
-                $actual = if ($runningLogicalModels.Count -eq 0) { "none" } else { $runningLogicalModels -join ", " }
-                throw "Runtime reported $script:ActiveModel ready, but running logical models were: $actual."
+        $line = "WebUI: HTTP $($reply.Status)"
+        $runtime = $reply.Body
+        if ($runtime) {
+            if (-not $runtime.controlAvailable) { throw "WebUI is running, but Docker model runtime control is not available." }
+            if ($runtime.exclusivityViolation) { throw "Single-model invariant violated. Running models: $($runtime.runningModelIds -join ', ')." }
+            # The model answers a few seconds before the controller lets documents through.
+            if (@($runtime.readyModelIds) -contains $script:ActiveModel -and $runtime.operation.state -ne "switching") {
+                Write-Ok "$($script:ModelNames[$script:ActiveModel]) is ready."
+                return
             }
-            Write-Ok "WebUI runtime reports only $script:ActiveModel is running and ready."
-            return
-        }
-
-        if ($operationState -eq "error" -and ($operationTarget -eq "" -or $operationTarget -eq $script:ActiveModel)) {
-            Show-Diagnostics
-            $message = if ($runtime.operation.message) { [string]$runtime.operation.message } else { "Model runtime reported an error." }
-            throw $message
-        }
-
-        foreach ($status in $activeStatuses) {
-            if ($status -match "^exited\|") {
-                Show-Diagnostics
-                throw "An active service exited before becoming healthy."
+            $line = "$($runtime.operation.state): $($runtime.operation.message)"
+            if ($runtime.operation.state -eq "error") {
+                throw $(if ($runtime.operation.message) { [string]$runtime.operation.message } else { "Model runtime reported an error." })
             }
         }
-
-        $line = "vlm=$vlm api=$api ocr=$ocr uow=$uow uowApi=$uowApi ovis=$ovis hpdServer=$hpdServer hpdApi=$hpdApi web=$web apiHttp=$apiOk ocrHttp=$ocrOk uowHttp=$uowOk ovisHttp=$ovisOk hpdHttp=$hpdOk webHttp=$webOk runtime=$runtimeState operation=$operationState"
-        if ($line -ne $lastLine) {
-            Write-Host $line
-            $lastLine = $line
+        foreach ($service in $script:SupportServices) {
+            if ((Get-ContainerStatus $service) -in @("exited", "dead", "missing")) { throw "$service stopped before it became ready." }
         }
-
-        Start-Sleep -Seconds 15
+        if ($line -ne $lastLine) { Write-Host $line; $lastLine = $line }
+        Start-Sleep -Seconds 5
     }
-
-    Show-Diagnostics
     throw "Timed out after $Timeout seconds while waiting for WebUI and $script:ActiveModel."
+}
+
+function Test-DockerGpu {
+    # In the image of a selected model, before the present deployment is replaced.
+    # Its adapter service may have no GPU, but its first service always has one.
+    $service = @(Get-ServicesOfModels $script:DeployModelIds[0] $script:UnlimitedOcrBackend)[0]
+    $run = @("run", "--pull", "never", "--rm", "--no-deps", "--entrypoint")
+    Write-Section "Checking Docker GPU access"
+    $visible = Invoke-Quiet "docker" (Get-ComposeCommand @("*") ($run + @("nvidia-smi", $service, "--query-gpu=uuid", "--format=csv,noheader")))
+    if (-not $visible) { throw "Docker cannot use the GPU. Enable the WSL 2 backend in Docker Desktop, and update the NVIDIA driver." }
+    # WSL shows all GPUs to a container. The controller then selects ours by number.
+    if (@($visible | ForEach-Object { "$_".Trim() }) -notcontains $script:SelectedGpu.Uuid) {
+        throw "Docker offers another GPU ($($visible -join ', ')) than the selected one ($($script:SelectedGpu.Uuid)). Choose it with -GpuId."
+    }
+    Write-Ok "GPU $($script:SelectedGpu.Index) is available in Docker."
+    if ($script:DeployModelIds -contains "unlimited-ocr") {
+        $probe = "import torch; assert torch.cuda.is_available(), 'CUDA GPU is unavailable in Docker'; assert torch.cuda.is_bf16_supported(), 'The selected GPU lacks native BF16'; x=torch.ones((16,16),device='cuda',dtype=torch.bfloat16); y=x@x; torch.cuda.synchronize(); print('CUDA BF16 probe passed:',torch.cuda.get_device_name(0),float(y[0,0]))"
+        Invoke-Checked "docker" (Get-ComposeCommand @("*") ($run + @("python", "unlimited-ocr-api", "-c", $probe))) "Checking CUDA BF16"
+    }
 }
 
 try {
     Write-Section "PaddleOCR Local Windows one-click deployment"
     Write-Host "Repository: $script:RepoRoot"
 
-    Get-RequiredCommand -Name "docker" -InstallHint "Please install Docker Desktop and start it."
-    Get-RequiredCommand -Name "nvidia-smi" -InstallHint "Please install/update the NVIDIA driver. AMD/Intel/CPU-only PCs should use the existing PP-OCRv6 CPU entry; this CUDA model cannot be automatically deployed there."
+    if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { throw "docker was not found. Please install Docker Desktop and start it." }
+    if (-not (Get-Command nvidia-smi -ErrorAction SilentlyContinue)) {
+        throw "nvidia-smi was not found. Please install/update the NVIDIA driver. AMD/Intel/CPU-only PCs should use the existing PP-OCRv6 CPU entry; this CUDA model cannot be automatically deployed there."
+    }
+    if ($Model -and $Models) {
+        throw "Use either -Model for the simple single-model flow or -Models for the advanced multi-model flow, not both."
+    }
 
     . (Join-Path $PSScriptRoot "docker-desktop-runtime.ps1")
     Write-Section "Checking Docker Desktop"
     Ensure-DockerDesktopReady -DryRun:$DryRun
-    Invoke-Checked -File "docker" -Arguments @("compose", "version") -Description "Checking Docker Compose"
+    Assert-ComposeVersion
 
-    if (-not [string]::IsNullOrWhiteSpace($script:RequestedModel) -and -not [string]::IsNullOrWhiteSpace($script:RequestedModels)) {
-        throw "Use either -Model for the simple single-model flow or -Models for the advanced multi-model flow, not both."
-    }
+    $interactive = -not $Model -and -not $Models
+    $selection = if ($interactive) { Read-FriendlyDeploymentSelection }
+        elseif ($Model) { Resolve-DeploymentSelection (Resolve-ModelId $Model) $script:RequestedBackend }
+        else { Resolve-DeploymentSelection $Models $script:RequestedBackend }
+    $script:DeployModelIds = $selection.ModelIds
+    $script:ActiveModel = if ($script:RequestedActiveModel) { Resolve-ModelId $script:RequestedActiveModel } else { $script:DeployModelIds[0] }
+    if ($script:DeployModelIds -notcontains $script:ActiveModel) { throw "Active model '$script:ActiveModel' is not included in the deployment selection." }
+    Write-Ok "Selected models to deploy now: $((@($script:DeployModelIds | ForEach-Object { $script:ModelNames[$_] })) -join ', ')"
 
-    $interactiveSelection = [string]::IsNullOrWhiteSpace($script:RequestedModel) -and [string]::IsNullOrWhiteSpace($script:RequestedModels)
-    if ($interactiveSelection) {
-        $selection = Read-FriendlyDeploymentSelection
-    }
-    elseif (-not [string]::IsNullOrWhiteSpace($script:RequestedModel)) {
-        $selection = Resolve-SingleDeploymentSelection -RequestedModel $script:RequestedModel -RequestedBackend $script:RequestedUnlimitedOcrBackend
-    }
-    else {
-        $selection = Resolve-DeploymentSelection -RequestedModels $script:RequestedModels -RequestedBackend $script:RequestedUnlimitedOcrBackend
-    }
-
-    $script:DeployModelIds = @($selection.ModelIds)
-    $script:ActiveModel = Resolve-ActiveModel -RequestedActiveModel $script:RequestedActiveModel -SelectedModels $script:DeployModelIds
-    $script:EnableUnlimitedOcr = $script:DeployModelIds -contains "unlimited-ocr"
-    $script:EnableOvisOcr2 = $script:DeployModelIds -contains "ovisocr2"
-    $script:EnableHpdParsing = $script:DeployModelIds -contains "hpd-parsing"
-    $script:UnlimitedOcrBackend = Normalize-UnlimitedOcrBackend $selection.UnlimitedOcrBackend
-    $script:UnlimitedOcrBackendExplicit = [bool]$selection.UnlimitedOcrBackendExplicit
-    Write-Ok "Selected models to deploy now: $($script:DeployModelIds -join ', ')"
-
-    $gpus = Get-GpuList
-    if ($AutoUnlimitedOcrHardware -and $GpuId -lt 0) {
-        $compatible = @($gpus | Where-Object { $null -ne $_.ComputeCapability -and $_.ComputeCapability -ge 8.0 -and $_.TotalMiB -ge 11264 })
-        if ($compatible.Count -gt 0) { $gpus = $compatible }
-    }
-    $gpu = Select-Gpu -Gpus $gpus -RequestedGpuId $GpuId
+    $gpu = Select-Gpu (Get-GpuList) $GpuId $script:DeployModelIds
     $script:SelectedGpu = $gpu
     Write-Ok ("Selected GPU {0}: {1}" -f $gpu.Index, $gpu.Name)
-    if ($interactiveSelection -and $script:EnableUnlimitedOcr -and -not $script:UnlimitedOcrBackendExplicit) {
-        Read-UnlimitedOcrBackendSelection -Gpu $gpu
-    }
-    if ($AutoUnlimitedOcrHardware -and $script:EnableUnlimitedOcr) {
-        $driverVersion = & nvidia-smi -i $gpu.Index --query-gpu=driver_version --format=csv,noheader,nounits
-        if ($LASTEXITCODE -ne 0) { throw "Could not read the NVIDIA driver version." }
-        $requestedBackend = if ($script:UnlimitedOcrBackendExplicit) { $script:UnlimitedOcrBackend } else { 'auto' }
-        $script:UnlimitedOcrHardwareProfile = Get-UnlimitedOcrHardwareProfile $gpu $requestedBackend ([string]$driverVersion)
-        $script:UnlimitedOcrBackend = $script:UnlimitedOcrHardwareProfile.Backend
-        $script:UnlimitedOcrBackendExplicit = $true
-        $dockerResources = & docker info --format '{{.OSType}}|{{.MemTotal}}'
-        $resourceParts = "$dockerResources" -split '\|', 2
-        if ($LASTEXITCODE -ne 0 -or $resourceParts[0] -ne 'linux') { throw "Unlimited-OCR-2 requires Docker Linux containers. Switch Docker Desktop to Linux containers." }
-        if ([long]$resourceParts[1] -lt 8GB) { throw "Docker/WSL has less than 8GB RAM. Increase its memory allocation before deploying Unlimited-OCR-2; 12GB or more is recommended." }
-        Write-Ok "Automatic hardware profile: $script:UnlimitedOcrBackend, context=$($script:UnlimitedOcrHardwareProfile.ContextLength), output=$($script:UnlimitedOcrHardwareProfile.MaxTokens), PDF batch=$($script:UnlimitedOcrHardwareProfile.PdfBatchSize)."
-    }
-    Apply-GpuSpecificBackendDefaults -Gpu $gpu
-    if ($script:EnableUnlimitedOcr) {
-        Write-Ok "Unlimited-OCR-2 backend: $script:UnlimitedOcrBackend"
+    $driverCuda = Get-DriverCudaVersion
+    if ($null -eq $driverCuda) { Write-Warn "Could not read the CUDA version that the NVIDIA driver supports." }
+    Assert-GpuSupportsModels $gpu $script:DeployModelIds $driverCuda
+
+    $requirements = @($script:DeployModelIds | ForEach-Object { Get-ModelRequirement $_ $gpu })
+    if ($script:DeployModelIds -contains "unlimited-ocr") {
+        $backend = $selection.Backend
+        if ($interactive -and -not $backend) { $backend = Read-UnlimitedOcrBackendSelection $gpu }
+        $hardware = Get-UnlimitedOcrHardwareProfile $gpu $backend $gpu.Driver
+        $script:UnlimitedOcrHardwareProfile = $hardware
+        $script:UnlimitedOcrBackend = $hardware.Backend
+        $requirements += @{ FreeMiB = $hardware.FreeMiB }
+        $osType, $memory = "$(Invoke-Quiet 'docker' @('info', '--format', '{{.OSType}} {{.MemTotal}}'))" -split ' ', 2
+        if ($osType -ne 'linux') { throw "Unlimited-OCR-2 requires Docker Linux containers. Switch Docker Desktop to Linux containers." }
+        if ([long]$memory -lt 8GB) { throw "Docker/WSL has less than 8GB RAM. Increase its memory allocation before deploying Unlimited-OCR-2; 12GB or more is recommended." }
+        Write-Ok "Unlimited-OCR-2: $($hardware.Backend), context=$($hardware.ContextLength), output=$($hardware.MaxTokens), PDF batch=$($hardware.PdfBatchSize)."
     }
 
-    $gpuRequirement = Get-DeploymentGpuRequirement -ModelIds $script:DeployModelIds
-    $selectedModelNames = (@($script:DeployModelIds | ForEach-Object { Get-ModelDisplayName $_ })) -join ", "
-    Write-Ok "Selected model GPU requirement: total >= $($gpuRequirement.TotalMiB) MiB, currently free >= $($gpuRequirement.FreeMiB) MiB."
-    if ($gpu.TotalMiB -lt $gpuRequirement.TotalMiB) {
-        throw "GPU $($gpu.Index) has only $($gpu.TotalMiB) MiB total VRAM. Selected models ($selectedModelNames) require at least $($gpuRequirement.TotalMiB) MiB."
-    }
-    if ($script:EnableUnlimitedOcr -and $script:UnlimitedOcrBackend -eq "sglang") {
-        Test-GpuSupportsSglang -Gpu $gpu
-    }
-    $canReuseManagedGpu = $false
-    if ($ReuseManagedGpu -and $gpu.FreeMiB -lt $gpuRequirement.FreeMiB) {
-        foreach ($containerName in @("unlimited-ocr-api", "unlimited-ocr-sglang", "paddleocr-vlm-server", "paddleocr-ocr-api", "ovisocr2-api", "hpd-parsing-server", "navidc-ocr-api")) {
-            try {
-                $inspection = & docker inspect --format '{{json .State}}|{{json .Config.Labels}}|{{json .Mounts}}' $containerName 2>$null
-                if ($LASTEXITCODE -ne 0) { continue }
-                $parts = "$inspection" -split '\|', 3
-                $state = $parts[0] | ConvertFrom-Json
-                $labels = $parts[1] | ConvertFrom-Json
-                $mounts = $parts[2] | ConvertFrom-Json
-                if (Test-ManagedGpuWorkspace $state $labels $mounts $script:RepoRoot) {
-                    $canReuseManagedGpu = $true
-                    break
-                }
-            }
-            catch { continue }
+    $freeMiB = ($requirements | ForEach-Object { $_.FreeMiB } | Measure-Object -Maximum).Maximum
+    if ($gpu.FreeMiB -lt $freeMiB) {
+        if (-not (Test-ManagedModelRunning)) {
+            throw "GPU $($gpu.Index) has only $($gpu.FreeMiB) MiB free VRAM; the selected models need $freeMiB MiB. Close GPU-heavy apps or choose another GPU with -GpuId."
         }
-    }
-    if ($canReuseManagedGpu) {
-        Write-Warn "An existing model from this project occupies VRAM. The controller will stop it and verify GPU release before starting the selected model."
-    }
-    elseif ($gpu.FreeMiB -lt $gpuRequirement.FreeMiB) {
-        throw "GPU $($gpu.Index) has only $($gpu.FreeMiB) MiB free VRAM. Selected models ($selectedModelNames) require at least $($gpuRequirement.FreeMiB) MiB currently free. Close GPU-heavy apps or choose another GPU with -GpuId."
+        Write-Warn "A model of this project occupies VRAM. It is stopped, and the release of its GPU memory verified, before the selected model starts."
     }
 
     $baseEnv = Resolve-BaseEnvFile -Gpu $gpu -RequestedEnvFile $EnvFile
     $script:RuntimeEnv = New-RuntimeEnvFile -BaseEnvFile $baseEnv -Gpu $gpu
+    $script:EnvFiles = @($script:RuntimeEnv)
     Write-Ok "Base env: $baseEnv"
     Write-Ok "Runtime env: $script:RuntimeEnv"
-
-    Invoke-Checked -File "docker" -Arguments (Get-ComposeArgs @("config", "--quiet")) -Description "Validating Docker Compose config"
+    Assert-PortsAvailable (@("pandocr-web") + $script:DeployModelIds)
+    Invoke-Checked "docker" (Get-ComposeCommand @("*") @("config", "--quiet")) "Validating Docker Compose config"
 
     if ($DryRun) {
         Write-Section "Dry run complete"
         Write-Host "Selected GPU: $($gpu.Index) - $($gpu.Name)"
         Write-Host "Selected deployment models: $($script:DeployModelIds -join ', ')"
-        Write-Host "WebUI model catalog: $($script:RuntimeModelCatalogIds -join ', ')"
+        Write-Host "WebUI model catalog: $($script:ModelCatalogIds -join ', ')"
         Write-Host "Active model on startup: $script:ActiveModel"
         Write-Host "Services to create: $((Get-DeploymentServiceList) -join ', ')"
-        Write-Host "Base env: $baseEnv"
-        Write-Host "Runtime env: $script:RuntimeEnv"
+        Write-Host "WebUI address: $(Get-WebUrl)"
         Write-Host "No images were pulled, built, or started."
         exit 0
     }
-
-    if ($interactiveSelection -and -not (Confirm-DeploymentPlan)) {
+    if ($interactive -and -not (Confirm-DeploymentPlan)) {
         Write-Section "Deployment cancelled"
         Write-Host "No images or containers were changed."
         exit 0
     }
 
+    $services = Get-DeploymentServiceList
+    Update-Images $services -SkipPull:$SkipPull -SkipBuild:$SkipBuild
+
+    # From here on the present deployment is replaced. Everything that can fail
+    # because of the computer has been checked.
+    Test-DockerGpu
     Set-UnlimitedOcrRuntimeSetting
-
-    if (-not $SkipPull) {
-        $pullServices = @()
-        if ($script:DeployModelIds -contains "paddleocr-vl-1.8") {
-            $pullServices += @("paddleocr-vlm-server", "paddleocr-vl-api")
-        }
-        if ($script:EnableHpdParsing) {
-            $pullServices += "hpd-parsing-server"
-        }
-        if ($pullServices.Count -gt 0) {
-            Invoke-Checked -File "docker" -Arguments (Get-ComposeArgs (@("pull") + $pullServices)) -Description "Pulling official model images"
-        }
-        else {
-            Write-Warn "No official PaddleOCR-VL images selected for pull."
-        }
-    }
-    else {
-        Write-Warn "Skipping image pull."
-    }
-
-    if (-not $SkipBuild) {
-        $buildServices = @("pandocr-web", "pandocr-office-converter")
-        if ($script:DeployModelIds -contains "pp-ocrv6") {
-            $buildServices += "paddleocr-ocr-api"
-        }
-        $buildServices += Get-UnlimitedOcrServices
-        if ($script:EnableOvisOcr2) {
-            $buildServices += "ovisocr2-api"
-        }
-        if ($script:EnableHpdParsing) {
-            $buildServices += "hpd-parsing-api"
-        }
-        if ($script:EnableNavidcOcr) {
-            $buildServices += "navidc-ocr-api"
-        }
-        Invoke-Checked -File "docker" -Arguments (Get-ComposeArgs (@("build") + $buildServices)) -Description "Building local images"
-    }
-    else {
-        Write-Warn "Skipping pandocr-web build."
-    }
-
-    if (-not $SkipClean) {
-        Invoke-Checked -File "docker" -Arguments (Get-ComposeArgs -Arguments @("down", "--remove-orphans") -IncludeOptionalProfiles) -Description "Clearing old containers"
-    }
-    else {
-        Write-Warn "Skipping old-container cleanup."
-    }
-
-    $gpuCheckService = Get-GpuCheckService
-    $gpuCheckCommand = if ($AutoUnlimitedOcrHardware -and $script:EnableUnlimitedOcr) {
-        $cudaProbe = "import torch; assert torch.cuda.is_available(), 'CUDA GPU is unavailable in Docker'; assert torch.cuda.is_bf16_supported(), 'The selected GPU lacks native BF16'; x=torch.ones((16,16),device='cuda',dtype=torch.bfloat16); y=x@x; torch.cuda.synchronize(); print('CUDA BF16 probe passed:',torch.cuda.get_device_name(0),float(y[0,0]))"
-        @("run", "--pull", "never", "--rm", "--no-deps", "--entrypoint", "python", $gpuCheckService, "-c", $cudaProbe)
-    }
-    elseif ($gpuCheckService -eq "hpd-parsing-server") {
-        @("run", "--pull", "never", "--rm", "--no-deps", "--entrypoint", "nvidia-smi", $gpuCheckService)
-    }
-    else {
-        @("run", "--pull", "never", "--rm", "--no-deps", $gpuCheckService, "nvidia-smi")
-    }
-    Invoke-Checked -File "docker" -Arguments (Get-ComposeArgs $gpuCheckCommand) -Description "Checking Docker GPU access"
-    $createArguments = @("up", "-d", "--no-start", "--force-recreate")
+    Remove-StaleContainers
+    if ($SkipClean) { Write-Warn "Skipping old-container cleanup." }
+    else { Invoke-Checked "docker" (Get-ComposeCommand @("*") @("down", "--remove-orphans")) "Clearing old containers" }
     # Images were built/pulled above (or explicitly supplied with -SkipBuild).
-    # Override pull_policy: build so probes/container creation do not rebuild them.
-    $createArguments += "--no-build"
-    $createArguments += @("--pull", "never")
-    $createArguments += Get-DeploymentServiceList
-    Invoke-Checked -File "docker" -Arguments (Get-ComposeArgs $createArguments) -Description "Creating selected PaddleOCR Local containers"
-    Invoke-Checked -File "docker" -Arguments (Get-ComposeArgs @("start", "pandocr-controller", "pandocr-office-converter", "pandocr-web")) -Description "Starting WebUI and isolated support services"
-
+    # Override pull_policy: build so that container creation does not rebuild them.
+    Invoke-Checked "docker" (Get-ComposeCommand @("*") (@("up", "-d", "--no-start", "--force-recreate", "--no-build", "--pull", "never") + $services)) "Creating selected PaddleOCR Local containers"
+    Invoke-Checked "docker" (Get-ComposeCommand @("*") (@("start") + $script:SupportServices)) "Starting WebUI and isolated support services"
     Wait-ForServices -Timeout $TimeoutSeconds
 
     Write-Section "Deployment complete"
-    Write-Host "WebUI: http://localhost:8000"
-    if ($script:DeployModelIds -contains "paddleocr-vl-1.8") {
-        Write-Host "VL API health: http://localhost:8081/health"
-    }
-    if ($script:DeployModelIds -contains "pp-ocrv6") {
-        Write-Host "OCR API health: http://localhost:8082/health"
-    }
-    if ($script:EnableUnlimitedOcr) {
-        Write-Host "Unlimited-OCR-2 API health: http://localhost:8083/health"
-    }
-    if ($script:EnableOvisOcr2) {
-        Write-Host "OvisOCR3 API health: http://localhost:$($script:OvisApiPort)/health"
-    }
-    if ($script:EnableHpdParsing) {
-        Write-Host "HPD-Parsing API health: http://localhost:8085/health"
-    }
-    if ($script:EnableNavidcOcr) {
-        Write-Host "NaviDC-OCR API health: http://localhost:8086/health"
-    }
+    Write-Host "WebUI: $(Get-WebUrl)"
+    foreach ($id in $script:DeployModelIds) { Write-Host "$($script:ModelNames[$id]) API health: http://localhost:$(Get-ServicePort $id)/health" }
     Write-Host "Active model on startup: $script:ActiveModel. When you select another model, the controller fully stops the current model and releases its GPU memory before starting the selected model."
-    Write-Host "Useful logs: docker compose --env-file `"$script:RuntimeEnv`" --profile `"*`" logs -f"
-
-    if (-not $NoOpen) {
-        Start-Process "http://localhost:8000"
-    }
-
+    Write-Host "Useful logs: scripts\compose.bat logs -f"
+    if (-not $NoOpen) { Start-Process (Get-WebUrl) }
     exit 0
 }
 catch {

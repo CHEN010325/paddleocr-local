@@ -1,0 +1,64 @@
+# New advisories appear without any change here, so this runs on its own schedule
+# and does not turn the result of the tests red.
+name: Dependency audit
+
+permissions:
+  contents: read
+
+on:
+  schedule:
+    - cron: "23 3 * * 1"
+  push:
+    branches: [main]
+    paths: &paths
+      - "requirements*"
+      - "package*.json"
+      - "scripts/audit-*"
+      - ".github/workflows/audit.yml"
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+  workflow_call:
+
+concurrency:
+  group: audit-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  npm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - run: npm ci --ignore-scripts
+      - run: npm run audit:dependencies
+      - run: npm audit signatures
+
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [web, office, hpd-adapter, cpu, dev, mac-paddle, mac-mlx, mac-ovis, mac-hpd, mac-unlimited]
+        target: ["3.12"]
+        include:
+          - { profile: mac-paddle, target: "3.13" }
+          - { profile: mac-mlx, target: "3.13" }
+          - { profile: mac-ovis, target: "3.13" }
+          - { profile: mac-hpd, target: "3.13" }
+          - { profile: mac-unlimited, target: "3.13" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install pip-audit==2.10.1 uv==0.14.0
+      - run: bash scripts/audit-dependencies.sh "${{ matrix.profile }}" "${{ matrix.target }}"

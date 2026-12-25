@@ -36,7 +36,7 @@ def test_auto_document_api_invokes_relevant_tools_and_keeps_captions_out_of_sour
     from fastapi.testclient import TestClient
     from unittest.mock import patch,AsyncMock
     import ovisocr2_adapter as adapter
-    from exporters import _task_page_text
+    from exporters import _task_lines
     buffer=io.BytesIO();Image.new('RGB',(200,200),'white').save(buffer,format='PNG')
     outputs=[
         '[{"bbox":[0,0,999,200],"category":"text","content":"INVOICE ALPHA Total: 35.00"}, {"bbox":[0,210,999,999],"category":"image","content":"<caption>A generated description</caption>"}]',
@@ -51,14 +51,14 @@ def test_auto_document_api_invokes_relevant_tools_and_keeps_captions_out_of_sour
     assert page['documentExtras']['keyValues']['total']=='35.00'
     assert page['searchableText'] is True
     assert 'ACTUAL LABEL' in result['markdown'] and '35.00' in page['markdown']['text']
-    text=' '.join(_task_page_text({'ocrResults':[page]},1)[0])
+    text=' '.join(line.text for line in _task_lines({'ocrResults':[page]},1)[0])
     assert 'ACTUAL LABEL' in text and 'generated description' not in text
 
 
 def test_photograph_without_source_words_is_not_exported_as_caption_search_text():
-    from exporters import _task_page_text
+    from exporters import _task_lines
     task={'markdown':'A generated caption','ocrResults':[{'sourceTextBlocks':[],'markdown':{'text':'A generated caption'}}]}
-    assert _task_page_text(task,1)==[[]]
+    assert _task_lines(task,1)==[[]]
 
 
 def test_optional_gpu_failure_keeps_body_and_reports_warning():
@@ -87,7 +87,7 @@ def test_full_document_enhancement_preserves_readable_refinements():
     from unittest.mock import patch,AsyncMock
     import ovisocr2_adapter as adapter
     cached=[{'rawOutput':'[]','documentExtras':{'keyValues':{'total':'35.00'},'visualText':[{'words':[{'text':'ACTUAL LABEL'}]}]}}]
-    with patch('ovisocr3_crosspage.PDFPages',return_value=[]),patch('ovisocr3_crosspage.enhance_document',return_value={'markdown':'Merged original body','images':{},'status':'complete'}),patch.object(adapter,'get_parser',AsyncMock(return_value=object())):
+    with patch('ovisocr3_crosspage.PDFPages',return_value=[]),patch('ovisocr3_crosspage.enhance_document',return_value={'pages':['Merged original body'],'images':{},'status':'complete','warnings':[]}),patch.object(adapter,'get_parser',AsyncMock(return_value=object())):
         r=TestClient(adapter.app).post('/ocr',json={'file':base64.b64encode(b'%PDF- test').decode(),'task':'document_auto','enhanceOnly':True,'pageResults':cached})
     assert r.status_code==200,r.text
     assert all(x in r.json()['markdown'] for x in ['Merged original body','35.00','ACTUAL LABEL'])

@@ -1,6 +1,8 @@
 import base64
+import io
 import json
 from pathlib import Path
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -86,6 +88,7 @@ def test_implicit_model_keeps_managed_cli_defaults_but_respects_external_ids(
     catalog = {"default": other, "data": [{"id": preferred}, {"id": other}]}
     monkeypatch.setattr(pandocr_cli.PandOCRClient, "models", lambda self: catalog)
     monkeypatch.setattr(pandocr_cli.PandOCRClient, "parse", lambda self, path, model, **kw: {"markdown": model})
+    monkeypatch.setattr(pandocr_cli.PandOCRClient, "ensure_model", lambda self, model, **kw: {})
     for model in (preferred, other):
         assert pandocr_cli.main([*args, "--output", str(tmp_path)]) == 0
         assert (tmp_path / f"{pandocr_cli.output_stem(source, model)}.md").read_text() == model
@@ -112,27 +115,15 @@ def test_watch_retries_initial_model_lookup_when_server_recovers(tmp_path, monke
     monkeypatch.setattr(pandocr_cli.PandOCRClient, "models", catalog)
     monkeypatch.setattr(pandocr_cli.PandOCRClient, "parse", lambda *a, **kw: {"markdown": "ok"})
     monkeypatch.setattr(pandocr_cli.time, "sleep", tick)
-    with pytest.raises(KeyboardInterrupt):
-        pandocr_cli.main(["watch", str(tmp_path), "--output", str(tmp_path)])
+    assert pandocr_cli.main(["watch", str(tmp_path), "--output", str(tmp_path)]) == 130
     assert (tmp_path / "scan.remote.md").read_text() == "ok"
-
-
-def test_failed_watch_update_does_not_mix_new_images_with_old_text(tmp_path):
-    path = tmp_path / "scan.pdf"
-    previous = {"markdown": "old", "images": {"x.png": "b2xk"}}
-    pandocr_cli.write_result(tmp_path, path, "model", previous, 1)
-    new = {"markdown": "new", "images": {"x.png": "bmV3", "bad.png": "!"}}
-    with pytest.raises(ValueError, match="Invalid base64"):
-        pandocr_cli.write_result(tmp_path, path, "model", new, 2)
-    assert (tmp_path / "scan.model.assets" / "x.png").read_bytes() == b"old"
-    assert (tmp_path / "scan.model.md").read_text() == "old"
-    assert json.loads((tmp_path / "scan.model.json").read_text()) == previous
 
 
 def test_publish_failure_restores_existing_result_and_removes_partial_files(tmp_path, monkeypatch):
     path = tmp_path / "scan.pdf"
     previous = {"markdown": "old", "images": {"x.png": "b2xk"}}
-    pandocr_cli.write_result(tmp_path, path, "model", previous, 1)
+    state = pandocr_cli.OutputState(tmp_path)
+    pandocr_cli.write_result(state, path, "model", previous, 1)
     replace = Path.replace
 
     def busy(source, target):
@@ -143,7 +134,7 @@ def test_publish_failure_restores_existing_result_and_removes_partial_files(tmp_
     monkeypatch.setattr(Path, "replace", busy)
     new = {"markdown": "new", "images": {"x.png": "bmV3", "y.png": "AA=="}}
     with pytest.raises(PermissionError):
-        pandocr_cli.write_result(tmp_path, path, "model", new, 2)
+        pandocr_cli.write_result(state, path, "model", new, 2)
     assert (tmp_path / "scan.model.assets" / "x.png").read_bytes() == b"old"
     assert not (tmp_path / "scan.model.assets" / "y.png").exists()
     assert (tmp_path / "scan.model.md").read_text() == "old"
@@ -152,6 +143,8 @@ def test_publish_failure_restores_existing_result_and_removes_partial_files(tmp_
 
 def test_compare_report_does_not_overwrite_an_engine_named_comparison(tmp_path):
     class Client:
+        seconds = {}
+
         def parse(self, path, model_id, *, deploy=False):
             return {"markdown": model_id}
 
@@ -169,6 +162,7 @@ def test_watch_once_reports_failed_files_and_keeps_good_outputs(tmp_path, monkey
             raise httpx.ConnectError("offline")
         return {"markdown": "ok"}
 
+    monkeypatch.setattr(pandocr_cli.PandOCRClient, "models", lambda self: {"data": [{"id": "pp-ocrv6"}]})
     monkeypatch.setattr(pandocr_cli.PandOCRClient, "parse", parse)
     out = tmp_path / "out"
     assert pandocr_cli.main(["watch", str(tmp_path), "--model", "pp-ocrv6", "--output", str(out), "--once"]) == 1
@@ -181,6 +175,7 @@ def test_recursive_watch_does_not_parse_its_own_extracted_images(tmp_path, monke
     out = tmp_path / "out"
     out.mkdir()
     (out / "crop.png").write_bytes(b"image")
+    monkeypatch.setattr(pandocr_cli.PandOCRClient, "models", lambda self: {"data": [{"id": "pp-ocrv6"}]})
     monkeypatch.setattr(pandocr_cli.PandOCRClient, "parse", lambda *args, **kwargs: {"markdown": "ok"})
     assert pandocr_cli.main(["watch", str(tmp_path), "--recursive", "--once",
                              "--model", "pp-ocrv6", "--output", str(out)]) == 0
@@ -246,7 +241,7 @@ def test_write_result_safely_extracts_images_and_rewrites_markdown(tmp_path: Pat
         "images": {"images/crop.png": base64.b64encode(png).decode("ascii")},
     }
 
-    summary = pandocr_cli.write_result(tmp_path / "out", source, "pp-ocrv6", result, 1.25)
+    summary = pandocr_cli.write_result(pandocr_cli.OutputState(tmp_path / "out"), source, "pp-ocrv6", result, 1.25)
 
     assert summary["status"] == "success"
     assert summary["resources"] == ["sample.pp-ocrv6.assets/images/crop.png"]
@@ -259,58 +254,8 @@ def test_write_result_safely_extracts_images_and_rewrites_markdown(tmp_path: Pat
 def test_cli_rewrites_each_image_once_even_when_generated_names_are_also_input_names(tmp_path):
     markdown = """<img data-src="x.png" src='x.png'> [link](x.png) ![photo](figure (1).png)"""
     images = {"x.png": "YQ==", "s.assets/x.png": "Yg==", "figure (1).png": "Yw=="}
-    text, _ = pandocr_cli.write_result_images(tmp_path, "s", {"images": images}, markdown)
+    text, _, _ = pandocr_cli.write_result_images(tmp_path, "s", {"images": images}, markdown)
     assert text == """<img data-src="x.png" src='s.assets/x.png'> [link](s.assets/x.png) ![photo](s.assets/figure (1).png)"""
-
-
-@pytest.mark.parametrize("name", ["../escape.png", "/absolute.png", "C:/escape.png", "images//crop.png"])
-def test_write_result_rejects_unsafe_image_paths(tmp_path: Path, name: str):
-    with pytest.raises(ValueError, match="Unsafe image path"):
-        pandocr_cli.write_result_images(
-            tmp_path,
-            "sample.pp-ocrv6",
-            {"images": {name: base64.b64encode(b"image").decode("ascii")}},
-            "",
-        )
-
-
-def test_parse_files_keeps_same_named_inputs_separate_and_stable(tmp_path: Path):
-    first = tmp_path / "one" / "report.pdf"
-    second = tmp_path / "two" / "report.pdf"
-    first.parent.mkdir()
-    second.parent.mkdir()
-    first.write_bytes(b"one")
-    second.write_bytes(b"two")
-
-    class Client:
-        def parse(self, path, model_id, *, deploy=False):
-            return {"markdown": path.read_text(encoding="utf-8")}
-
-    used_stems: set[str] = set()
-    stems_by_path: dict[str, str] = {}
-    summaries = pandocr_cli.parse_files(
-        Client(),
-        [first, second],
-        "pp-ocrv6",
-        tmp_path / "out",
-        False,
-        used_stems=used_stems,
-        stems_by_path=stems_by_path,
-    )
-    repeated = pandocr_cli.parse_files(
-        Client(),
-        [second],
-        "pp-ocrv6",
-        tmp_path / "out",
-        False,
-        used_stems=used_stems,
-        stems_by_path=stems_by_path,
-    )
-
-    assert summaries[0]["markdown"] != summaries[1]["markdown"]
-    assert summaries[1]["markdown"] == repeated[0]["markdown"]
-    assert (tmp_path / "out" / summaries[0]["markdown"]).read_text(encoding="utf-8") == "one"
-    assert (tmp_path / "out" / summaries[1]["markdown"]).read_text(encoding="utf-8") == "two"
 
 
 def test_compare_continues_after_one_model_error_and_writes_report(tmp_path: Path):
@@ -318,6 +263,8 @@ def test_compare_continues_after_one_model_error_and_writes_report(tmp_path: Pat
     source.write_bytes(b"image")
 
     class Client:
+        seconds = {}
+
         def parse(self, path, model_id, *, deploy=False):
             if model_id == "broken":
                 raise httpx.ConnectError("offline")
@@ -337,6 +284,8 @@ def test_compare_continues_after_one_model_error_and_writes_report(tmp_path: Pat
 
 def test_comparison_does_not_overwrite_models_with_colliding_filenames(tmp_path):
     class Client:
+        seconds = {}
+
         def parse(self, path, model_id, *, deploy=False):
             return {"markdown": model_id}
 
@@ -455,8 +404,7 @@ def test_watch_uses_server_default_and_skips_unchanged_files(tmp_path, monkeypat
             raise KeyboardInterrupt
 
     monkeypatch.setattr(pandocr_cli.time, "sleep", tick)
-    with pytest.raises(KeyboardInterrupt):
-        pandocr_cli.main(["watch",str(tmp_path),"--recursive","--output",str(tmp_path)])
+    assert pandocr_cli.main(["watch",str(tmp_path),"--recursive","--output",str(tmp_path)]) == 130
     assert seen == [(src, "remote"), (src, "remote")]
 
 
@@ -482,6 +430,7 @@ def test_cli_diagnostics_and_input_validation(tmp_path, monkeypatch, capsys):
     doc = tmp_path / "sample.png"
     doc.touch()
     assert pandocr_cli.main(["compare", str(doc), "--models", "one"]) == 1
+    monkeypatch.setattr(pandocr_cli.PandOCRClient,"models",lambda self: {"data":[{"id":"a"},{"id":"b"}]})
     monkeypatch.setattr(pandocr_cli,"compare_file",lambda *a: [{"status":"error"}])
     assert pandocr_cli.main(["compare", str(doc), "--models", "a,b"]) == 1
 
@@ -493,3 +442,308 @@ def test_fallback_markdown_for_legacy_payloads_with_no_layout():
     assert pandocr_cli.result_markdown({"layoutParsingResults":[{"markdown":"A"}, 4]}) == "A"
     assert not pandocr_cli.PandOCRClient.model_is_exclusively_ready(
         {"models":{"m":{"ready":True}}, "runningModelIds":["x"]}, "m")
+
+
+@pytest.fixture
+def server(monkeypatch):
+    """A server whose answers a test can change. Time passes only while the client sleeps."""
+    class Server:
+        def __init__(self):
+            self.models = [{"id": "m"}, {"id": "paddleocr-vl-1.8"}]
+            self.runtime = [{"models": {"m": {"ready": True}, "paddleocr-vl-1.8": {"ready": True}}}]
+            self.posts, self.answers, self.now, self.slept = [], {}, 0.0, []
+
+        def respond(self, request):
+            path = request.url.path
+            if path == "/api/models":
+                return httpx.Response(200, json={"data": self.models, "default": "m"})
+            if path == "/api/model-runtime":
+                answer = self.runtime.pop(0) if len(self.runtime) > 1 else self.runtime[0]
+            else:
+                self.posts.append((path, request.content))
+                queue = self.answers.get(path, [{"markdown": "text"}])
+                answer = queue.pop(0) if len(queue) > 1 else queue[0]
+            if isinstance(answer, Exception):
+                raise answer
+            if callable(answer):
+                return answer(request)
+            return answer if isinstance(answer, httpx.Response) else httpx.Response(200, json=answer)
+
+        def sleep(self, seconds):
+            self.slept.append(seconds)
+            self.now += seconds
+
+    server = Server()
+    real = httpx.Client
+
+    def client(**options):
+        server.options = dict(options)
+        options.pop("verify")
+        return real(**{**options, "transport": httpx.MockTransport(server.respond)})
+
+    monkeypatch.setattr(pandocr_cli.httpx, "Client", client)
+    monkeypatch.setattr(pandocr_cli.time, "sleep", server.sleep)
+    monkeypatch.setattr(pandocr_cli.time, "monotonic", lambda: server.now)
+    monkeypatch.delenv("PANDOCR_API_TOKEN", raising=False)
+    monkeypatch.delenv("PANDOCR_PROXY", raising=False)
+    return server
+
+
+def lines(capsys):
+    captured = capsys.readouterr()
+    return [json.loads(line) for line in captured.out.splitlines()], captured.err
+
+
+def error(status, detail):
+    return httpx.Response(status, json={"detail": detail})
+
+
+def test_requests_use_no_system_proxy_and_the_server_explains_errors(tmp_path, server, capsys):
+    path = tmp_path / "a.pdf"
+    path.write_bytes(b"x")
+    server.answers["/api/parse"] = [error(400, "The PDF is encrypted")]
+    assert pandocr_cli.main(["--token", "abc\r\n", "parse", str(path), "--model", "m", "--output", str(tmp_path)]) == 1
+    assert server.options["trust_env"] is False and server.options["proxy"] is None
+    assert server.options["headers"] == {"Authorization": "Bearer abc"}
+    (summary,), messages = lines(capsys)
+    assert summary["error"] == "The PDF is encrypted (HTTP 400)" and "a.pdf" in messages
+    server.answers["/api/parse"] = [httpx.Response(401), httpx.Response(500, text="<html>")]
+    pandocr_cli.main(["parse", str(path), str(path), "--model", "m", "--output", str(tmp_path)])
+    summaries, _ = lines(capsys)
+    assert "PANDOCR_API_TOKEN" in summaries[0]["error"] and "HTTP 500" in summaries[1]["error"]
+
+
+@pytest.mark.parametrize("arguments, message", [
+    (["--token", "geheim\u200b"], "API token contains characters"), (["--url", "http://host:port"], "pandocr:"),
+])
+def test_wrong_connection_settings_are_explained_without_the_token(capsys, arguments, message):
+    assert pandocr_cli.main([*arguments, "doctor"]) == 1
+    error = capsys.readouterr().err
+    assert message in error and "geheim" not in error and "Traceback" not in error
+
+
+def test_a_loading_model_is_awaited(server):
+    client = pandocr_cli.PandOCRClient("http://test")
+    ready = {"models": {"m": {"ready": True}}}
+    loading = {"operation": {"state": "switching", "targetModelId": "m"}, "models": {"m": {}}}
+    server.runtime = [loading, httpx.ConnectError("restart"), error(503, "starting"), loading, ready]
+    client.ensure_model("m")
+    assert server.posts == []
+    # Another model is loading, then documents are recognized, then it is this one's turn.
+    other = {"operation": {"state": "switching", "targetModelId": "x"}, "models": {"m": {}}}
+    idle = {"operation": {"state": "ready", "targetModelId": "x"}, "models": {"m": {}}}
+    server.runtime = [other, idle, idle, loading, ready]
+    server.answers["/api/model-runtime/switch"] = [error(409, "OCR is running"), {}]
+    client.ensure_model("m")
+    assert len(server.posts) == 2
+    server.runtime = [idle, idle]
+    with pytest.raises(RuntimeError, match="Another model was started"):
+        client.ensure_model("m")
+    server.runtime = [httpx.ConnectError("offline")]
+    with pytest.raises(httpx.ConnectError):  # Nobody has started the server.
+        client.ensure_model("m")
+    server.runtime = [idle]
+    server.answers["/api/model-runtime/switch"] = [error(507, "disk full")]
+    with pytest.raises(pandocr_cli.ServerError, match="disk full"):
+        client.ensure_model("m")
+    server.answers["/api/model-runtime/switch"] = [error(409, "OCR is running")]
+    with pytest.raises(TimeoutError):
+        client.ensure_model("m", wait_seconds=60)
+
+
+def test_a_busy_server_is_asked_again(tmp_path, server):
+    path = tmp_path / "a.png"
+    path.write_bytes(b"x")
+    client = pandocr_cli.PandOCRClient("http://test")
+    server.answers["/api/parse"] = [error(409, "Model runtime is switching"), {"markdown": "text"}]
+    assert client.parse(path, "m") == {"markdown": "text"} and len(server.posts) == 2
+    server.answers["/api/parse"] = [error(503, "not ready")]
+    with pytest.raises(pandocr_cli.ServerError):
+        client.parse(path, "m")
+    assert len(server.posts) == 5
+
+
+def test_a_bad_file_does_not_stop_the_others(tmp_path, server, capsys):
+    paths = [tmp_path / name for name in ("a.pdf", "b.pdf", "c.pdf")]
+    for path in paths:
+        path.write_bytes(b"x")
+    arguments = ["parse", *map(str, paths), "--model", "m", "--output", str(tmp_path / "out")]
+    server.answers["/api/parse"] = [{"markdown": "a"}, error(400, "damaged"), {"markdown": "c"}]
+    assert pandocr_cli.main(arguments) == 1
+    assert [item["status"] for item in lines(capsys)[0]] == ["success", "error", "success"]
+    server.answers["/api/parse"] = [{"markdown": "a"}, error(400, "damaged"), {"markdown": "c"}]
+    assert pandocr_cli.main([*arguments, "--fail-fast"]) == 1
+    summaries, messages = lines(capsys)
+    assert len(summaries) == 2 and "1 more file(s) not parsed" in messages
+
+
+def test_documents_of_the_same_name_keep_their_outputs_between_runs(tmp_path, server, capsys):
+    out = tmp_path / "out"
+    names = []
+    for folder in ("one", "two", "one"):
+        path = tmp_path / folder / "report.pdf"
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"x")
+        server.answers["/api/parse"] = [{"markdown": folder}]
+        assert pandocr_cli.main(["parse", str(path), "--model", "m", "--output", str(out)]) == 0
+        names.append(lines(capsys)[0][0]["markdown"])
+    assert names[0] == names[2] == "report.m.md" and names[1].startswith("report.m-")
+    assert [(out / name).read_text() for name in names[:2]] == ["one", "two"]
+    (out / ".pandocr-state.json").write_text("{", encoding="utf-8")
+    assert pandocr_cli.main(["parse", str(path), "--model", "m", "--output", str(out)]) == 1
+    assert "delete it to start again" in capsys.readouterr().err
+
+
+def test_a_corrected_text_is_kept(tmp_path):
+    state = pandocr_cli.OutputState(tmp_path)
+    path = tmp_path / "a.pdf"
+    pandocr_cli.write_result(state, path, "m", {"markdown": "first"}, 1)
+    assert "warnings" not in pandocr_cli.write_result(state, path, "m", {"markdown": "second"}, 1)
+    (tmp_path / "a.m.md").write_text("corrected by hand", encoding="utf-8")
+    warning, = pandocr_cli.write_result(state, path, "m", {"markdown": "third"}, 1)["warnings"]
+    copy, = tmp_path.glob("a.m.edited-*.md")
+    assert copy.name in warning and copy.read_text() == "corrected by hand"
+    assert (tmp_path / "a.m.md").read_text() == "third"
+
+
+def test_images_of_the_previous_result_are_removed(tmp_path):
+    state = pandocr_cli.OutputState(tmp_path)
+    path = tmp_path / "a.pdf"
+    images = {"figures/x.png": "eA==", "y.png": "eQ=="}
+    pandocr_cli.write_result(state, path, "m", {"markdown": "", "images": images}, 1)
+    (tmp_path / "a.m.assets/own.txt").write_text("not from here", encoding="utf-8")
+    pandocr_cli.write_result(state, path, "m", {"markdown": "", "images": {"y.png": "eQ=="}}, 1)
+    assert sorted(p.name for p in (tmp_path / "a.m.assets").rglob("*")) == ["own.txt", "y.png"]
+
+
+def test_an_unusable_image_does_not_discard_the_text(tmp_path):
+    names = ["../escape.png", "/absolute.png", "C:/escape.png", "images//crop.png"]
+    result = {
+        "markdown": "![](web.png) ![](bad.png)", "warnings": ["from the server"],
+        "images": {"web.png": "https://files.test/1.png", "bad.png": "!", **dict.fromkeys(names, "eA==")},
+    }
+    summary = pandocr_cli.write_result(pandocr_cli.OutputState(tmp_path / "out"), tmp_path / "a.pdf", "m", result, 1)
+    assert (tmp_path / "out/a.m.md").read_text() == "![](https://files.test/1.png) ![](bad.png)"
+    assert len(summary["warnings"]) == 7 and summary["resources"] == []
+    assert not list(tmp_path.rglob("*.png"))
+
+
+def test_a_file_name_the_console_cannot_show_is_not_an_error(monkeypatch):
+    raw = io.BytesIO()
+    monkeypatch.setattr(pandocr_cli.sys, "stdout", io.TextIOWrapper(raw, encoding="gbk"))
+    for name in ("报告.pdf", "\U0001f600.pdf"):
+        pandocr_cli.print_json({"file": name})
+    pandocr_cli.sys.stdout.flush()
+    assert [json.loads(line)["file"] for line in raw.getvalue().decode("gbk").splitlines()] == ["报告.pdf", "\U0001f600.pdf"]
+
+
+def test_compare_measures_recognition_alone_and_knows_old_names(tmp_path, server, capsys):
+    path = tmp_path / "a.docx"
+    path.write_bytes(b"x")
+
+    def slow(seconds, answer):
+        def respond(request):
+            server.now += seconds
+            return answer
+        return respond
+
+    server.answers["/api/convert/to-pdf"] = [slow(7, httpx.Response(200, content=b"%PDF"))]
+    server.answers["/api/parse"] = [slow(3, httpx.Response(200, json={"markdown": "text"}))]
+    loading = {"operation": {"state": "switching", "targetModelId": "m"}, "models": {"m": {}}}
+    server.runtime.insert(0, loading)
+    assert pandocr_cli.main(["compare", str(path), "--models", "m,paddleocr-vl-1.6", "--output", str(tmp_path)]) == 0
+    first, second = lines(capsys)[0]
+    assert (first["startSeconds"], first["convertSeconds"], first["parseSeconds"]) == (2.5, 7, 3)
+    assert (second["model"], second["convertSeconds"], second["parseSeconds"]) == ("paddleocr-vl-1.8", 0, 3)
+    assert "| m | success | 3.0s | 2.5s |" in (tmp_path / "a.comparison.md").read_text(encoding="utf-8")
+    assert pandocr_cli.main(["compare", str(path), "--models", "paddleocr-vl-1.6,paddleocr-vl-1.8"]) == 1
+    assert "names of the same model" in capsys.readouterr().err
+
+
+@pytest.fixture
+def watch(tmp_path, server, monkeypatch):
+    """Run the watcher for some rounds, or once, and count the parsed files."""
+    def run(*options, rounds=0, before=None):
+        server.posts.clear()
+        arguments = ["watch", str(tmp_path / "in"), "--model", "m", "--output", str(tmp_path / "out"), *options]
+        done = []
+
+        def sleep(seconds):
+            server.sleep(seconds)
+            if seconds == 3.0:
+                done.append(seconds)
+                if len(done) == rounds:
+                    raise KeyboardInterrupt
+                if before:
+                    before(len(done))
+
+        monkeypatch.setattr(pandocr_cli.time, "sleep", sleep)
+        code = pandocr_cli.main(arguments if rounds else [*arguments, "--once"])
+        return code, len(server.posts)
+
+    (tmp_path / "in").mkdir()
+    return run
+
+
+def test_scheduled_runs_parse_only_what_is_new(tmp_path, server, watch):
+    folder = tmp_path / "in"
+    for name in ("a.pdf", "~$plan.docx", "._a.pdf", ".hidden.pdf"):
+        (folder / name).write_bytes(b"x")
+    assert watch() == (0, 1)
+    assert watch() == (0, 0)
+    assert watch("--force") == (0, 1)
+    assert watch("--force", rounds=3) == (130, 1)
+    (folder / "a.pdf").write_bytes(b"changed")
+    assert watch() == (0, 1)
+    (tmp_path / "out/a.m.md").unlink()
+    assert watch() == (0, 1)
+    server.answers["/api/parse"] = [error(400, "damaged")]
+    (folder / "b.pdf").write_bytes(b"x")
+    assert watch() == (1, 1)
+    assert watch() == (0, 0)  # Reported once. The same content cannot succeed.
+    (folder / "b.pdf").write_bytes(b"repaired")
+    server.answers["/api/parse"] = [{"markdown": "b"}]
+    assert watch() == (0, 1)
+
+
+def test_failures_that_may_pass_are_retried_less_and_less_often(tmp_path, server, watch):
+    (tmp_path / "in/a.pdf").write_bytes(b"x")
+    server.answers["/api/parse"] = [error(502, "truncated")]
+    assert watch(rounds=40) == (130, 6)
+    server.answers["/api/parse"] = [error(502, "truncated"), {"markdown": "ok"}]
+    assert watch(rounds=5) == (130, 2)
+
+
+def test_a_result_that_cannot_be_written_is_not_recognized_again(tmp_path, server, watch, monkeypatch):
+    (tmp_path / "in/a.pdf").write_bytes(b"x")
+    publish = pandocr_cli._publish_files
+    monkeypatch.setattr(pandocr_cli, "_publish_files", Mock(side_effect=PermissionError("file in use")))
+    code, requests = watch(rounds=9, before=lambda number: number == 4 and monkeypatch.setattr(pandocr_cli, "_publish_files", publish))
+    assert requests == 1 and (tmp_path / "out/a.m.md").read_text() == "text"
+
+
+def test_watch_stops_for_settings_that_waiting_cannot_repair(tmp_path, server, watch, capsys):
+    server.models = [{"id": "other"}]
+    assert watch(rounds=3)[0] == 1
+    assert "Unknown model: m. Available: other" in capsys.readouterr().err
+
+
+def test_chosen_pages_are_sent_and_written_next_to_the_whole_document(tmp_path, server, capsys):
+    path = tmp_path / "report.pdf"
+    path.write_bytes(b"x")
+    sent = []
+
+    def answer(request):
+        sent.append(b'name="pages"' in request.content and b"2-3, 9-" in request.content)
+        return httpx.Response(200, json={"markdown": "some pages" if sent[-1] else "all pages"})
+
+    server.answers["/api/parse"] = [answer, answer]
+    output = tmp_path / "out"
+    base = ["parse", str(path), "--model", "m", "--output", str(output)]
+    assert pandocr_cli.main(base) == 0
+    assert pandocr_cli.main([*base, "--pages", "2-3, 9-"]) == 0
+    assert sent == [False, True]
+    (whole, part), _ = lines(capsys)
+    assert (output / whole["markdown"]).read_text(encoding="utf-8").strip() == "all pages"
+    assert (output / part["markdown"]).read_text(encoding="utf-8").strip() == "some pages"
+    assert part["markdown"] == "report.m.p2-3_9-.md"

@@ -14,7 +14,7 @@ else
 fi
 
 "$PYTHON" -m coverage erase
-"$PYTHON" -m coverage run --branch -m pytest -q
+"$PYTHON" -m pytest -q -n auto --cov --cov-report= --durations=10
 "$PYTHON" -m coverage report \
   --show-missing \
   --fail-under=95

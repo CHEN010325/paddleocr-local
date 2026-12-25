@@ -7,3 +7,9 @@ USER root
 RUN python -m pip install --no-cache-dir -U \
     paddleocr==3.8.0 \
     paddlex==3.8.0
+
+ARG API_IMAGE_TAG_SUFFIX
+ARG API_IMAGE_DIGEST
+LABEL io.pandocr.build-args="${API_IMAGE_TAG_SUFFIX}|${API_IMAGE_DIGEST}"
+# The controller compares this copy with the current file to find outdated images.
+COPY Dockerfile.ocr /app/Dockerfile.ocr

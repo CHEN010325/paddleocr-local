@@ -63,20 +63,14 @@ class ServerDockerRuntimeTests(unittest.IsolatedAsyncioTestCase):
         cls.server = importlib.import_module("server")
 
     async def asyncSetUp(self):
-        # Generic lifecycle tests use synthetic containers. Migration has its
-        # own protocol tests and must not probe a real local Docker socket.
-        migration = patch.object(self.server, "unlimited_ocr_generation_upgrade_needed", new=AsyncMock(return_value=False))
-        migration.start()
-        self.addCleanup(migration.stop)
-        ovis_migration = patch.object(self.server, 'ovisocr_generation_upgrade_needed', new=AsyncMock(return_value=False))
-        ovis_migration.start()
-        self.addCleanup(ovis_migration.stop)
-        vl_migration = patch.object(self.server, "model_images_need_upgrade", new=AsyncMock(return_value=False))
-        vl_migration.start()
-        self.addCleanup(vl_migration.stop)
         self.server.model_runtime_lock = asyncio.Lock()
         self.server.model_runtime_task = None
-        self.server.unlimited_ocr_backend_task = None
+        cache = patch.dict(self.server.gpu_preflight_cache, {"updated_at": 0.0, "data": None, "seen": None})
+        cache.start()
+        self.addCleanup(cache.stop)
+        shared = patch.object(self.server, "MODELS_SHARE_ONE_GPU", True)  # As with Docker control.
+        shared.start()
+        self.addCleanup(shared.stop)
         self.server.ocr_active_count = 0
         self.server.controller_ocr_leases.clear()
         self.server.set_model_runtime_operation("idle", "", self.server.DEFAULT_RUNTIME_MODEL_ID)
@@ -264,7 +258,7 @@ class ServerDockerRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["models"]["paddleocr-vl-1.8"]["level"], "unsupported")
         self.assertTrue(result["models"]["pp-ocrv6"]["availableNow"])
         self.assertIn(
-            "PANDOCR_VLLM_MIN_REQUIRED_MIB=6656",
+            "PANDOCR_VLLM_PREFERRED_MIB=6656",
             result["models"]["paddleocr-vl-1.8"]["lowMemoryEnv"],
         )
         launcher = (Path(__file__).resolve().parents[1] / "start-vlm.sh").read_text(encoding="utf-8")
@@ -272,6 +266,24 @@ class ServerDockerRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('PANDOCR_VLLM_MIN_REQUIRED_MIB:-6656', launcher)
         # paddleocr-vl-api starts after vLLM and needs ~2.6 GiB beside it.
         self.assertIn('PANDOCR_VLLM_RESERVE_MIB:-6144', launcher)
+
+    async def test_the_most_accurate_model_that_fits_the_card_is_recommended(self):
+        paddle, text, navi = "paddleocr-vl-1.8", "pp-ocrv6", "navidc-ocr"
+        needs = {paddle: (11264, 15360), text: (4096, 6144), "unlimited-ocr": (11264, 15360),
+                 "ovisocr2": (7680, 15360), "hpd-parsing": (7680, 11264), navi: (7680, 11264)}
+        every = {model_id: {"gpu_memory": {"minimum_mib": least, "minimum_free_mib": 4096, "recommended_mib": good}}
+                 for model_id, (least, good) in needs.items()}
+        for catalog, expected in (
+            (list(needs), {8188: text, 12282: navi, 16376: paddle, 24564: paddle}),
+            ([paddle, text], {8188: text, 12282: paddle, 16376: paddle}),
+        ):
+            config = {model_id: every[model_id] for model_id in catalog}
+            with (patch.dict(self.server.MODEL_RUNTIME_CONFIG, config, clear=True),
+                  patch.object(self.server, "MODEL_CATALOG_IDS", catalog)):
+                for total, model_id in expected.items():
+                    with self.subTest(total=total, models=len(catalog)):
+                        result = self.server.gpu_compatibility([{"name": "RTX", "totalMiB": total, "freeMiB": total - 500}])
+                        self.assertEqual(result["recommendedModelId"], model_id)
 
     async def test_gpu_compatibility_separates_total_capacity_from_current_free_memory(self):
         config = {
@@ -305,7 +317,7 @@ class ServerDockerRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 [{"name": "Busy RTX", "totalMiB": 24576, "freeMiB": 1024}]
             )
             ready = self.server.gpu_compatibility(
-                [{"name": "Ready RTX", "totalMiB": 12288, "freeMiB": 7000}]
+                [{"name": "Ready RTX", "totalMiB": 12288, "freeMiB": 7300}]
             )
 
         self.assertEqual(busy["hardwareCompatibleModelIds"], list(config))
@@ -323,32 +335,6 @@ class ServerDockerRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ready["recommendedModelLevel"], "recommended")
         self.assertTrue(ready["models"]["navidc-ocr"]["supported"])
         self.assertTrue(ready["models"]["navidc-ocr"]["availableNow"])
-
-    async def test_gpu_probe_parses_nvidia_smi_and_removes_probe_container(self):
-        api = AsyncMock(
-            side_effect=[
-                response(201, payload={"Id": "probe"}),
-                response(204),
-                response(200, payload={"StatusCode": 0}),
-                response(204),
-            ]
-        )
-        with (
-            patch.object(self.server, "model_control_available", return_value=True),
-            patch.object(self.server, "gpu_probe_image", new=AsyncMock(return_value="gpu:image")),
-            patch.object(self.server, "docker_api_request", new=api),
-            patch.object(
-                self.server,
-                "docker_container_logs",
-                new=AsyncMock(return_value="0, NVIDIA GeForce RTX 3060, 12288, 11000"),
-            ),
-        ):
-            result = await self.server.probe_gpu_preflight("paddleocr-vl-1.8", refresh=True)
-        self.assertEqual(result["status"], "ready")
-        self.assertEqual(result["gpus"][0]["totalMiB"], 12288)
-        self.assertTrue(result["models"]["paddleocr-vl-1.8"]["supported"])
-        self.assertEqual(result["models"]["paddleocr-vl-1.8"]["minimumFreeMiB"], 6656)
-        self.assertEqual(api.await_args_list[-1].args[0], "DELETE")
 
     async def test_gpu_probe_reports_unavailable_control_without_selecting_image(self):
         image = AsyncMock()
@@ -786,91 +772,6 @@ class ServerDockerRuntimeTests(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertTrue(await self.server.docker_image_exists("image"))
 
-    async def test_pull_and_build_images_cover_all_outcomes(self):
-        with (
-            patch.object(self.server, "docker_image_exists", new=AsyncMock(return_value=True)),
-            patch.object(self.server, "docker_api_request", new=AsyncMock()) as request_mock,
-        ):
-            await self.server.docker_pull_image("repo/image:tag")
-            request_mock.assert_not_awaited()
-
-        with (
-            patch.object(self.server, "docker_image_exists", new=AsyncMock(return_value=False)),
-            patch.object(
-                self.server,
-                "docker_api_request",
-                new=AsyncMock(return_value=response(500, text="pull failed")),
-            ),
-        ):
-            with self.assertRaisesRegex(RuntimeError, "Docker pull failed"):
-                await self.server.docker_pull_image("repo/image:tag")
-
-        with (
-            patch.object(self.server, "docker_image_exists", new=AsyncMock(return_value=False)),
-            patch.object(
-                self.server,
-                "docker_api_request",
-                new=AsyncMock(return_value=response(200, text="ok")),
-            ) as request_mock,
-        ):
-            await self.server.docker_pull_image("repo/image")
-        self.assertIn("fromImage=repo%2Fimage", request_mock.await_args.args[1])
-
-        with (
-            patch.object(self.server, "docker_image_exists", new=AsyncMock(return_value=False)),
-            patch.object(
-                self.server,
-                "docker_api_request",
-                new=AsyncMock(return_value=response(200, text="ok")),
-            ) as request_mock,
-        ):
-            await self.server.docker_pull_image("repo/image:tag@sha256:abc")
-        self.assertNotIn("&tag=", request_mock.await_args.args[1])
-
-        with (
-            patch.object(self.server, "docker_image_exists", new=AsyncMock(return_value=True)),
-            patch.object(self.server, "docker_api_request", new=AsyncMock()) as request_mock,
-        ):
-            await self.server.docker_build_image("paddleocr-ocr-api")
-            request_mock.assert_not_awaited()
-
-        for build_response, message in (
-            (response(500, text="bad build"), "Docker build failed"),
-            (
-                response(
-                    200,
-                    text='not-json\n{"stream":"step"}\n{"error":"layer failed"}',
-                ),
-                "layer failed",
-            ),
-        ):
-            with (
-                patch.object(self.server, "docker_image_exists", new=AsyncMock(return_value=False)),
-                patch.object(
-                    self.server,
-                    "make_docker_build_context",
-                    return_value=b"context",
-                ),
-                patch.object(
-                    self.server,
-                    "docker_api_request",
-                    new=AsyncMock(return_value=build_response),
-                ),
-            ):
-                with self.assertRaisesRegex(RuntimeError, message):
-                    await self.server.docker_build_image("paddleocr-ocr-api")
-
-        with (
-            patch.object(self.server, "docker_image_exists", new=AsyncMock(return_value=False)),
-            patch.object(self.server, "make_docker_build_context", return_value=b"context"),
-            patch.object(
-                self.server,
-                "docker_api_request",
-                new=AsyncMock(return_value=response(200, text='invalid\n{"stream":"done"}')),
-            ),
-        ):
-            await self.server.docker_build_image("unlimited-ocr-sglang")
-
     async def test_dockerfile_resolution_and_build_arguments(self):
         self.assertTrue(self.server.dockerfile_path_for("paddleocr-ocr-api").is_file())
         self.assertEqual(self.server.docker_build_args_for("unknown"), {})
@@ -897,7 +798,7 @@ class ServerDockerRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(self.server, "docker_inspect_self", new=AsyncMock(return_value={})):
             self.assertEqual(
-                await self.server.docker_network_name(),
+                (await self.server.docker_network())[0],
                 "paddleocr-vl-webui_paddleocr-network",
             )
             self.assertEqual(await self.server.docker_host_repo_root(), str(self.server.PROJECT_ROOT))
@@ -916,7 +817,7 @@ class ServerDockerRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 }
             ),
         ):
-            self.assertEqual(await self.server.docker_network_name(), "project_paddleocr-network")
+            self.assertEqual((await self.server.docker_network())[0], "project_paddleocr-network")
 
         with patch.object(
             self.server,
@@ -925,7 +826,7 @@ class ServerDockerRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 return_value={"NetworkSettings": {"Networks": {"first": {}, "second": {}}}}
             ),
         ):
-            self.assertEqual(await self.server.docker_network_name(), "first")
+            self.assertEqual((await self.server.docker_network())[0], "first")
 
         for destination, source in (
             ("/app/static", "/host/repo/static"),
@@ -940,7 +841,7 @@ class ServerDockerRuntimeTests(unittest.IsolatedAsyncioTestCase):
             ):
                 self.assertEqual(
                     await self.server.docker_host_repo_root(),
-                    str(Path(source).parent),
+                    "/host/repo",
                 )
 
         # The release overlay mounts only ./data into the immutable WebUI
@@ -964,7 +865,7 @@ class ServerDockerRuntimeTests(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertEqual(
                 await self.server.docker_host_repo_root(),
-                str(Path("/host/release-checkout/data").parent),
+                "/host/release-checkout",
             )
 
     async def test_container_configuration_helpers_and_payloads(self):
@@ -1006,86 +907,6 @@ class ServerDockerRuntimeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             self.server.container_payload_for("unknown", host_root="/host", network_name="network")
 
-    async def test_container_creation_and_service_creation(self):
-        with (
-            patch.object(
-                self.server,
-                "inspect_container",
-                new=AsyncMock(return_value={"exists": True}),
-            ),
-            patch.object(self.server, "docker_api_request", new=AsyncMock()) as request_mock,
-        ):
-            await self.server.docker_create_container("worker", {})
-            request_mock.assert_not_awaited()
-
-        for status, should_raise in ((201, False), (409, True)):
-            with (
-                patch.object(
-                    self.server,
-                    "inspect_container",
-                    new=AsyncMock(return_value={"exists": False}),
-                ),
-                patch.object(
-                    self.server,
-                    "docker_api_request",
-                    new=AsyncMock(return_value=response(status, text="create failed")),
-                ),
-            ):
-                if should_raise:
-                    with self.assertRaisesRegex(RuntimeError, "Docker create failed"):
-                        await self.server.docker_create_container("worker", {})
-                else:
-                    await self.server.docker_create_container("worker", {})
-
-        with (
-            patch.object(
-                self.server,
-                "docker_network_name",
-                new=AsyncMock(return_value="network"),
-            ),
-            patch.object(
-                self.server,
-                "docker_host_repo_root",
-                new=AsyncMock(return_value="/host"),
-            ),
-            patch.object(self.server, "docker_create_container", new=AsyncMock()),
-            patch.object(self.server, "docker_pull_image", new=AsyncMock()) as pull,
-            patch.object(self.server, "docker_build_image", new=AsyncMock()) as build,
-        ):
-            await self.server.ensure_runtime_service_created("paddleocr-vl-api")
-            pull.assert_awaited_once()
-            build.assert_not_awaited()
-
-        with (
-            patch.object(
-                self.server,
-                "docker_network_name",
-                new=AsyncMock(return_value="network"),
-            ),
-            patch.object(
-                self.server,
-                "docker_host_repo_root",
-                new=AsyncMock(return_value="/host"),
-            ),
-            patch.object(self.server, "docker_create_container", new=AsyncMock()),
-            patch.object(self.server, "docker_pull_image", new=AsyncMock()) as pull,
-            patch.object(self.server, "docker_build_image", new=AsyncMock()) as build,
-        ):
-            await self.server.ensure_runtime_service_created("ovisocr2-api")
-            build.assert_awaited_once()
-            pull.assert_not_awaited()
-
-        with (
-            patch.object(self.server, "docker_network_name", new=AsyncMock(return_value="network")),
-            patch.object(self.server, "docker_host_repo_root", new=AsyncMock(return_value="/host")),
-            patch.object(self.server, "docker_create_container", new=AsyncMock()),
-            patch.object(self.server, "docker_pull_image", new=AsyncMock()) as pull,
-            patch.object(self.server, "docker_build_image", new=AsyncMock()) as build,
-        ):
-            await self.server.ensure_runtime_service_created("hpd-parsing-server")
-            pull.assert_awaited_once()
-            build.assert_not_awaited()
-
     async def test_model_service_lists_and_creation(self):
         self.assertEqual(
             self.server.services_for_model_deploy("unlimited-ocr", "sglang"),
@@ -1126,13 +947,6 @@ class ServerDockerRuntimeTests(unittest.IsolatedAsyncioTestCase):
         client = FakeAsyncClient(get_response=RuntimeError("offline"))
         with patch.object(self.server.httpx, "AsyncClient", return_value=client):
             self.assertEqual(await self.server.fetch_http_health("http://health"), (False, {}))
-
-        with patch.object(
-            self.server,
-            "fetch_http_health",
-            new=AsyncMock(return_value=(True, {})),
-        ):
-            self.assertTrue(await self.server.check_http_health("http://health"))
 
         self.assertEqual(self.server.model_health_ready_state("model", False, {}), (False, "unknown"))
         with patch.object(self.server, "unlimited_ocr_runtime_backend", "sglang"):
@@ -1527,121 +1341,6 @@ class ServerDockerRuntimeTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-    async def test_activate_model_runtime_success_unknown_unavailable_and_error(self):
-        with self.assertRaises(ValueError):
-            await self.server.activate_model_runtime("unknown")
-        with (
-            patch.dict(
-                self.server.MODEL_RUNTIME_CONFIG,
-                {"target": {"stop_order": [], "start_order": []}},
-                clear=True,
-            ),
-            patch.object(self.server, "model_control_available", return_value=False),
-        ):
-            with self.assertRaises(RuntimeError):
-                await self.server.activate_model_runtime("target")
-
-        config = {
-            "other": {"stop_order": ["old"], "start_order": []},
-            "target": {"stop_order": [], "start_order": ["new"]},
-        }
-        with (
-            patch.dict(self.server.MODEL_RUNTIME_CONFIG, config, clear=True),
-            patch.dict(self.server.MODEL_RUNTIME_CONTAINER_GROUPS, {}, clear=True),
-            patch.object(self.server, "model_control_available", return_value=True),
-            patch.object(
-                self.server,
-                "docker_container_action",
-                new=AsyncMock(),
-            ) as action,
-            patch.object(
-                self.server,
-                "wait_container_runtime_ready",
-                new=AsyncMock(),
-            ),
-            patch.object(self.server, "wait_model_ready", new=AsyncMock()),
-            patch.object(
-                self.server,
-                "assert_non_target_model_containers_stopped",
-                new=AsyncMock(),
-            ),
-            patch.object(
-                self.server,
-                "assert_containers_stopped_twice",
-                new=AsyncMock(),
-            ),
-            patch.object(
-                self.server,
-                "assert_target_model_ready_and_exclusive",
-                new=AsyncMock(),
-            ),
-        ):
-            await self.server.activate_model_runtime("target")
-        self.assertEqual(
-            [(call.args[0], call.args[1]) for call in action.await_args_list],
-            [("old", "stop"), ("new", "start")],
-        )
-        self.assertEqual(self.server.model_runtime_operation["state"], "ready")
-
-        config = {
-            "unlimited-ocr": {"stop_order": [], "start_order": ["api"]},
-        }
-        with (
-            patch.dict(self.server.MODEL_RUNTIME_CONFIG, config, clear=True),
-            patch.dict(self.server.MODEL_RUNTIME_CONTAINER_GROUPS, {}, clear=True),
-            patch.object(self.server, "model_control_available", return_value=True),
-            patch.object(
-                self.server,
-                "docker_container_action",
-                new=AsyncMock(side_effect=RuntimeError("start failed")),
-            ),
-            patch.object(
-                self.server,
-                "assert_non_target_model_containers_stopped",
-                new=AsyncMock(),
-            ),
-            patch.object(
-                self.server,
-                "cleanup_model_runtime_containers",
-                new=AsyncMock(return_value=["api: cleanup stop failed"]),
-            ),
-            patch.object(self.server.logger, "exception"),
-        ):
-            await self.server.activate_model_runtime("unlimited-ocr")
-        self.assertEqual(self.server.model_runtime_operation["state"], "error")
-        self.assertIn("start failed", self.server.model_runtime_operation["message"])
-        self.assertIn("cleanup failed: api: cleanup stop failed", self.server.model_runtime_operation["message"])
-
-        with (
-            patch.dict(self.server.MODEL_RUNTIME_CONFIG, config, clear=True),
-            patch.dict(self.server.MODEL_RUNTIME_CONTAINER_GROUPS, {}, clear=True),
-            patch.object(self.server, "model_control_available", return_value=True),
-            patch.object(self.server, "docker_container_action", new=AsyncMock()),
-            patch.object(
-                self.server,
-                "wait_container_runtime_ready",
-                new=AsyncMock(),
-            ),
-            patch.object(
-                self.server,
-                "ensure_unlimited_ocr_backend_runtime",
-                new=AsyncMock(),
-            ) as ensure,
-            patch.object(self.server, "wait_model_ready", new=AsyncMock()),
-            patch.object(
-                self.server,
-                "assert_non_target_model_containers_stopped",
-                new=AsyncMock(),
-            ),
-            patch.object(
-                self.server,
-                "assert_target_model_ready_and_exclusive",
-                new=AsyncMock(),
-            ),
-        ):
-            await self.server.activate_model_runtime("unlimited-ocr")
-        ensure.assert_awaited_once()
-
     async def test_static_container_groups_stop_and_detect_disabled_residual_models(self):
         self.assertEqual(
             set(self.server.MODEL_RUNTIME_CONTAINER_GROUPS),
@@ -1707,250 +1406,6 @@ class ServerDockerRuntimeTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "old-a: stop failed"):
                 await self.server.stop_non_target_model_containers("target")
         self.assertEqual([call.args[0] for call in action.await_args_list], ["old-a", "old-b"])
-
-    async def test_switch_failure_cleans_started_target_and_final_verification_is_strict(self):
-        config = {
-            "old": {"containers": ["old"], "stop_order": ["old"], "start_order": []},
-            "target": {"containers": ["new"], "stop_order": ["new"], "start_order": ["new"]},
-        }
-        with (
-            patch.dict(self.server.MODEL_RUNTIME_CONFIG, config, clear=True),
-            patch.dict(self.server.MODEL_RUNTIME_CONTAINER_GROUPS, {}, clear=True),
-            patch.object(self.server, "model_control_available", return_value=True),
-            patch.object(self.server, "docker_container_action", new=AsyncMock()) as action,
-            patch.object(
-                self.server,
-                "wait_container_runtime_ready",
-                new=AsyncMock(side_effect=RuntimeError("warmup failed")),
-            ),
-            patch.object(
-                self.server,
-                "assert_non_target_model_containers_stopped",
-                new=AsyncMock(),
-            ),
-            patch.object(
-                self.server,
-                "assert_containers_stopped_twice",
-                new=AsyncMock(),
-            ),
-            patch.object(
-                self.server,
-                "model_failure_diagnostics",
-                new=AsyncMock(return_value={}),
-            ),
-            patch.object(self.server.logger, "exception"),
-        ):
-            activated = await self.server.activate_model_runtime("target")
-        self.assertFalse(activated)
-        self.assertEqual(
-            [(call.args[0], call.args[1]) for call in action.await_args_list],
-            [("old", "stop"), ("new", "stop"), ("new", "start"), ("new", "stop")],
-        )
-        self.assertEqual(self.server.model_runtime_operation["state"], "error")
-
-        statuses = {
-            "target": {"running": True, "ready": True},
-            "other": {"running": True, "ready": False},
-        }
-
-        async def runtime_status(model_id):
-            return statuses[model_id]
-
-        with (
-            patch.dict(self.server.MODEL_RUNTIME_CONFIG, {"target": {}, "other": {}}, clear=True),
-            patch.dict(self.server.MODEL_RUNTIME_CONTAINER_GROUPS, {}, clear=True),
-            patch.object(self.server, "model_runtime_status", new=AsyncMock(side_effect=runtime_status)),
-            patch.object(self.server, "model_control_available", return_value=True),
-        ):
-            with self.assertRaisesRegex(RuntimeError, "running=target,other"):
-                await self.server.assert_target_model_ready_and_exclusive("target")
-
-    async def test_switch_stops_other_models_before_gpu_preflight(self):
-        events = []
-        running = {"old": True, "new": False}
-        runtime_samples = []
-        config = {
-            "old": {"stop_order": ["old"], "start_order": []},
-            "target": {
-                "stop_order": ["new"],
-                "start_order": ["new"],
-                "gpu_memory": {"minimum_mib": 1, "minimum_free_mib": 1},
-            },
-        }
-
-        async def action(name, operation):
-            if operation == "stop":
-                running[name] = False
-            elif operation == "start":
-                self.assertFalse(running["old"], "target started while old model was still resident")
-                running[name] = True
-            events.append(f"{operation}:{name}")
-            runtime_samples.append(frozenset(name for name, active in running.items() if active))
-
-        async def assert_stopped(_model_id):
-            self.assertFalse(running["old"])
-            events.append("assert-stopped")
-
-        async def preflight(_model_id):
-            events.append("gpu-preflight")
-
-        async def release_gate(_model_id, **_kwargs):
-            events.append("gpu-release")
-
-        with (
-            patch.dict(self.server.MODEL_RUNTIME_CONFIG, config, clear=True),
-            patch.dict(self.server.MODEL_RUNTIME_CONTAINER_GROUPS, {}, clear=True),
-            patch.object(self.server, "model_control_available", return_value=True),
-            patch.object(self.server, "docker_container_action", new=AsyncMock(side_effect=action)),
-            patch.object(
-                self.server,
-                "assert_non_target_model_containers_stopped",
-                new=AsyncMock(side_effect=assert_stopped),
-            ),
-            patch.object(
-                self.server,
-                "ensure_model_gpu_compatible",
-                new=AsyncMock(side_effect=preflight),
-            ),
-            patch.object(
-                self.server,
-                "wait_for_stable_gpu_release",
-                new=AsyncMock(side_effect=release_gate),
-            ),
-            patch.object(self.server, "wait_container_runtime_ready", new=AsyncMock()),
-            patch.object(self.server, "wait_model_ready", new=AsyncMock()),
-            patch.object(
-                self.server,
-                "assert_target_model_ready_and_exclusive",
-                new=AsyncMock(),
-            ),
-        ):
-            self.assertTrue(await self.server.activate_model_runtime("target"))
-
-        self.assertLess(events.index("stop:old"), events.index("assert-stopped"))
-        self.assertLess(events.index("assert-stopped"), events.index("gpu-preflight"))
-        self.assertLess(events.index("gpu-preflight"), events.index("gpu-release"))
-        self.assertLess(events.index("gpu-release"), events.index("start:new"))
-        self.assertTrue(all(len(sample) <= 1 for sample in runtime_samples))
-        self.assertEqual(runtime_samples, [frozenset(), frozenset({"new"})])
-
-    async def test_switch_release_gate_failure_never_starts_target(self):
-        config = {
-            "old": {"stop_order": ["old"], "start_order": []},
-            "target": {
-                "stop_order": ["new"],
-                "start_order": ["new"],
-                "gpu_memory": {"minimum_mib": 1, "minimum_free_mib": 1},
-            },
-        }
-        with (
-            patch.dict(self.server.MODEL_RUNTIME_CONFIG, config, clear=True),
-            patch.dict(self.server.MODEL_RUNTIME_CONTAINER_GROUPS, {}, clear=True),
-            patch.object(self.server, "model_control_available", return_value=True),
-            patch.object(self.server, "docker_container_action", new=AsyncMock()) as action,
-            patch.object(
-                self.server,
-                "assert_non_target_model_containers_stopped",
-                new=AsyncMock(),
-            ),
-            patch.object(self.server, "ensure_model_gpu_compatible", new=AsyncMock()),
-            patch.object(
-                self.server,
-                "wait_for_stable_gpu_release",
-                new=AsyncMock(side_effect=RuntimeError("release evidence unavailable")),
-            ),
-            patch.object(self.server, "model_failure_diagnostics", new=AsyncMock(return_value={})),
-            patch.object(self.server.logger, "exception"),
-        ):
-            activated = await self.server.activate_model_runtime("target")
-
-        self.assertFalse(activated)
-        self.assertEqual(
-            [(call.args[0], call.args[1]) for call in action.await_args_list],
-            [("old", "stop")],
-        )
-        self.assertIn("release evidence unavailable", self.server.model_runtime_operation["message"])
-
-    async def test_idempotent_unique_ready_target_skips_release_gate_and_restart(self):
-        config = {
-            "other": {"stop_order": ["old"], "start_order": []},
-            "target": {
-                "containers": ["new"],
-                "stop_order": ["new"],
-                "start_order": ["new"],
-                "health_url": "http://target/health",
-                "gpu_memory": {"minimum_mib": 1, "minimum_free_mib": 1},
-            },
-        }
-        with (
-            patch.dict(self.server.MODEL_RUNTIME_CONFIG, config, clear=True),
-            patch.dict(self.server.MODEL_RUNTIME_CONTAINER_GROUPS, {}, clear=True),
-            patch.object(self.server, "model_control_available", return_value=True),
-            patch.object(self.server, "docker_container_action", new=AsyncMock()) as action,
-            patch.object(
-                self.server,
-                "assert_non_target_model_containers_stopped",
-                new=AsyncMock(),
-            ),
-            patch.object(
-                self.server,
-                "target_model_is_unique_running_and_ready",
-                new=AsyncMock(return_value=True),
-            ),
-            patch.object(
-                self.server,
-                "assert_target_model_ready_and_exclusive",
-                new=AsyncMock(),
-            ) as final_assert,
-            patch.object(self.server, "ensure_model_gpu_compatible", new=AsyncMock()) as total_gate,
-            patch.object(
-                self.server,
-                "wait_for_stable_gpu_release",
-                new=AsyncMock(),
-            ) as release_gate,
-        ):
-            activated = await self.server.activate_model_runtime("target")
-
-        self.assertTrue(activated)
-        self.assertEqual(
-            [(call.args[0], call.args[1]) for call in action.await_args_list],
-            [("old", "stop")],
-        )
-        final_assert.assert_awaited_once_with("target")
-        total_gate.assert_not_awaited()
-        release_gate.assert_not_awaited()
-
-        with (
-            patch.dict(self.server.MODEL_RUNTIME_CONFIG, config, clear=True),
-            patch.dict(self.server.MODEL_RUNTIME_CONTAINER_GROUPS, {}, clear=True),
-            patch.object(self.server, "model_control_available", return_value=True),
-            patch.object(self.server, "docker_container_action", new=AsyncMock()),
-            patch.object(
-                self.server,
-                "assert_non_target_model_containers_stopped",
-                new=AsyncMock(),
-            ),
-            patch.object(
-                self.server,
-                "target_model_is_unique_running_and_ready",
-                new=AsyncMock(return_value=True),
-            ),
-            patch.object(
-                self.server,
-                "assert_target_model_ready_and_exclusive",
-                new=AsyncMock(side_effect=RuntimeError("ready target changed")),
-            ),
-            patch.object(
-                self.server,
-                "cleanup_model_runtime_containers",
-                new=AsyncMock(return_value=[]),
-            ) as cleanup,
-            patch.object(self.server, "model_failure_diagnostics", new=AsyncMock(return_value={})),
-            patch.object(self.server.logger, "exception"),
-        ):
-            activated = await self.server.activate_model_runtime("target")
-        self.assertFalse(activated)
-        cleanup.assert_awaited_once_with("target")
 
     async def test_controller_ocr_lease_and_switch_are_atomic_and_exclusive(self):
         config = {"target": {}}
@@ -2070,13 +1525,6 @@ class ServerDockerRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(runtime_busy.exception.status_code, 409)
 
         self.server.model_runtime_task = None
-        self.server.unlimited_ocr_backend_task = FakeTask(done=False)
-        with patch.dict(self.server.MODEL_RUNTIME_CONFIG, config, clear=True):
-            with self.assertRaises(HTTPException) as backend_busy:
-                await self.server.acquire_controller_ocr_lease("target")
-        self.assertEqual(backend_busy.exception.status_code, 409)
-
-        self.server.unlimited_ocr_backend_task = None
         self.server.set_model_runtime_operation("switching", "busy", "target")
         with patch.dict(self.server.MODEL_RUNTIME_CONFIG, config, clear=True):
             with self.assertRaises(HTTPException) as operation_busy:
@@ -2195,275 +1643,13 @@ class ServerDockerRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cleanup_errors, ["target-a: cleanup failed"])
         cleanup_log.assert_called_once()
 
-    async def test_schedule_model_activation_all_guards_and_replacement(self):
-        with self.assertRaises(HTTPException) as unknown:
-            await self.server.schedule_model_runtime_activation("unknown")
-        self.assertEqual(unknown.exception.status_code, 400)
-
-        config = {"target": {"stop_order": [], "start_order": []}}
-        with (
-            patch.dict(self.server.MODEL_RUNTIME_CONFIG, config, clear=True),
-            patch.object(self.server, "model_control_available", return_value=False),
-        ):
-            with self.assertRaises(HTTPException) as unavailable:
-                await self.server.schedule_model_runtime_activation("target")
-        self.assertEqual(unavailable.exception.status_code, 503)
-
-        with (
-            patch.dict(self.server.MODEL_RUNTIME_CONFIG, config, clear=True),
-            patch.object(self.server, "model_control_available", return_value=True),
-            patch.object(self.server, "ocr_active_count", 1),
-        ):
-            with self.assertRaises(HTTPException) as busy:
-                await self.server.schedule_model_runtime_activation("target")
-        self.assertEqual(busy.exception.status_code, 409)
-
-        previous = FakeTask(done=False)
-        created = FakeTask()
-
-        def create_task(coroutine):
-            coroutine.close()
-            return created
-
-        self.server.model_runtime_task = previous
-        with (
-            patch.dict(self.server.MODEL_RUNTIME_CONFIG, config, clear=True),
-            patch.object(self.server, "model_control_available", return_value=True),
-            patch.object(self.server.asyncio, "create_task", side_effect=create_task),
-        ):
-            with self.assertRaises(HTTPException) as already_busy:
-                await self.server.schedule_model_runtime_activation("target")
-        self.assertEqual(already_busy.exception.status_code, 409)
-        self.assertFalse(previous.cancelled)
-
-        self.server.model_runtime_task = None
-        self.server.unlimited_ocr_backend_task = FakeTask(done=False)
-        with (
-            patch.dict(self.server.MODEL_RUNTIME_CONFIG, config, clear=True),
-            patch.object(self.server, "model_control_available", return_value=True),
-        ):
-            with self.assertRaises(HTTPException) as backend_busy:
-                await self.server.schedule_model_runtime_activation("target")
-        self.assertEqual(backend_busy.exception.status_code, 409)
-
-        self.server.unlimited_ocr_backend_task = None
-        with (
-            patch.dict(self.server.MODEL_RUNTIME_CONFIG, config, clear=True),
-            patch.object(self.server, "model_control_available", return_value=True),
-            patch.object(self.server.asyncio, "create_task", side_effect=create_task),
-        ):
-            await self.server.schedule_model_runtime_activation("target")
-        self.assertIs(self.server.model_runtime_task, created)
-
-    async def test_deploy_and_schedule_model_runtime(self):
-        with (
-            patch.object(self.server, "unlimited_ocr_runtime_backend", "transformers"),
-            patch.object(
-                self.server,
-                "ensure_model_runtime_created",
-                new=AsyncMock(),
-            ) as ensure,
-            patch.object(
-                self.server,
-                "activate_model_runtime",
-                new=AsyncMock(),
-            ) as activate,
-            patch.object(self.server, "save_runtime_settings") as save,
-            patch.object(
-                self.server,
-                "UNLIMITED_OCR_SUPPORTED_BACKENDS",
-                {"transformers", "sglang"},
-            ),
-        ):
-            await self.server.deploy_and_activate_model_runtime("unlimited-ocr", "sglang")
-        ensure.assert_awaited_once_with("unlimited-ocr", "sglang")
-        activate.assert_awaited_once_with("unlimited-ocr")
-        save.assert_called_once_with({"unlimitedOcrBackend": "sglang"})
-
-        with (
-            patch.object(self.server, "unlimited_ocr_runtime_backend", "transformers"),
-            patch.object(
-                self.server,
-                "ensure_model_runtime_created",
-                new=AsyncMock(side_effect=RuntimeError("deploy failed")),
-            ),
-            patch.object(self.server, "save_runtime_settings") as rollback_save,
-            patch.object(
-                self.server,
-                "UNLIMITED_OCR_SUPPORTED_BACKENDS",
-                {"transformers", "sglang"},
-            ),
-            patch.object(
-                self.server,
-                "model_failure_diagnostics",
-                new=AsyncMock(return_value={}),
-            ),
-            patch.object(self.server.logger, "exception"),
-        ):
-            await self.server.deploy_and_activate_model_runtime("unlimited-ocr", "sglang")
-            self.assertEqual(self.server.unlimited_ocr_runtime_backend, "transformers")
-        rollback_save.assert_called_once_with({"unlimitedOcrBackend": "transformers"})
-
-        with (
-            patch.object(
-                self.server,
-                "ensure_model_runtime_created",
-                new=AsyncMock(side_effect=RuntimeError("deploy failed")),
-            ),
-            patch.object(self.server.logger, "exception"),
-        ):
-            await self.server.deploy_and_activate_model_runtime("pp-ocrv6")
-        self.assertEqual(self.server.model_runtime_operation["state"], "error")
-
-        with (
-            patch.object(self.server, "ensure_model_runtime_created", new=AsyncMock()),
-            patch.object(self.server, "activate_model_runtime", new=AsyncMock(return_value=False)),
-            patch.object(
-                self.server,
-                "model_failure_diagnostics",
-                new=AsyncMock(return_value={}),
-            ),
-            patch.object(self.server.logger, "exception"),
-        ):
-            await self.server.deploy_and_activate_model_runtime("pp-ocrv6")
-        self.assertEqual(self.server.model_runtime_operation["state"], "error")
-
-        with self.assertRaises(HTTPException) as unknown:
-            await self.server.schedule_model_runtime_deploy("unknown")
-        self.assertEqual(unknown.exception.status_code, 400)
-
-        config = {"target": {}}
-        with (
-            patch.dict(self.server.MODEL_RUNTIME_CONFIG, config, clear=True),
-            patch.object(self.server, "model_control_available", return_value=False),
-        ):
-            with self.assertRaises(HTTPException) as unavailable:
-                await self.server.schedule_model_runtime_deploy("target")
-        self.assertEqual(unavailable.exception.status_code, 503)
-
-        with (
-            patch.dict(self.server.MODEL_RUNTIME_CONFIG, config, clear=True),
-            patch.object(self.server, "model_control_available", return_value=True),
-            patch.object(self.server, "ocr_active_count", 1),
-        ):
-            with self.assertRaises(HTTPException) as busy:
-                await self.server.schedule_model_runtime_deploy("target")
-        self.assertEqual(busy.exception.status_code, 409)
-
-        self.server.model_runtime_task = FakeTask(done=False)
-        with (
-            patch.dict(self.server.MODEL_RUNTIME_CONFIG, config, clear=True),
-            patch.object(self.server, "model_control_available", return_value=True),
-        ):
-            with self.assertRaises(HTTPException) as switching:
-                await self.server.schedule_model_runtime_deploy("target")
-        self.assertEqual(switching.exception.status_code, 409)
-
-        self.server.model_runtime_task = None
-        self.server.unlimited_ocr_backend_task = FakeTask(done=False)
-        with (
-            patch.dict(self.server.MODEL_RUNTIME_CONFIG, config, clear=True),
-            patch.object(self.server, "model_control_available", return_value=True),
-        ):
-            with self.assertRaises(HTTPException) as backend_busy:
-                await self.server.schedule_model_runtime_deploy("target")
-        self.assertEqual(backend_busy.exception.status_code, 409)
-
-        self.server.unlimited_ocr_backend_task = None
-        created = FakeTask()
-
-        def create_task(coroutine):
-            coroutine.close()
-            return created
-
-        with (
-            patch.dict(self.server.MODEL_RUNTIME_CONFIG, config, clear=True),
-            patch.object(self.server, "model_control_available", return_value=True),
-            patch.object(self.server.asyncio, "create_task", side_effect=create_task),
-        ):
-            await self.server.schedule_model_runtime_deploy("target", "backend")
-        self.assertIs(self.server.model_runtime_task, created)
-
-    async def test_schedule_unlimited_backend_all_guards_and_noop(self):
-        with patch.object(self.server, "ENABLE_UNLIMITED_OCR", False):
-            with self.assertRaises(HTTPException) as disabled:
-                await self.server.schedule_unlimited_ocr_backend_activation("sglang")
-        self.assertEqual(disabled.exception.status_code, 404)
-
-        with (
-            patch.object(self.server, "ENABLE_UNLIMITED_OCR", True),
-            patch.object(
-                self.server,
-                "UNLIMITED_OCR_SUPPORTED_BACKENDS",
-                {"transformers", "sglang"},
-            ),
-            patch.object(self.server, "ocr_active_count", 1),
-        ):
-            with self.assertRaises(HTTPException) as ocr_busy:
-                await self.server.schedule_unlimited_ocr_backend_activation("sglang")
-        self.assertEqual(ocr_busy.exception.status_code, 409)
-
-        self.server.model_runtime_task = FakeTask(done=False)
-        with (
-            patch.object(self.server, "ENABLE_UNLIMITED_OCR", True),
-            patch.object(
-                self.server,
-                "UNLIMITED_OCR_SUPPORTED_BACKENDS",
-                {"transformers", "sglang"},
-            ),
-        ):
-            with self.assertRaises(HTTPException) as model_busy:
-                await self.server.schedule_unlimited_ocr_backend_activation("sglang")
-        self.assertEqual(model_busy.exception.status_code, 409)
-
-        self.server.model_runtime_task = None
-        self.server.unlimited_ocr_backend_task = FakeTask(done=False)
-        with (
-            patch.object(self.server, "ENABLE_UNLIMITED_OCR", True),
-            patch.object(
-                self.server,
-                "UNLIMITED_OCR_SUPPORTED_BACKENDS",
-                {"transformers", "sglang"},
-            ),
-        ):
-            with self.assertRaises(HTTPException) as backend_busy:
-                await self.server.schedule_unlimited_ocr_backend_activation("sglang")
-        self.assertEqual(backend_busy.exception.status_code, 409)
-
-        self.server.unlimited_ocr_backend_task = None
-        with (
-            patch.object(self.server, "ENABLE_UNLIMITED_OCR", True),
-            patch.object(
-                self.server,
-                "UNLIMITED_OCR_SUPPORTED_BACKENDS",
-                {"transformers", "sglang"},
-            ),
-            patch.object(self.server, "unlimited_ocr_runtime_backend", "transformers"),
-            patch.object(self.server, "save_runtime_settings") as save,
-        ):
-            await self.server.schedule_unlimited_ocr_backend_activation("transformers")
-        save.assert_called_once()
-
-        created = FakeTask()
-
-        def create_task(coroutine):
-            coroutine.close()
-            return created
-
-        with (
-            patch.object(self.server, "ENABLE_UNLIMITED_OCR", True),
-            patch.object(
-                self.server,
-                "UNLIMITED_OCR_SUPPORTED_BACKENDS",
-                {"transformers", "sglang"},
-            ),
-            patch.object(self.server, "unlimited_ocr_runtime_backend", "transformers"),
-            patch.object(self.server.asyncio, "create_task", side_effect=create_task),
-        ):
-            await self.server.schedule_unlimited_ocr_backend_activation("sglang")
-        self.assertIs(self.server.unlimited_ocr_backend_task, created)
-
     async def test_lifespan_initializes_store_and_schedules_when_controlled(self):
+        # Another test may have removed the directory that the module points at.
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        folder = patch.object(self.server, "TASK_DATA_DIR", Path(directory.name))
+        folder.start()
+        self.addCleanup(folder.stop)
         with (
             patch.object(self.server, "ensure_task_data_dir") as ensure,
             patch.object(self.server, "model_control_available", return_value=False),

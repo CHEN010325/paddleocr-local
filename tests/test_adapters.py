@@ -76,9 +76,10 @@ class UnlimitedOcrAdapterTests(unittest.TestCase):
             self.adapter.decode_base64_payload(f"data:application/pdf;base64,{encoded}"),
             b"%PDF-1.4\n",
         )
-        self.assertEqual(self.adapter.infer_file_type(b"%PDF-1.4\n", None), 0)
-        self.assertEqual(self.adapter.infer_file_type(b"image", None), 1)
-        self.assertEqual(self.adapter.infer_file_type(b"image", 0), 0)
+        self.assertEqual(self.adapter.resolve_file_type(b"%PDF-1.4\n", None), 0)
+        self.assertEqual(self.adapter.resolve_file_type(b"\xef\xbb\xbf\n%PDF-1.4\n", None), 0)
+        self.assertEqual(self.adapter.resolve_file_type(b"image", None), 1)
+        self.assertEqual(self.adapter.resolve_file_type(b"image", 0), 0)
         with self.assertRaises(HTTPException):
             self.adapter.decode_base64_payload("invalid!")
 
@@ -131,20 +132,20 @@ class UnlimitedOcrAdapterTests(unittest.TestCase):
 
     def test_stream_delta_and_collection_ignore_malformed_events(self):
         self.assertEqual(
-            self.adapter.parse_stream_delta(
-                'data: {"choices":[{"delta":{"content":"Hello"}}]}'
+            self.adapter.read_sglang_event(
+                'data: {"choices":[{"delta":{"content":"Hello"}}]}', {}
             ),
             "Hello",
         )
-        self.assertEqual(self.adapter.parse_stream_delta("event: ping"), "")
-        self.assertEqual(self.adapter.parse_stream_delta("data: not-json"), "")
+        self.assertEqual(self.adapter.read_sglang_event("event: ping", {}), "")
+        self.assertEqual(self.adapter.read_sglang_event("data: not-json", {}), "")
 
         response = _StreamingResponse(
             [
                 "event: ping",
                 'data: {"choices":[{"delta":{"content":"Hello "}}]}',
                 "data: malformed",
-                'data: {"choices":[{"delta":{"content":"world"}}]}',
+                'data: {"choices":[{"delta":{"content":"world"},"finish_reason":"stop"}]}',
                 "data: [DONE]",
             ]
         )

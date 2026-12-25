@@ -5,7 +5,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { JSDOM } from 'jsdom';
-import { marked } from 'marked';
+import * as marked from 'marked';
 import createDOMPurify from 'dompurify';
 
 
@@ -13,7 +13,6 @@ const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const html = fs.readFileSync(path.join(rootDir, 'static', 'index.html'), 'utf8');
 const app = fs.readFileSync(path.join(rootDir, 'static', 'app.js'), 'utf8');
 const i18n = fs.readFileSync(path.join(rootDir, 'static', 'i18n.js'), 'utf8');
-const appFunctionNames = [...app.matchAll(/^function\s+([A-Za-z_$][\w$]*)\s*\(/gm)].map((match) => match[1]);
 
 const ovisLayoutLabels = {
     abstract: ['摘要', 'Abstract'], algorithm: ['算法', 'Algorithm'],
@@ -148,7 +147,6 @@ test('non-Unlimited model rendering copying and batch preparation preserve liter
         window.nativeOwner = { modelId, markdown: window.literalDet, images: {}, ocrResults: [] };
         for (const expression of [
             'normalizeOCRMarkdown(window.literalDet,window.nativeOwner)',
-            'prepareMarkdownForRender(window.literalDet,window.nativeOwner)',
             'embedTaskImagesInMarkdown(window.nativeOwner)',
             'activeResultCopyText(window.nativeOwner)',
             "prepareBatchResult({markdown:window.literalDet},'batch',{},window.nativeOwner).markdown"
@@ -213,10 +211,11 @@ test('real Markdown renderer and sanitizer preserve all24 content and semantic H
         `<section data-category="${category}"><p>SENTINEL_${category}</p>${content[category] || '<p>正文 CONTENT</p>'}</section>`
     ).join('\n\n') + '<script>window.unsafe=true</script>';
     window.full24Markdown = markdown;
-    window.eval('els.markdownView.innerHTML = renderMarkdownHtml(prepareMarkdownForRender(window.full24Markdown))');
+    window.eval('els.markdownView.innerHTML = renderMarkdownHtml(normalizeOCRMarkdown(window.full24Markdown))');
     const view = window.document.getElementById('markdown-view');
-    for (const category of Object.keys(ovisLayoutLabels)) {
-        assert.ok(view.querySelector(`[data-category="${category}"]`)?.textContent.includes(`SENTINEL_${category}`), category);
+    const sections = Array.from(view.querySelectorAll('section'), section => section.textContent);
+    for (const [index, category] of Object.keys(ovisLayoutLabels).entries()) {
+        assert.ok(sections[index].includes(`SENTINEL_${category}`), category);
     }
     assert.equal(view.querySelectorAll('h1,h2,table,pre').length, 4);
     assert.equal(view.querySelectorAll('img').length, 5);
@@ -289,11 +288,11 @@ test('footnotes and sidebar text survive by default and can be explicitly exclud
     await boot(window);
     for (const [label, id] of [['footnote', 'ignore-footnote-switch'], ['aside_text', 'ignore-aside-switch']]) {
         assert.equal(window.eval(`currentParsingSettingsSnapshot().markdownIgnoreLabels.includes('${label}')`), false);
-        assert.equal(window.eval(`isIgnoredLayoutLabel('${label}')`), false);
+        assert.equal(window.eval(`ignoredLayoutLabels(null).has('${label}')`), false);
         const before = window.eval('officialLayoutRenderContext({id:"test"})');
         window.document.getElementById(id).checked = true;
         assert.equal(window.eval(`currentParsingSettingsSnapshot().markdownIgnoreLabels.includes('${label}')`), true);
-        assert.equal(window.eval(`isIgnoredLayoutLabel('${label}')`), true);
+        assert.equal(window.eval(`ignoredLayoutLabels(null).has('${label}')`), true);
         assert.notEqual(window.eval('officialLayoutRenderContext({id:"test"})'), before);
         window.document.getElementById(id).checked = false;
     }
@@ -403,8 +402,8 @@ function createBrowser(fetchOverride = null, withI18n = true) {
             })
         }
     };
-    window.marked = { parse: (value) => `<p>${value}</p>` };
-    window.DOMPurify = { sanitize: (value) => value };
+    window.marked = marked;
+    window.DOMPurify = createDOMPurify(window);
     window.hljs = { highlightElement() {} };
     window.renderMathInElement = () => {};
     window.JSZip = class {
@@ -476,6 +475,10 @@ function createBrowser(fetchOverride = null, withI18n = true) {
     return { dom, window, runtime, task };
 }
 
+
+async function settle(ms = 0) {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 async function boot(window) {
     window.document.dispatchEvent(new window.Event('DOMContentLoaded', { bubbles: true }));
@@ -741,7 +744,7 @@ test('retrying the first failed Ovis batch preserves frozen options and benchmar
       callOCR=async(batch,task)=>{window.retriedOptions=JSON.parse(JSON.stringify(task.ovisOptions));return {markdown:'done',images:{},originalImages:{'old.jpg':'PAGE_ORIGINAL'},originalMarkdown:'MODEL_PAGE_RAW',layoutParsingResults:[]}};
       prepareFailedBatchesForRetry(window.firstFailed);
     `);
-    await window.eval('processTask(window.firstFailed,{confirmCompleted:false})');
+    await window.eval('processTask(window.firstFailed,{confirmCompleted:false,keepOptions:true})');
     assert.deepEqual(Array.from(window.retriedOptions.taskOptions.fields),['total']);
     assert.equal(window.firstFailed.benchmark.parsingSettings.useChartRecognition,false);
     assert.equal(window.firstFailed.ovisResult.originalImages['first/old.jpg'],'PAGE_ORIGINAL');
@@ -835,6 +838,43 @@ test('GPU preflight panel shows runnable models, low-VRAM settings, and startup 
     assert.ok(panel.classList.contains('error'));
     dom.window.close();
 });
+test('model panel shows image downloads, warnings, and why a GPU does not fit', async () => {
+    const { dom, window } = createBrowser();
+    await boot(window);
+    window.eval(`
+      availableModels=[{id:'unlimited-ocr',label:'Unlimited-OCR-2'},{id:'pp-ocrv6',label:'PP-OCRv6'}];
+      selectedModelId='unlimited-ocr';
+      modelRuntime={
+        operation:{state:'switching',targetModelId:'unlimited-ocr',progress:{action:'pull',detail:'1.5 / 9.0 GB'}},
+        models:{'unlimited-ocr':{ready:false,state:'missing'}}
+      };
+      renderGpuPreflightPanel();
+    `);
+    const panel = window.document.getElementById('gpu-preflight-panel');
+    assert.equal(panel.textContent, '正在下载模型镜像：1.5 / 9.0 GB');
+    assert.ok(!panel.classList.contains('hidden') && panel.classList.contains('problem'));
+    window.eval(`
+      modelRuntime.operation={state:'ready',targetModelId:'unlimited-ocr',progress:null,warning:'older image stays in use'};
+      modelRuntime.gpuPreflight={status:'unavailable',reason:'no driver'};
+      renderGpuPreflightPanel();
+    `);
+    assert.match(panel.textContent, /older image stays in use.*no driver/);
+    window.eval(`
+      modelRuntime.gpuPreflight={status:'ready',gpus:[{name:'GTX',totalMiB:24576,freeMiB:24000}],models:{
+        'unlimited-ocr':{supported:false,minimumMiB:11264,reason:'its compute capability is 7.5'}}};
+      renderGpuPreflightPanel();
+    `);
+    assert.match(panel.textContent, /不能在此显卡启动：its compute capability is 7\.5/);
+    window.eval("selectedModelId='pp-ocrv6'; modelRuntime.gpuPreflight=null; renderGpuPreflightPanel()");
+    assert.ok(panel.classList.contains('hidden') && panel.textContent === '');
+
+    for (const [state, text] of [['unhealthy', /运行异常/], ['error', /运行异常/], ['generation-mismatch', /需要重新部署/]]) {
+        window.eval(`modelRuntime={models:{'pp-ocrv6':{ready:false,state:'${state}'}}}`);
+        assert.equal(window.eval("modelRuntimeDotClass('pp-ocrv6')"), 'dot error');
+        assert.match(window.eval("modelRuntimeStatusText(availableModels[1])"), text);
+    }
+    dom.window.close();
+});
 test('processing orchestration, OCR streaming, PDF rendering, and edit actions execute', async () => {
     const { dom, window, runtime } = createBrowser();
     await boot(window);
@@ -925,7 +965,6 @@ test('processing orchestration, OCR streaming, PDF rendering, and edit actions e
         })};
     `);
     await evaluate("renderPdfDocument(sourceRenderToken)");
-    await evaluate("renderPDFPageDataUrl(currentPdf,1,1)");
     evaluate("scrollPdfPageIntoView(1); handleSourceViewerScroll(); restoreSourceScrollAnchor({page:1,pageOffset:0,horizontalRatio:0})");
 
     evaluate(`
@@ -966,7 +1005,7 @@ test('DOM-backed rendering and utility branches execute with realistic elements'
     evaluate("renderTaskList(); renderSource(getActiveTask()); renderResultPane(getActiveTask())");
     evaluate("updatePdfControls(); resetResultScrollPositions(); captureResultScrollState()");
     evaluate("ensureJsonVirtualDom(); cacheJsonLines('a\\nb'); renderVisibleJsonLines()");
-    evaluate("renderMarkdownHtml('# title\\n\\ntext'); prepareMarkdownForRender('$$x$$')");
+    evaluate("renderMarkdownHtml('# title\\n\\ntext')");
     evaluate("emptyDropZoneHtml(); emptyResultText(getActiveTask()); taskVisualStatus(getActiveTask())");
 
     const modelSelect = window.document.getElementById('model-select');
@@ -1023,10 +1062,10 @@ test('HPD-Parsing normalized boxes align overlays with the rendered source page'
     assert.deepEqual(result, {
         pageWidth: 1000,
         pageHeight: 1000,
-        left: '93.5px',
-        top: '70.4px',
-        width: '664.7px',
-        height: '75.9px',
+        left: '11%',
+        top: '6.4%',
+        width: '78.2%',
+        height: '6.9%',
         progress: 0.0985
     });
     dom.window.close();
@@ -1138,15 +1177,15 @@ test('task, PDF, OCR, visual editor, and official-layout workflows execute', { t
     evaluate("isUnlimitedOCRResult({parser:'unlimited-ocr'}); looksLikeUnlimitedOCRNormalizedBox([1,2,3,4],1024,1024)");
     evaluate("layoutCoordinateBoundsForBlock({parser:'unlimited-ocr'},{width:1024,height:1024},[1,2,3,4])");
     evaluate("unlimitedOCRSourceBoundsForBox([1,2,3,4],1024,1024)");
-    evaluate("isIgnoredLayoutLabel('header'); isIgnoredLayoutLabel('text'); isVisualLayoutLabel('image'); fallbackBlockContent({label:'image'})");
+    evaluate("isVisualLayoutLabel('image'); fallbackBlockContent({label:'image'})");
     evaluate("rewriteBlockImageSources('![x](img.jpg)',window.testResult,getActiveTask()); imageValueToSrc('http://x'); imageValueToSrc('ocr_images/x.jpg')");
     evaluate("collectLayoutBlocks(getActiveTask()); visibleLinkedLayoutEntries(); findNearestLinkedEntryInResult(); findNearestLinkedEntryInSource()");
     evaluate("layoutBlockCenterProgress({bbox:[0,0,100,100],pageHeight:1000}); collectMarkdownBlockElements(els.markdownView)");
-    evaluate("isMarkdownImageBlock(document.createElement('p')); isFigureTitleText('Figure 1'); isAlgorithmText('Algorithm 1')");
+    evaluate("isMarkdownImageBlock(document.createElement('p')); isFigureTitleText('Figure 1')");
     evaluate("matchScore('hello world','hello'); normalizeMatchText(' Hello, World! ')");
     evaluate("layoutLabelText('image_caption'); layoutLabelText('unknown')");
 
-    evaluate("rebuildTaskResultFromCompletedBatches(getActiveTask()); appendTaskMarkdown(getActiveTask(),'more')");
+    evaluate("rebuildTaskResultFromCompletedBatches(getActiveTask())");
     evaluate("isStreamStatusMarkdown('**Unlimited-OCR-2 status**'); rebuildTaskMarkdownFromBatches(getActiveTask())");
     evaluate("refreshTaskUi(getActiveTask(),{autoFollow:true}); followStreamingResult({pageNumber:1,pageProgress:.5})");
     evaluate("scrollSourceToStreamingPosition({pageNumber:1,pageProgress:.5,bbox:[1,2,3,4],pageWidth:1000,pageHeight:1000})");
@@ -1233,7 +1272,6 @@ test('remaining event callbacks, linked overlays, batching, and error paths exec
         scrollSourceToLayoutBlock(block);
         scrollResultToLinkedEntry(linkedLayoutEntries[0]);
         findBestLayoutBlock('Title',blocks);
-        findNextLayoutBlockByLabel(blocks,0,'title');
         showSourceHighlight(block);
         showPPOCRSourceHighlight({box:[10,10,200,50],pageWidth:1000,pageHeight:1000,sourcePage:1});
         const toolbar=createPPOCRFloatingToolbar();
@@ -1301,7 +1339,7 @@ test('remaining event callbacks, linked overlays, batching, and error paths exec
     evaluate("getTaskSourceBytes=async()=>new Uint8Array([1,2,3])");
     await evaluate("ensureBatchPayload(window.pdfTask,window.pdfTask.batches[0])").catch(() => null);
 
-    evaluate("stashMathSegments('before $$x^2$$ after \\\\(y\\\\)'); mathToken(0)");
+    evaluate("stashMathSegments('before $$x^2$$ after \\\\(y\\\\)')");
 
     class ErrorReader {
         readAsDataURL() {
@@ -1411,7 +1449,6 @@ test('model, persistence, upload, result, and OCR failure branch matrix executes
       shouldResumeTask({status:'processing'});
       rebuildTaskResultFromCompletedBatches({batches:[],markdown:''});
       rebuildTaskResultFromCompletedBatches({batches:[{status:'completed',markdown:'x'}],markdown:'',images:null,ocrResults:null});
-      appendTaskMarkdown({},''); appendTaskMarkdown({markdown:'a'},'b');
     `);
 
     window.fetch = async () => new Response('', { status: 200 });
@@ -1433,52 +1470,6 @@ test('model, persistence, upload, result, and OCR failure branch matrix executes
     await ignore("callStreamingUnlimitedOCR({id:'b',label:'b',markdown:''},{images:{},batches:[],markdown:''},new FormData(),{endpoint:'/u'})");
     window.fetch = async () => new Response('', { status: 500 });
     await ignore("callOCRWithoutStreaming(new FormData(),{endpoint:'/u'})");
-    dom.window.close();
-});
-
-
-test('public helper defensive-input matrix does not leave untested guards', async () => {
-    const { dom, window } = createBrowser();
-    await boot(window);
-    window.__functionNames = appFunctionNames;
-    await window.eval(`
-        (async () => {
-            const element = document.createElement('div');
-            element.innerHTML = '<p>text<img src="data:image/png;base64,AA=="></p>';
-            document.body.append(element);
-            const task = {
-                id:'matrix',name:'m.pdf',sourceKind:'pdf',sourceUrl:'/api/tasks/task-1/source',
-                size:1,pageCount:2,status:'pending',modelId:'paddleocr-vl-1.8',
-                batches:[],images:{},ocrResults:[],markdown:''
-            };
-            const block = {label:'text',bbox:[1,2,3,4],page:1,pageWidth:1000,pageHeight:1000,content:'text'};
-            const values = [
-                [],
-                [undefined],
-                [null],
-                [''],
-                [0],
-                [{}],
-                [[]],
-                [task],
-                [element],
-                [block],
-                [1, 2, 3],
-                [{}, {}, {}]
-            ];
-            for (const name of window.__functionNames) {
-                let fn;
-                try { fn = eval(name); } catch { continue; }
-                for (const args of values) {
-                    try {
-                        const result = fn(...args);
-                        if (result && typeof result.catch === 'function') result.catch(() => {});
-                    } catch {}
-                }
-            }
-            await new Promise((resolve) => setTimeout(resolve, 20));
-        })()
-    `);
     dom.window.close();
 });
 
@@ -2012,8 +2003,6 @@ test('markdown-to-layout matching, linked entry ranking, and activation alternat
     }
     evaluate(`
       const blocks=collectLayoutBlocks(window.layoutTask);
-      findNextLayoutBlockByLabel(blocks,0,['image']);
-      findNextLayoutBlockByLabel(blocks,99,['none']);
       findBestLayoutBlock('Title exact',blocks,0);
       findBestLayoutBlock('missing unrelated words',blocks,0);
       matchScore('same','same');
@@ -2657,7 +2646,6 @@ test('remaining stateful branch matrix covers races, failures, and rendering fal
       tasks=[{id:'layout',modelId:'unlimited-ocr',ocrResults:layoutTask.ocrResults}];activeTaskId='layout';
       els.markdownView.replaceChildren(...host.children);linkMarkdownToSourceBlocks(tasks[0]);
       matchScore('','');findBestLayoutBlock('x',[{text:'x'},{text:'x'}],0);
-      findNextLayoutBlockByLabel([{label:''},{label:'image'}],0,['image']);
     `);
 
     ev(`
@@ -3263,7 +3251,7 @@ test('OCR batches use the task parsing snapshot instead of mutable live controls
 });
 
 
-test('ordinary OCR and model switching lock all history mutations in logic and UI', async () => {
+test('parsing protects its own task, and any activity keeps the history from being cleared', async () => {
     const { dom, window } = createBrowser();
     await boot(window);
     window.eval(`
@@ -3285,7 +3273,7 @@ test('ordinary OCR and model switching lock all history mutations in logic and U
     assert.equal(window.eval('activeOcrAbortController.signal.aborted'), true);
     assert.equal(window.document.getElementById('clear-history-btn').disabled, true);
     assert.equal(window.document.querySelector('.task-delete').disabled, true);
-    await window.eval("deleteTask('task-1')");
+    window.document.querySelector('.task-delete').click();
     await window.eval('clearHistory()');
 
     window.__resolveModelReady(false);
@@ -3296,32 +3284,27 @@ test('ordinary OCR and model switching lock all history mutations in logic and U
 
     window.eval('isProcessing=true;updateActionState(getActiveTask())');
     assert.equal(window.document.getElementById('clear-history-btn').disabled, true);
-    assert.equal(window.document.querySelector('.task-delete').disabled, true);
-    await window.eval("deleteTask('task-1')");
+    assert.equal(window.document.querySelector('.task-delete').disabled, false);
     await window.eval('clearHistory()');
 
     window.eval('isProcessing=false;modelSwitchInFlight=true;updateActionState(getActiveTask())');
     assert.equal(window.document.getElementById('clear-history-btn').disabled, true);
-    assert.equal(window.document.querySelector('.task-delete').disabled, true);
-    await window.eval("deleteTask('task-1')");
+    assert.equal(window.document.querySelector('.task-delete').disabled, false);
     await window.eval('clearHistory()');
 
     window.eval('modelSwitchInFlight=false;unlimitedOcrBackendSwitchInFlight=true;updateActionState(getActiveTask())');
     assert.equal(window.document.getElementById('clear-history-btn').disabled, true);
-    assert.equal(window.document.querySelector('.task-delete').disabled, true);
+    assert.equal(window.document.querySelector('.task-delete').disabled, false);
 
     window.eval('unlimitedOcrBackendSwitchInFlight=false;modelRuntime.ocrActiveCount=1;updateActionState(getActiveTask())');
     assert.equal(window.document.getElementById('clear-history-btn').disabled, true);
-    assert.equal(window.document.querySelector('.task-delete').disabled, true);
+    assert.equal(window.document.querySelector('.task-delete').disabled, false);
 
     assert.equal(window.__destructiveCalls, 0);
     assert.equal(window.__confirmCalls, 0);
     assert.deepEqual(Array.from(window.__alerts), [
-        '当前正在解析或切换模型，完成后再删除任务。',
         '当前正在解析或切换模型，完成后再清空历史。',
-        '当前正在解析或切换模型，完成后再删除任务。',
         '当前正在解析或切换模型，完成后再清空历史。',
-        '当前正在解析或切换模型，完成后再删除任务。',
         '当前正在解析或切换模型，完成后再清空历史。'
     ]);
 
@@ -3769,7 +3752,7 @@ test('a failed reparse never replaces the completed, edited document on disk or 
     } finally { dom.window.close(); }
 });
 
-test('an unsaved OCR batch remains retryable and never publishes a completed page count', async () => {
+test('a batch that cannot be saved is not repeated and not reported as saved', async () => {
     const {dom, window}=await processingBrowser();
     try {
         window.eval(`
@@ -3779,19 +3762,17 @@ test('an unsaved OCR batch remains retryable and never publishes a completed pag
                 return window.normalSave(task, options);
             };
         `);
-        assert.equal(await window.eval("processTask(window.taskUnderTest)"), false);
+        assert.equal(await window.eval("processTask(window.taskUnderTest)"), true);
         const task = window.taskUnderTest;
-        assert.equal(task.status, 'error');
-        assert.match(task.error, /disk full/);
-        assert.equal(task.batches[0].status, 'error');
-        assert.equal(task.ocrResults.length, 0);
-        assert.equal(Object.keys(task.images).length, 0);
-        assert.equal(task.markdown, '');
+        assert.equal(task.ocrResults.length, 1);
+        assert.match(task.markdown, /new/);
+        // The stored task must not claim pages whose text is missing.
         assert.equal(window.writes.at(-1).completedPages, 0);
         window.eval('saveTaskToServer=window.normalSave');
-        assert.equal(await window.eval("processTask(window.taskUnderTest)"), true);
-        assert.equal(task.completedPages, 1);
-        assert.equal(task.ocrResults.length, 1);
+        window.document.querySelector('#notice .secondary-button').click();
+        await settle();
+        assert.equal(window.writes.at(-1).completedPages, 1);
+        assert.equal(window.writes.at(-1).ocrResults.length, 1);
     } finally { dom.window.close(); }
 });
 
@@ -3869,16 +3850,26 @@ test('Markdown save keeps the draft editable on failure and commits only after s
     } finally { dom.window.close(); }
 });
 
-test('a failed final replacement restores the previous completed document', async () => {
+test('a new result that cannot be saved stays available until saving works again', async () => {
     const {dom,window}=await processingBrowser();
     try {
         const task = window.taskUnderTest;
         Object.assign(task,{markdown:'persisted',status:'completed'});
-        window.eval("saveTaskToServer=async()=>{throw new Error('disk full')}");
-        assert.equal(await window.eval('processTask(window.taskUnderTest)'),false);
-        assert.equal(task.markdown,'persisted');
-        assert.equal(task.status,'completed');
+        window.eval("window.normalSave=saveTaskToServer;saveTaskToServer=async()=>{throw new Error('disk full')}");
+        assert.equal(await window.eval('processTask(window.taskUnderTest)'),true);
+        assert.match(task.markdown,/new/);
         assert.equal(window.eval('processingTaskId'),null);
+        const notice = window.document.getElementById('notice');
+        assert.match(notice.textContent,/disk full/);
+        const leaving = new window.Event('beforeunload',{cancelable:true});
+        window.dispatchEvent(leaving);
+        assert.equal(leaving.defaultPrevented,true);
+        window.eval('saveTaskToServer=async(task,options)=>{await window.normalSave(task,options);unsavedTasks.delete(task.id)}');
+        notice.querySelector('.secondary-button').click();
+        await settle();
+        assert.match(window.writes.at(-1).markdown,/new/);
+        assert.equal(notice.classList.contains('hidden'),true);
+        assert.equal(window.eval('unsavedTasks.size'),0);
     } finally { dom.window.close(); }
 });
 
@@ -4194,5 +4185,1429 @@ test('PP paired PDF scroll uses complete image pages only and leaves JSON indepe
         window.eval(change);
         assert.equal(window.ppScrollAllowed(), false, change);
     }
+    dom.window.close();
+});
+
+test('an unclosed dollar sign before many LaTeX commands does not freeze the page', async () => {
+    const { dom, window } = createBrowser();
+    await boot(window);
+    window.unclosed = '$' + '\\alpha'.repeat(5000);
+    const started = Date.now();
+    window.eval('renderMarkdownHtml(window.unclosed)');
+    assert.ok(Date.now() - started < 2000);
+    window.formulas = 'a $x_1$ b $\\frac{1}{2}$ c $a\\$b$ d';
+    const inline = window.eval('stashMathSegments(window.formulas).math');
+    assert.deepEqual(Array.from(inline), ['$x_1$', '$\\frac{1}{2}$', '$a\\$b$']);
+    window.formulas = '$ x '.repeat(20000) + '\\\\( $$ '.repeat(20000);
+    const scanned = Date.now();
+    window.eval('stashMathSegments(window.formulas)');
+    assert.ok(Date.now() - scanned < 2000);
+    dom.window.close();
+});
+
+test('prices are not mistaken for formulas', async () => {
+    const { dom, window } = createBrowser();
+    await boot(window);
+    const found = (text) => {
+        window.sample = text;
+        return Array.from(window.eval('stashMathSegments(window.sample).math'));
+    };
+    const samples = JSON.parse(fs.readFileSync(path.join(rootDir, 'tests/fixtures/inline_math.json'), 'utf8'));
+    for (const [text, formulas] of samples) assert.deepEqual(found(text), formulas, text);
+    dom.window.close();
+});
+
+test('a rendered price table keeps its cells while formulas beside it still render', async () => {
+    const { dom, window } = createBrowser();
+    await boot(window);
+    window.marked = marked;
+    window.DOMPurify = createDOMPurify(window);
+    window.eval(fs.readFileSync(path.join(rootDir, 'static/vendor/katex/katex.min.js'), 'utf8'));
+    window.eval(fs.readFileSync(path.join(rootDir, 'static/vendor/katex/contrib/auto-render.min.js'), 'utf8'));
+    const view = window.document.getElementById('markdown-view');
+    window.sample = '<table><tr><td>$1,234.00</td><td>$5,678.00</td><td>$x^2$</td></tr></table>\n\n'
+        + '| A | B |\n| --- | --- |\n| $5.00 | $6.00 |\n\n'
+        + 'From $5 million to $10 million, $y_1$ and $$z$$ PANDOCRMATHTOKEN99X\n\n`$a$`';
+    window.eval('els.markdownView.innerHTML=renderMarkdownHtml(window.sample);renderMathWhenReady(els.markdownView)');
+    const cells = Array.from(view.querySelectorAll('td'));
+    assert.equal(cells.length, 5);
+    assert.deepEqual([0, 1, 3, 4].map((index) => cells[index].textContent), ['$1,234.00', '$5,678.00', '$5.00', '$6.00']);
+    assert.ok(cells[2].querySelector('.katex'));
+    const paragraph = view.querySelector('p');
+    assert.match(paragraph.textContent, /^From \$5 million to \$10 million, /);
+    assert.match(paragraph.textContent, /PANDOCRMATHTOKEN99X$/);
+    assert.equal(paragraph.querySelectorAll('.katex').length, 2);
+    assert.equal(view.querySelectorAll('.katex-error').length, 0);
+    assert.equal(view.querySelector('code').textContent, '$a$');
+    const rendered = view.innerHTML;
+    window.eval('markInlineMath(els.markdownView)');
+    assert.equal(view.innerHTML, rendered);
+    dom.window.close();
+});
+
+test('source previews send the API token and release protected image URLs', async () => {
+    const { dom, window } = createBrowser();
+    await boot(window);
+    const requests = [], revoked = [];
+    window.HTMLImageElement.prototype.decode = async () => {};
+    window.fetch = async (url, options = {}) => {
+        requests.push([String(url), new Headers(options.headers).get('authorization')]);
+        return new Response(new Uint8Array([1]), { status: 200 });
+    };
+    window.URL.revokeObjectURL = (url) => revoked.push(url);
+    window.pdfjsLib.getDocument = (options) => {
+        window.pdfOptions = options;
+        return { promise: new Promise(() => {}) };
+    };
+    const image = "{id:'i',name:'i.png',sourceKind:'image',sourceUrl:'/api/tasks/i/source'}";
+    const pdf = "{id:'p',name:'p.pdf',sourceKind:'pdf',pageCount:1,sourceUrl:'/api/tasks/p/source'}";
+
+    await window.eval(`renderSource(${image})`);
+    assert.equal(window.document.querySelector('.source-image').getAttribute('src'), '/api/tasks/i/source');
+    assert.equal(requests.length, 0, 'without a token the browser loads the image itself');
+
+    window.eval("window.sessionStorage.setItem(API_TOKEN_STORAGE_KEY,'secret')");
+    await window.eval(`renderSource(${image})`);
+    assert.deepEqual(requests, [['/api/tasks/i/source', 'Bearer secret']]);
+    assert.equal(window.document.querySelector('.source-image').src, 'blob:test');
+    window.eval(`void renderSource(${pdf})`);
+    assert.deepEqual(revoked, ['blob:test']);
+    assert.equal(window.pdfOptions.httpHeaders.authorization, 'Bearer secret');
+    for (const [option, file] of [['cMapUrl', 'GBK-EUC-H.bcmap'], ['wasmUrl', 'jbig2.wasm'],
+        ['standardFontDataUrl', 'FoxitSymbol.pfb'], ['iccUrl', 'CGATS001Compat-v2-micro.icc']]) {
+        assert.ok(fs.existsSync(path.join(rootDir, window.pdfOptions[option], file)), option);
+    }
+    assert.equal(window.pdfOptions.cMapPacked, true);
+    dom.window.close();
+});
+
+async function pdfBrowser() {
+    const browser = createBrowser();
+    const { window } = browser;
+    await boot(window);
+    window.HTMLCanvasElement.prototype.getContext = () => ({});
+    window.HTMLCanvasElement.prototype.toDataURL = () => 'data:image/jpeg;base64,';
+    browser.opened = [];
+    browser.page = { getViewport: () => ({ width: 10, height: 10 }), render: () => ({ promise: Promise.resolve() }) };
+    // Like PDF.js, destroying a document aborts a load that is still in progress.
+    window.pdfjsLib.getDocument = () => {
+        const load = Promise.withResolvers();
+        const document = { load, closed: 0, promise: load.promise, destroy: async () => {
+            document.closed += 1;
+            load.reject(new Error('Loading aborted'));
+        } };
+        browser.opened.push(document);
+        if (!browser.hold) load.resolve({ numPages: browser.pageCount || 1, getPage: async () => browser.page });
+        return document;
+    };
+    browser.show = (id) => window.eval(
+        `renderSource({id:'${id}',name:'${id}.pdf',sourceKind:'pdf',pageCount:1,sourceUrl:'/api/tasks/${id}/source'})`);
+    browser.closed = () => browser.opened.map((document) => document.closed);
+    return browser;
+}
+
+test('PDF documents are closed when another source replaces them', async () => {
+    const browser = await pdfBrowser();
+    const { dom, window, show, closed } = browser;
+    await show('a');
+    assert.equal(window.document.querySelectorAll('#source-viewer canvas').length, 1);
+    await window.eval('changeZoom(0.1)');
+    assert.deepEqual(closed(), [0], 'zooming keeps the document open');
+    await show('b');
+    assert.deepEqual(closed(), [1, 0]);
+    window.eval("void renderSource({id:'i',name:'i.png',sourceKind:'image',sourceDataUrl:'data:,'})");
+    assert.deepEqual(closed(), [1, 1]);
+    for (const leave of ['resetWorkbench()', "showIncomingFileState([{name:'n.pdf'}])"]) {
+        await show('c');
+        window.eval(leave);
+        assert.equal(closed().at(-1), 1, leave);
+        assert.equal(window.eval('currentPdf'), null, leave);
+    }
+    dom.window.close();
+});
+
+test('leaving a PDF while it loads or renders is silent, but a real failure is reported', async () => {
+    const browser = await pdfBrowser();
+    const { dom, window, show, closed } = browser;
+    browser.hold = true;
+    const loading = show('slow');
+    browser.hold = false;
+    await show('next');
+    await loading;
+    assert.deepEqual(closed(), [1, 0]);
+    assert.equal(window.document.querySelectorAll('#source-viewer canvas').length, 1);
+
+    const drawing = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    const page = browser.page;
+    browser.page = { ...page, render: () => { started.resolve(); return { promise: drawing.promise }; } };
+    const rendering = show('drawing');
+    await started.promise;
+    browser.page = page;
+    await show('after');
+    drawing.reject(new Error('Worker was destroyed'));
+    await rendering;
+
+    browser.page = { ...page, getViewport: () => { throw new Error('bad size'); } };
+    await assert.rejects(show('damaged'), /bad size/);
+    browser.page = page;
+    browser.hold = true;
+    const failing = show('invalid');
+    browser.opened.at(-1).load.reject(new Error('Invalid PDF'));
+    await assert.rejects(failing, /Invalid PDF/);
+    assert.equal(closed().at(-1), 1);
+    dom.window.close();
+});
+
+async function scrollingPdfBrowser(pageCount) {
+    const browser = await pdfBrowser();
+    const { window } = browser;
+    browser.pageCount = pageCount;
+    browser.observers = [];
+    window.IntersectionObserver = class {
+        constructor(callback, options) {
+            Object.assign(this, { callback, options, pages: [], disconnected: false });
+            browser.observers.push(this);
+        }
+        observe(page) { this.pages.push(page); }
+        disconnect() { this.disconnected = true; }
+    };
+    browser.renders = [];
+    browser.page = {
+        getViewport: ({ scale }) => ({ width: 100 * scale, height: 200 * scale }),
+        render: ({ canvasContext }) => {
+            const task = Promise.withResolvers();
+            browser.renders.push(Object.assign(task, { canvasContext, cancel: () => task.reject(new Error('cancelled')) }));
+            if (!browser.holdRender) task.resolve();
+            return task;
+        }
+    };
+    browser.canvas = (number) => window.document.querySelector(`.pdf-page-wrap[data-page="${number}"] canvas`);
+    browser.drawn = () => Array.from({ length: pageCount }, (_, index) => index + 1)
+        .filter((number) => browser.canvas(number).width > 0);
+    browser.scroll = async (visible) => {
+        const observer = browser.observers.at(-1);
+        observer.callback(observer.pages.map((target) => ({
+            target, isIntersecting: visible.includes(Number(target.dataset.page))
+        })));
+        await new Promise((resolve) => setTimeout(resolve, 5));
+    };
+    return browser;
+}
+
+test('a long PDF draws only the pages near the viewport and frees the others', async () => {
+    const browser = await scrollingPdfBrowser(6);
+    const { dom, window, show, canvas, drawn, scroll, renders, observers } = browser;
+    await show('long');
+    window.eval('currentZoom=1');
+    assert.equal(window.document.querySelectorAll('.pdf-page-wrap').length, 6);
+    assert.deepEqual(drawn(), []);
+    const width = canvas(6).style.width;
+    assert.ok(parseFloat(width) > 0, 'pages keep their real size before they are drawn');
+    assert.equal(observers[0].options.root, window.eval('els.sourceViewer'));
+
+    await scroll([1, 2]);
+    assert.deepEqual(drawn(), [1, 2]);
+    assert.equal(renders.length, 2);
+    await scroll([1, 2]);
+    assert.equal(renders.length, 2, 'a drawn page is not drawn again');
+    await scroll([5, 6]);
+    assert.deepEqual(drawn(), [5, 6]);
+    assert.equal(canvas(1).style.width, width, 'a freed page keeps its size');
+
+    // On a phone the viewer grows with the document and the window scrolls instead.
+    window.eval('observePdfPages()');
+    assert.equal(observers.length, 1, 'nothing changes while the layout stays the same');
+    Object.defineProperty(window.eval('els.sourceViewer'), 'clientHeight', { value: 5000, configurable: true });
+    window.eval('observePdfPages()');
+    assert.deepEqual([observers[0].disconnected, observers[1].options.root, observers[1].pages.length], [true, null, 6]);
+    delete window.eval('els.sourceViewer').clientHeight;
+    window.eval('observePdfPages()');
+    await scroll([5, 6]);
+
+    const before = canvas(5);
+    await window.eval('changeZoom(0.5)');
+    assert.equal(observers[2].disconnected, true);
+    assert.equal(canvas(5), before, 'the old drawing stays visible while zooming');
+    assert.notEqual(canvas(5).style.width, width);
+    await scroll([5]);
+    assert.notEqual(canvas(5), before);
+    assert.deepEqual(drawn(), [5]);
+
+    window.eval('resetWorkbench()');
+    assert.equal(observers[3].disconnected, true);
+    window.eval('observePdfPages()');
+    assert.equal(observers.length, 4);
+    dom.window.close();
+});
+
+test('pages scrolled away while drawing are cancelled and a damaged page does not hide the others', async () => {
+    const browser = await scrollingPdfBrowser(4);
+    const { dom, window, show, drawn, scroll, renders } = browser;
+    const errors = () => [...window.document.querySelectorAll('.pdf-page-error')].map((item) => item.closest('.pdf-page-wrap').dataset.page);
+    window.console.error = () => {};
+    await show('long');
+    browser.holdRender = true;
+    await scroll([1, 2]);
+    assert.equal(renders.length, 1, 'one page is drawn at a time');
+    window.eval('currentPage=4');
+    browser.holdRender = false;
+    await scroll([3, 4]);
+    assert.deepEqual(drawn(), [3, 4]);
+    assert.equal(renders.length, 3, 'page 2 was never drawn');
+    assert.deepEqual(errors(), []);
+
+    const { render } = browser.page;
+    let failures = 1;
+    browser.page.render = (options) => (failures-- > 0 ? { promise: Promise.reject(new Error('bad page')) } : render(options));
+    await scroll([1, 2]);
+    assert.equal(errors().length, 1);
+    assert.match(window.document.querySelector('.pdf-page-error').textContent, /bad page/);
+    assert.equal(drawn().length, 1);
+    await scroll([]);
+    await scroll([1, 2]);
+    assert.deepEqual([drawn(), errors()], [[1, 2], []], 'the page is tried again when it is shown again');
+
+    browser.holdRender = true;
+    await scroll([3]);
+    await show('next');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.deepEqual([drawn(), errors()], [[], []], 'closing the document stops the drawing');
+    dom.window.close();
+});
+
+test('OvisOCR3 links wait for the source text, which other models never read', async () => {
+    const browser = await pdfBrowser();
+    const { dom, window, show } = browser;
+    let reads = 0;
+    let text = Promise.withResolvers();
+    browser.pageCount = 2;
+    browser.page = {
+        getViewport: ({ scale }) => ({ width: 100 * scale, height: 100 * scale, scale, transform: [scale, 0, 0, -scale, 0, 100 * scale] }),
+        render: () => ({ promise: Promise.resolve() }),
+        getTextContent: () => { reads += 1; return text.promise; }
+    };
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+    const open = async (id, modelId) => {
+        window.eval(`tasks=[{id:'${id}',name:'${id}',sourceKind:'pdf',pageCount:2,sourceUrl:'/x',status:'completed',modelId:'${modelId}',
+          markdown:'Source paragraph text',images:{},batches:[],ocrResults:[{prunedResult:{width:100,height:100,
+          parsing_res_list:[{block_bbox:[1,1,50,50],block_content:'Source paragraph text',block_label:'text'}]}}]}];
+          activeTaskId='${id}';activeResultView='markdown';els.markdownView.innerHTML='<p>Source paragraph text</p>'`);
+        await show(id);
+        window.eval('linkMarkdownToSourceBlocks(tasks[0])');
+    };
+    const links = () => window.document.querySelectorAll('#markdown-view .layout-linked-block').length;
+    await open('plain', 'navidc-ocr');
+    assert.deepEqual([reads, links()], [0, 1]);
+
+    await open('ovis', window.eval('OVIS_OCR_MODEL_ID'));
+    window.eval('linkMarkdownToSourceBlocks(tasks[0])');
+    await settle();
+    assert.deepEqual([reads, links()], [1, 0], 'two requests share one reading');
+    text.resolve({ items: [{ str: 'Source paragraph text', width: 50, transform: [10, 0, 0, 10, 10, 50] }] });
+    await settle();
+    assert.deepEqual([reads, links()], [2, 1]);
+    assert.equal(window.document.querySelectorAll('.source-link-hotspot').length, 1);
+
+    text = Promise.withResolvers();
+    await open('left', window.eval('OVIS_OCR_MODEL_ID'));
+    const left = window.eval('currentPdf');
+    window.eval('resetWorkbench()');
+    text.reject(new Error('closed'));
+    await settle();
+    window.leftPdf = left;
+    assert.equal(window.eval('pdfSourceTextIndexes.has(window.leftPdf)'), false);
+    dom.window.close();
+});
+
+test('an uploaded PDF is closed once its page count is known and stored only if it opens', async () => {
+    const browser = await pdfBrowser();
+    const { dom, window, closed } = browser;
+    window.eval("window.uploads=0;uploadTaskSource=async()=>{window.uploads+=1;return '/api/tasks/x/source'}");
+    window.upload = { size: 1, arrayBuffer: async () => new ArrayBuffer(1) };
+    const task = await window.eval("createPdfTask(window.upload,'x.pdf')");
+    assert.equal(task.pageCount, 1);
+    assert.equal(task.thumbnail, undefined);
+    assert.deepEqual(closed(), [1]);
+    window.eval(`openPdfDocument=()=>({promise:Promise.reject(Object.assign(new Error('No password given'),
+        {name:'PasswordException'})),destroy:async()=>{}})`);
+    await assert.rejects(window.eval("createPdfTask(window.upload,'x.pdf')"), /No password/);
+    assert.equal(window.uploads, 1);
+    dom.window.close();
+});
+
+test('a failed source preview is reported without interrupting the upload flow', async () => {
+    const { dom, window } = createBrowser();
+    await boot(window);
+    window.eval("renderSource=async()=>{throw new Error('broken preview')}");
+    await window.eval("selectTask('task-1')");
+    assert.match(window.document.getElementById('source-viewer').textContent, /broken preview/);
+    assert.match(window.document.getElementById('markdown-view').textContent, /Result/);
+    dom.window.close();
+});
+
+async function editingBrowser() {
+    const browser = createBrowser();
+    await boot(browser.window);
+    browser.editor = () => browser.window.document.querySelector('.markdown-editor');
+    browser.type = (text) => {
+        browser.editor().value = text;
+        browser.editor().dispatchEvent(new browser.window.Event('input', { bubbles: true }));
+    };
+    browser.window.document.getElementById('edit-btn').click();
+    return browser;
+}
+
+test('an open Markdown editor survives zoom, language, option, tab and task changes', async () => {
+    const { dom, window, editor, type } = await editingBrowser();
+    type('unsaved text');
+    window.eval('currentPdf={numPages:1};renderPdfDocument=async()=>{}');
+    for (const action of [
+        'changeZoom(0.1)', 'resetZoom()', 'toggleLanguage()',
+        "els.ignoreHeaderSwitch.dispatchEvent(new Event('change'))",
+        'startMarkdownEdit()', "setActiveResultView('json');setActiveResultView('markdown')"
+    ]) {
+        await window.eval(action);
+        assert.equal(editor()?.value, 'unsaved text', action);
+    }
+    assert.equal(window.document.querySelector('.markdown-editor-actions .primary-button').textContent, 'Save');
+
+    window.eval(`
+        renderSource=async()=>{};
+        tasks.push({id:'other',name:'other.png',sourceKind:'image',sourceUrl:'data:,',detailLoaded:true,modelId:'paddleocr-vl-1.8',
+            status:'completed',markdown:'other text',images:{},ocrResults:[],batches:[],pageCount:1});
+    `);
+    await window.eval("selectTask('other')");
+    assert.equal(editor(), null);
+    const leave = new window.Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(leave);
+    assert.equal(leave.defaultPrevented, true);
+    await window.eval("selectTask('task-1')");
+    assert.equal(editor().value, 'unsaved text');
+
+    window.document.querySelector('.markdown-editor-actions .secondary-button').click();
+    assert.equal(editor(), null);
+    const clean = new window.Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(clean);
+    assert.equal(clean.defaultPrevented, false);
+    dom.window.close();
+});
+
+test('an untouched editor closes when another task is opened', async () => {
+    const { dom, window, editor } = await editingBrowser();
+    window.eval("renderResultPane({...getActiveTask(),id:'other',markdown:'other'})");
+    assert.equal(editor(), null);
+    window.eval('renderResultPane(getActiveTask())');
+    assert.equal(editor(), null);
+    dom.window.close();
+});
+
+test('parsing asks before it replaces manual edits and keeps them when declined', async () => {
+    const { dom, window } = await processingBrowser();
+    try {
+        const task = window.taskUnderTest;
+        const questions = [];
+        let answer = false;
+        window.confirm = (message) => { questions.push(message); return answer; };
+        const reset = () => window.eval(`markdownDrafts.clear();Object.assign(window.taskUnderTest,{
+            modelId:'paddleocr-vl-1.8',status:'error',pageCount:2,markdown:'human',manualEditedAt:5,ocrResults:[],
+            batches:[{id:'a',fileType:1,status:'completed',pageCount:1,startPage:1,endPage:1,markdown:'model a'},
+                     {id:'b',fileType:1,status:'error',pageCount:1,startPage:2,endPage:2,markdown:''}]});`);
+        for (const start of ['processTask(window.taskUnderTest,{confirmCompleted:false})', 'retryFailedBatches()']) {
+            reset();
+            answer = false;
+            assert.ok(!await window.eval(start), start);
+            assert.equal(task.markdown, 'human', start);
+            assert.equal(task.manualEditedAt, 5, start);
+            assert.equal(task.batches[1].status, 'error', start);
+            answer = true;
+            questions.length = 0;
+            assert.equal(await window.eval(start), true, start);
+            assert.equal(questions.length, 1, start);
+            assert.match(task.markdown, /model a[\s\S]*new/);
+            assert.equal(task.manualEditedAt, undefined);
+        }
+
+        reset();
+        delete task.manualEditedAt;
+        window.eval(`markdownDrafts.set('first',{text:'draft',original:'human'});
+            ensureModelRuntimeReadyForTask=async()=>false;`);
+        await window.eval('processTask(window.taskUnderTest,{confirmCompleted:false})');
+        assert.equal(window.eval("markdownDrafts.get('first').text"), 'draft');
+        assert.equal(window.document.querySelector('.markdown-editor').value, 'draft');
+    } finally { dom.window.close(); }
+});
+
+test('every text of the interface has an English version', () => {
+    const { dom, window } = createBrowser();
+    const english = window.PANDOCR_I18N.dictionaries.en;
+    const source = fs.readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
+    const missing = [...source.matchAll(/\bt\(\s*'((?:[^'\\]|\\.)*)'/g)]
+        .map((match) => match[1].replaceAll('\\n', '\n'))
+        .filter((text) => /[\u4e00-\u9fff]/.test(text) && !(text in english));
+    assert.deepEqual(missing, []);
+    dom.window.close();
+});
+
+test('the history appears without waiting for the model and keeps files added meanwhile', async () => {
+    let answerTasks;
+    const { dom, window } = createBrowser(async (url) => {
+        if (String(url).endsWith('/tasks')) return new Promise((resolve) => { answerTasks = resolve; });
+        if (String(url).endsWith('/model-runtime')) return new Promise(() => {});
+        return null;
+    });
+    await boot(window);
+    const list = window.document.getElementById('task-list');
+    assert.match(list.textContent, /正在加载历史任务/);
+    window.eval("tasks=[{id:'added',name:'added.pdf',status:'pending',updatedAt:5,batches:[]}];activeTaskId='added'");
+    answerTasks(jsonResponse({ tasks: [
+        { id: 'added', name: 'stale', status: 'pending', updatedAt: 9 },
+        { id: 'stored', name: 'stored.pdf', status: 'completed', updatedAt: 1, revision: 4 }
+    ] }));
+    await settle(10);
+    assert.deepEqual(window.eval('JSON.stringify(tasks.map(task=>task.name))'), '["added.pdf","stored.pdf"]');
+    assert.equal(window.eval('activeTaskId'), 'added');
+    assert.equal(window.eval("taskRevisions.get('stored')"), 4);
+    dom.window.close();
+});
+
+test('a history that cannot be loaded is not shown as empty and comes back with the connection', async () => {
+    let working = false;
+    const { dom, window } = createBrowser(async (url) => {
+        if (!String(url).endsWith('/tasks')) return jsonResponse({ data: [], models: {} });
+        return working ? jsonResponse({ tasks: [{ id: 'stored', name: 'stored.pdf', status: 'completed' }] })
+            : new Response('', { status: 500 });
+    });
+    await boot(window);
+    const list = window.document.getElementById('task-list');
+    assert.match(list.textContent, /历史任务加载失败/);
+    working = true;
+    window.eval("selectTask=async id=>{window.opened=id}");
+    await window.eval('checkBackendConnection()');
+    assert.match(list.textContent, /stored\.pdf/);
+    assert.equal(window.opened, 'stored');
+    window.eval("taskListState='error';tasks=[];renderTaskList()");
+    list.querySelector('.secondary-button').click();
+    await settle(10);
+    assert.match(list.textContent, /stored\.pdf/);
+    dom.window.close();
+});
+
+test('files that cannot be added are listed with the reason and the others are parsed', async () => {
+    const { dom, window } = createBrowser();
+    await boot(window);
+    window.eval(`
+        window.parsed=[];
+        createTaskFromFile=async file=>{
+            if (file.name==='locked.pdf') throw Object.assign(new Error('x'),{name:'PasswordException'});
+            if (file.name==='broken.pdf') throw Object.assign(new Error('x'),{name:'InvalidPDFException'});
+            if (file.name==='odd.txt') throw new Error('reason');
+            return {id:file.name,name:file.name,status:'pending',updatedAt:1,batches:[]};
+        };
+        selectTask=async id=>{activeTaskId=id;await new Promise(resolve=>{window.finishPreview=resolve})};
+        saveTaskToServer=async()=>{};
+        processTask=async task=>{window.parsed.push(task.id);window.finishPreview()};
+    `);
+    const files = (...names) => names.map((name) => new window.File(['x'], name));
+    window.incoming = files('locked.pdf', 'good.pdf', 'broken.pdf', 'odd.txt');
+    // A preview that is still being drawn does not hold back recognition.
+    await window.eval('handleFiles(window.incoming)');
+    assert.deepEqual([...window.parsed], ['good.pdf']);
+    const notice = window.document.getElementById('notice');
+    assert.match(notice.textContent, /locked\.pdf：文件需要打开密码/);
+    assert.match(notice.textContent, /broken\.pdf：PDF 文件已损坏/);
+    assert.match(notice.textContent, /odd\.txt：reason/);
+    notice.querySelector('.notice-close').click();
+    assert.equal(notice.classList.contains('hidden'), true);
+
+    window.incoming = files('odd.txt');
+    window.eval("selectTask=async id=>{window.restored=id}");
+    await window.eval('handleFiles(window.incoming)');
+    assert.equal(window.restored, 'good.pdf');
+    dom.window.close();
+});
+
+test('TIFF scans are converted like Office documents', async () => {
+    const { dom, window } = createBrowser();
+    await boot(window);
+    window.eval(`
+        convertToPdf=async()=>({blob:new Blob(['%PDF'])});
+        createPdfTask=async(blob,name,extra)=>({name,...extra});
+    `);
+    window.scan = new window.File(['x'], 'scan.TIF');
+    const task = await window.eval('createTaskFromFile(window.scan)');
+    assert.equal(task.name, 'scan.pdf');
+    assert.equal(task.originalName, 'scan.TIF');
+    window.scan = new window.File(['x'], 'notes.txt');
+    await assert.rejects(window.eval('createTaskFromFile(window.scan)'), /不支持的文件格式/);
+    dom.window.close();
+});
+
+async function savingBrowser(respond) {
+    const requests = [];
+    const browser = createBrowser(async (url, options = {}) => {
+        if (options.method !== 'PUT') return null;
+        const body = JSON.parse(options.body);
+        requests.push(body);
+        return respond(body, requests.length);
+    });
+    await boot(browser.window);
+    browser.window.eval("sleep=async()=>{};window.stored={id:'saved',name:'saved.pdf',status:'completed',batches:[],markdown:'x'}");
+    return { ...browser, requests };
+}
+
+test('saves of one window run in order and carry the version they are based on', async () => {
+    let running = 0;
+    const { dom, window, requests } = await savingBrowser(async (body, count) => {
+        running += 1;
+        assert.equal(running, 1);
+        await settle(5);
+        running -= 1;
+        return jsonResponse({ ok: true, task: { revision: count } });
+    });
+    await window.eval('Promise.all([saveTask(window.stored),saveTask(window.stored),saveTask(window.stored)])');
+    assert.deepEqual(requests.map((body) => body.revision), [0, 1, 2]);
+    await settle();
+    assert.equal(window.eval('taskSaves.size'), 0);
+    dom.window.close();
+});
+
+test('work of another window is overwritten only after asking', async () => {
+    const { dom, window, requests } = await savingBrowser(async (body) => (
+        body.revision === undefined
+            ? jsonResponse({ ok: true, task: { revision: 8 } })
+            : jsonResponse({ detail: 'changed' }, 409)
+    ));
+    window.confirm = () => false;
+    await assert.rejects(window.eval('saveTask(window.stored)'), /没有保存/);
+    assert.equal(requests.length, 1);
+    window.confirm = () => true;
+    await window.eval('saveTask(window.stored)');
+    assert.equal(requests.length, 3);
+    assert.equal(window.eval("taskRevisions.get('saved')"), 8);
+    dom.window.close();
+});
+
+test('short interruptions are bridged while permanent failures are reported at once', async () => {
+    let answers = [new Response('', { status: 500 }), new Error('offline'), jsonResponse({ ok: true })];
+    const { dom, window, requests } = await savingBrowser(async () => {
+        const answer = answers.shift();
+        if (answer instanceof Error) throw answer;
+        return answer;
+    });
+    await window.eval('saveTask(window.stored)');
+    assert.equal(requests.length, 3);
+    for (const [status, reason] of [[507, /disk is full/], [410, /其他窗口删除/], [400, /disk is full/]]) {
+        answers = [jsonResponse({ detail: 'The disk is full' }, status)];
+        await assert.rejects(window.eval('saveTask(window.stored)'), reason === undefined ? /./ : new RegExp(reason.source, 'i'));
+    }
+    answers = [1, 2, 3].map(() => new Response('', { status: 502 }));
+    await assert.rejects(window.eval('saveTask(window.stored)'), /HTTP 502/);
+    dom.window.close();
+});
+
+async function documentBrowser(batchPages, failures) {
+    const browser = await processingBrowser();
+    const { window } = browser;
+    window.failures = failures;
+    window.recognised = [];
+    window.batchPages = batchPages;
+    window.eval(`
+        let first=1;
+        Object.assign(taskUnderTest,{name:'long.pdf',sourceKind:'pdf',modelId:'pp-ocrv6',
+            pageCount:window.batchPages.reduce((a,b)=>a+b,0),pdfBatchSize:Math.max(...window.batchPages),
+            sourceUrl:'/api/tasks/first/source',
+            batches:window.batchPages.map((pages,index)=>{const batch={id:'b'+index,fileType:0,status:'pending',
+                pageCount:pages,startPage:first,endPage:first+pages-1};first+=pages;return batch})});
+        availableModels=[{id:'pp-ocrv6',name:'PP-OCRv6',endpoint:'/ocr'}];
+        getConfiguredPdfBatchSize=()=>window.configuredSize||taskUnderTest.pdfBatchSize;
+        callOCR=async batch=>{
+            window.recognised.push([batch.startPage,batch.endPage]);
+            const pages=Array.from({length:batch.pageCount},(_,i)=>batch.startPage+i);
+            const failure=window.failures.find(item=>pages.includes(item.page));
+            if (failure) throw Object.assign(new Error(failure.message),{status:failure.status});
+            return {layoutParsingResults:pages.map(page=>({markdown:{text:'page '+page}})),
+                markdown:pages.map(page=>'page '+page).join('\\n\\n')};
+        };
+    `);
+    return browser;
+}
+
+test('one unreadable page does not hold back the pages after it', async () => {
+    const { dom, window } = await documentBrowser([1, 1, 1, 1], [{ page: 2, message: 'unreadable', status: 502 }]);
+    const task = window.taskUnderTest;
+    assert.equal(await window.eval('processTask(taskUnderTest)'), false);
+    assert.deepEqual(Array.from(task.batches, (batch) => batch.status), ['completed', 'error', 'completed', 'completed']);
+    assert.equal(task.error, 'unreadable');
+    window.eval('updateActionState(taskUnderTest)');
+    const problem = window.document.getElementById('task-problem');
+    assert.match(problem.textContent, /第 2 页没有识别成功：unreadable/);
+    assert.equal(window.eval('resultPaneTitle(taskUnderTest)'), '部分页面解析失败');
+
+    window.failures = [];
+    window.recognised = [];
+    assert.equal(await window.eval('retryFailedBatches()'), true);
+    assert.deepEqual(JSON.stringify(window.recognised), '[[2,2]]');
+    assert.deepEqual(Array.from(task.ocrResults, (page) => page.sourcePage), [1, 2, 3, 4]);
+    assert.match(task.markdown, /page 1\s+page 2\s+page 3\s+page 4/);
+    window.eval('updateActionState(taskUnderTest)');
+    assert.equal(problem.classList.contains('hidden'), true);
+    dom.window.close();
+});
+
+test('failures of the service or of several batches in a row stop the document', async () => {
+    const all = [1, 2, 3, 4, 5].map((page) => ({ page, message: 'out of memory', status: 502 }));
+    let { dom, window } = await documentBrowser([1, 1, 1, 1, 1], all);
+    await window.eval('processTask(taskUnderTest)');
+    assert.equal(window.recognised.length, 3);
+    assert.equal(window.taskUnderTest.batches[4].status, 'pending');
+    dom.window.close();
+    ({ dom, window } = await documentBrowser([1, 1, 1], [{ page: 1, message: 'busy', status: 503 }]));
+    await window.eval('processTask(taskUnderTest)');
+    assert.equal(window.recognised.length, 1);
+    dom.window.close();
+});
+
+test('a failed batch is retried in halves and unfinished pages follow a smaller size', async () => {
+    const { dom, window } = await documentBrowser([4, 4, 4], [{ page: 6, message: 'unreadable', status: 502 }]);
+    await window.eval('processTask(taskUnderTest)');
+    window.recognised = [];
+    await window.eval('retryFailedBatches()');
+    assert.equal(JSON.stringify(window.recognised), '[[5,6],[7,8]]');
+    window.recognised = [];
+    await window.eval('retryFailedBatches()');
+    assert.equal(JSON.stringify(window.recognised), '[[5,5],[6,6]]');
+    window.failures = [];
+    window.recognised = [];
+    assert.equal(await window.eval('retryFailedBatches()'), true);
+    assert.deepEqual(Array.from(window.taskUnderTest.ocrResults, (page) => page.sourcePage),
+        Array.from({ length: 12 }, (_, index) => index + 1));
+    dom.window.close();
+
+    const second = await documentBrowser([4, 4], [{ page: 5, message: 'timeout', status: 504 }]);
+    await second.window.eval('processTask(taskUnderTest)');
+    Object.assign(second.window, { failures: [], recognised: [], configuredSize: 1 });
+    await second.window.eval('processTask(taskUnderTest)');
+    assert.equal(JSON.stringify(second.window.recognised), '[[5,5],[6,6],[7,7],[8,8]]');
+    second.dom.window.close();
+});
+
+test('parsing again keeps new pages only when wanted', async () => {
+    for (const keep of [true, false]) {
+        const { dom, window } = await documentBrowser([1, 1], [{ page: 2, message: 'unreadable', status: 502 }]);
+        const task = window.taskUnderTest;
+        Object.assign(task, { status: 'completed', markdown: 'old result' });
+        const questions = [];
+        window.confirm = (question) => { questions.push(question); return questions.length === 1 || keep; };
+        window.eval("selectedModelId='pp-ocrv6'");
+        await window.eval('processTask(taskUnderTest)');
+        assert.match(questions[1], /1 页没有识别成功/);
+        assert.equal(task.markdown.trim(), keep ? 'page 1' : 'old result');
+        assert.equal(task.status, keep ? 'error' : 'completed');
+        dom.window.close();
+    }
+});
+
+test('an interrupted document can be parsed from the start with the selected model', async () => {
+    const { dom, window } = await documentBrowser([1, 1, 1], [{ page: 2, message: 'busy', status: 503 }]);
+    await window.eval('processTask(taskUnderTest)');
+    window.failures = [];
+    window.recognised = [];
+    window.eval("availableModels.push({id:'other',name:'Other',endpoint:'/other'});selectedModelId='other';updateActionState(taskUnderTest)");
+    window.document.querySelector('#task-problem .secondary-button').click();
+    await settle(20);
+    assert.equal(window.recognised.length, 3);
+    assert.equal(window.taskUnderTest.modelId, 'other');
+    assert.equal(window.taskUnderTest.status, 'completed');
+    dom.window.close();
+});
+
+test('changed options apply when nothing was recognised yet', async () => {
+    const { dom, window } = await processingBrowser();
+    const settings = () => window.taskUnderTest.benchmark.parsingSettings.useChartRecognition;
+    window.eval("window.normalOCR=callOCR;callOCR=async()=>{throw Object.assign(new Error('x'),{status:503})}");
+    await window.eval('processTask(taskUnderTest)');
+    assert.equal(settings(), false);
+    window.eval('callOCR=window.normalOCR;els.chartRecognitionSwitch.checked=true');
+    await window.eval('processTask(taskUnderTest)');
+    assert.equal(settings(), true);
+    dom.window.close();
+});
+
+test('long documents are not saved in full after every page', async () => {
+    const { dom, window } = await documentBrowser(Array(12).fill(1), []);
+    window.eval(`
+        window.clock=1e12;
+        Date.now=()=>window.clock;
+        window.fullSaves=[];
+        saveTaskToServer=async(task,options)=>{
+            window.clock+=2000;
+            if (options.includeResults) window.fullSaves.push(task.ocrResults.length);
+        };
+        const recognise=callOCR;
+        callOCR=async batch=>{window.clock+=3000;return recognise(batch)};
+    `);
+    await window.eval('processTask(taskUnderTest)');
+    assert.deepEqual([...window.fullSaves], [0, 7, 12]);
+    dom.window.close();
+});
+
+test('stopping works while the model is still starting', async () => {
+    const { dom, window } = createBrowser();
+    await boot(window);
+    window.eval(`
+        availableModels=[{id:'slow',name:'Slow',endpoint:'/slow'}];selectedModelId='slow';
+        window.waiting={id:'waiting',name:'a.png',status:'pending',modelId:'slow',sourceUrl:'/x',batches:[]};
+        tasks=[window.waiting];activeTaskId='waiting';
+        modelRuntime={controlAvailable:true,models:{slow:{state:'stopped'}}};
+        loadModelRuntime=async()=>modelRuntime;
+        apiFetch=async()=>new Response(JSON.stringify(modelRuntime));
+        window.run=processTask(window.waiting);
+    `);
+    await settle(10);
+    const start = window.document.getElementById('start-btn');
+    assert.match(start.textContent, /停止解析/);
+    start.click();
+    await window.run;
+    assert.equal(window.eval('processingTaskId'), null);
+    assert.equal(window.waiting.status, 'pending');
+    assert.match(window.document.getElementById('notice').textContent, /模型会继续在后台启动/);
+    dom.window.close();
+});
+
+test('the token is asked for once, and declining stops the questions', async () => {
+    let asked = 0;
+    let accepted = 'right';
+    const { dom, window } = createBrowser(async (url, options) => (
+        options.headers.get('Authorization') === 'Bearer right'
+            ? jsonResponse({ ok: true })
+            : jsonResponse({ detail: 'Missing or invalid API token' }, 401)
+    ));
+    window.prompt = () => { asked += 1; return accepted; };
+    const request = () => window.eval("Promise.all([1,2,3].map(()=>apiFetch('/api/tasks').then(r=>r.status)))");
+    assert.deepEqual([...await request()], [200, 200, 200]);
+    assert.equal(asked, 1);
+    window.sessionStorage.clear();
+    accepted = null;
+    assert.deepEqual([...await request()], [401, 401, 401]);
+    assert.equal(asked, 2);
+    accepted = 'right';
+    window.document.querySelector('#notice .secondary-button').click();
+    await settle(10);
+    assert.deepEqual([...await request()], [200, 200, 200]);
+    dom.window.close();
+});
+
+test('the chosen batch size survives a new visit and recommendations of the server apply', async () => {
+    const browser = (storage) => {
+        const created = createBrowser(async (url) => (String(url).endsWith('/models') ? jsonResponse({
+            default: 'unlimited-ocr', data: [{ id: 'unlimited-ocr', endpoint: '/u', recommendedPdfBatchSize: 2 }]
+        }) : null));
+        Object.entries(storage).forEach(([key, value]) => created.window.localStorage.setItem(`pandocr.${key}`, value));
+        return created;
+    };
+    let { dom, window } = browser({ pdfBatchSize: '16', pdfBatchSizeExplicit: '1', selectedModelId: 'unlimited-ocr' });
+    await boot(window);
+    assert.equal(window.document.getElementById('pdf-batch-size-input').value, '16');
+    dom.window.close();
+    // The value earlier versions wrote over the choice.
+    ({ dom, window } = browser({ pdfBatchSize: '1', pdfBatchSizeExplicit: '1', selectedModelId: 'unlimited-ocr' }));
+    await boot(window);
+    assert.equal(window.document.getElementById('pdf-batch-size-input').value, '2');
+    dom.window.close();
+    ({ dom, window } = browser({ pdfBatchSize: '1', pdfBatchSizeExplicit: '1', pdfBatchSizeRestored: '1', selectedModelId: 'unlimited-ocr' }));
+    await boot(window);
+    assert.equal(window.document.getElementById('pdf-batch-size-input').value, '1');
+    dom.window.close();
+});
+
+
+test('image references follow the examples shared with the server', async () => {
+    const { dom, window } = createBrowser();
+    await boot(window);
+    const samples = JSON.parse(fs.readFileSync(path.join(rootDir, 'tests/fixtures/image_references.json'), 'utf8'));
+    window.samples = samples;
+    window.eval('sampleNames = new Map(Object.entries(samples.names))');
+    for (const [source, expected] of samples.cases) {
+        window.source = source;
+        assert.equal(window.eval('rewriteImageReferences(source, sampleNames)'), expected);
+    }
+    window.eval(`availableModels = [{id:'external', capabilities:{maxPages:3}}, {id:'free'}];
+        document.getElementById('pdf-batch-size-input') && (els.pdfBatchSizeInput.value = '20')`);
+    assert.equal(window.eval("getPdfBatchSizeForModel('external')"), 3);
+    assert.equal(window.eval("getPdfBatchSizeForModel('free')"), window.eval('getConfiguredPdfBatchSize()'));
+    dom.window.close();
+});
+
+test('a finished result says what it lacks', async () => {
+    const { dom, window } = createBrowser();
+    await boot(window);
+    window.eval(`noticeTask = {id:'n', name:'n.pdf', sourceUrl:'/x', status:'completed', pageCount:4, markdown:'x', batches:[{id:'b',status:'completed',startPage:1,endPage:4}],
+        ocrResults:[{sourcePage:2, warnings:[{code:'reduced-resolution'}]}, {sourcePage:1, warnings:[{code:'reduced-resolution'}, null]},
+            {sourcePage:3, warnings:[{code:'repeated-output'}]}, {sourcePage:3, warnings:'bad', documentExtras:{warnings:[{task:'chart_parsing', message:'cut'}, {message:'other'}]}}, {sourcePage:4}],
+        ovisResult:{enhancement:{status:'complete', failedPairs:[[2,3], 'bad']}}};
+        renderTaskProblem(noticeTask, true)`);
+    const problem = window.document.getElementById('task-problem');
+    assert.equal(problem.textContent, ['显存不足，第 1 页、第 2 页用较低分辨率识别，请核对。',
+        '模型在第 3 页反复输出同一段内容，重复部分已去掉，请核对是否缺字。', '第 3 页没有得到图表数据，正文不受影响。',
+        '第 2-3 页之间的表格没有合并，请核对。'].join('\n'));
+    assert.equal(problem.querySelector('button'), null);
+    window.eval('renderTaskProblem(noticeTask, false)');
+    assert.equal(problem.classList.contains('hidden'), true);
+    dom.window.close();
+});
+
+test('one line reads the same in the preview as in the exported document', async () => {
+    const { dom, window } = createBrowser();
+    await boot(window);
+    const { cases } = JSON.parse(fs.readFileSync(path.join(rootDir, 'tests/fixtures/inline_text.json'), 'utf8'));
+    const view = window.document.getElementById('markdown-view');
+    for (const { source, text, bold = [], italic = [], strike = [] } of cases) {
+        window.sample = source;
+        window.eval('els.markdownView.innerHTML = renderMarkdownHtml(window.sample)');
+        assert.equal(view.textContent.trim().replace(/\s+/g, ' '), text, source);
+        const marked = (selector) => Array.from(view.querySelectorAll(selector), element => element.textContent).join('');
+        assert.deepEqual([marked('strong,b'), marked('em,i'), marked('del,s')], [bold, italic, strike].map(list => list.join('')), source);
+    }
+    dom.window.close();
+});
+
+test('recognized documents keep their structure and cannot act on the page', async () => {
+    const { dom, window } = createBrowser();
+    await boot(window);
+    const view = window.document.getElementById('markdown-view');
+    const render = (markdown) => {
+        window.sample = markdown;
+        window.eval('els.markdownView.innerHTML = renderMarkdownHtml(window.sample)');
+        return view;
+    };
+
+    // Page separators, indentation and reference lines are content, not syntax.
+    render('正文\n---\n\n    缩进的 $x$ 段落\n\n[1]: https://a.example/paper\n\n中文换\n行 and\nEnglish');
+    assert.equal(view.querySelectorAll('h1,h2,pre').length, 0);
+    assert.equal(view.querySelectorAll('hr').length, 1);
+    assert.match(view.textContent, /缩进的 \$x\$ 段落/);
+    assert.match(view.textContent, /\[1\]: https:\/\/a\.example\/paper/);
+    assert.match(view.textContent, /中文换行 and\nEnglish/);
+    assert.equal(render('- [x] 完成\n- [ ] 待办').textContent.trim().replace(/\s+/g, ' '), '☑ 完成 ☐ 待办');
+
+    // A table keeps blank lines, nested tables and formulas; an unfinished one ends with its page.
+    render('前<table><tr><td>一\n\n二 $x|y$</td><td><table><tr><td>内</td></tr></table></td></tr></table>后\n\n**粗**');
+    assert.equal(view.querySelectorAll(':scope > table').length, 1);
+    assert.equal(view.querySelector('td').textContent, '一\n\n二 $x|y$');
+    assert.deepEqual(Array.from(view.querySelectorAll('p'), p => p.textContent), ['前', '后', '粗']);
+    render('<table><tr><td>1</td><td>没写完\n\n第二页 <strong>没有结束\n\n第三页');
+    assert.deepEqual(Array.from(view.querySelectorAll(':scope > p'), p => p.textContent), ['第二页 没有结束', '第三页']);
+    assert.match(view.textContent, /^1\s*没写完/);
+    assert.equal(view.querySelector('p strong'), null);
+    render('<table><tr><td>空\n\n下一页');
+    assert.equal(view.querySelector(':scope > p').textContent, '下一页');
+    render('<div>\n<int> a<b <!-- 注释 --> <b>x</b> <i>y <em>z <!-- 开放\n</div>\n\n<!-- 块注释 -->\n\n<!-- 没有结束\n\n正文');
+    assert.match(view.textContent.replace(/\s+/g, ' '), /<int> a<b x <i>y z <!-- 开放 <!-- 没有结束 正文/);
+
+    window.console.warn = () => {};
+    assert.equal(render('> '.repeat(20000) + '深').textContent.trim().at(-1), '深');
+    window.console.warn = console.warn;
+
+    // Links open beside the app, and only real addresses are links.
+    render('[站](https://a.example/x) [节](docs/a.md) 见 https://b.example/中文，后 <a href="javascript:alert(1)" target="_self">坏</a> <https://c.example>');
+    const links = Array.from(view.querySelectorAll('a[href]'), a => [a.getAttribute('href'), a.target, a.rel]);
+    assert.deepEqual(links, ['https://a.example/x', 'https://b.example/', 'https://c.example']
+        .map(address => [address, '_blank', 'noopener noreferrer']));
+    assert.equal(view.querySelector('a[title="docs/a.md"]').textContent, '节');
+
+    render('<div id="markdown-view" class="modal language-x" style="position:fixed;text-align:center;width:50%" data-page="1" onclick="x()">'
+        + '<form action="https://evil.example"><input name="token"><button>登录</button></form></div>\n\n```js\nlet a;\n```');
+    const block = view.firstElementChild;
+    assert.equal(block.getAttributeNames().join(), 'style');
+    assert.equal(block.getAttribute('style'), 'text-align:center;width:50%');
+    assert.equal(view.querySelectorAll('form,input,button').length, 0);
+    assert.equal(view.querySelector('code').className, 'language-js');
+    dom.window.close();
+});
+
+test('a page that was turned before reading is marked at its place on the source', async () => {
+    const { dom, window } = createBrowser();
+    await boot(window);
+    const place = (angle, [pageWidth, pageHeight]) => JSON.parse(window.eval(
+        `JSON.stringify(ppocrSourceBlock({box:[10,20,110,40],pageWidth:${pageWidth},pageHeight:${pageHeight},angle:${angle}}))`));
+    // The same corners as in tests/test_searchable_geometry.py, in page units.
+    assert.deepEqual(place(0, [400, 600]), { bbox: [10, 20, 110, 40], pageWidth: 400, pageHeight: 600 });
+    assert.deepEqual(place(90, [600, 400]), { bbox: [360, 10, 380, 110], pageWidth: 400, pageHeight: 600 });
+    assert.deepEqual(place(180, [400, 600]), { bbox: [290, 560, 390, 580], pageWidth: 400, pageHeight: 600 });
+    assert.deepEqual(place(270, [600, 400]), { bbox: [20, 490, 40, 590], pageWidth: 400, pageHeight: 600 });
+    assert.equal(place(null, [400, 600]), null);
+
+    window.eval(`
+      els.sourceViewer.innerHTML='<div class="pdf-page-wrap" data-page="1"><canvas></canvas><div class="pdf-highlight-layer"></div></div>';
+      const canvas=els.sourceViewer.querySelector('canvas');
+      Object.defineProperties(canvas,{clientWidth:{value:200},clientHeight:{value:300}});
+      window.turned=(settings,angle)=>({parser:'pp-ocrv6',sourcePage:1,width:600,height:400,
+        ocrLines:[{text:'一',box:[10,20,110,40],score:.99},{text:'糊',box:[10,60,110,80],score:.41}],
+        prunedResult:{doc_preprocessor_res:{model_settings:settings,angle}}});
+      tasks=[{id:'pp',modelId:'pp-ocrv6',status:'completed',markdown:'一\\n糊',batches:[],ocrResults:[window.turned({},90)]}];
+      activeTaskId='pp';activeResultView='markdown';resetResultRenderCache('pp');renderResultPane(tasks[0]);
+    `);
+    const { document } = window;
+    const stage = document.querySelector('.ocr-page-stage');
+    assert.equal(stage.classList.contains('loading'), false);
+    assert.deepEqual([stage.style.width, stage.style.height], ['300px', '200px']);
+    assert.equal(document.querySelector('.ocr-page-image'), null);
+    const hotspot = document.querySelector('.source-ocr-hotspot');
+    assert.deepEqual([hotspot.style.left, hotspot.style.width], ['90%', '5%']);
+    const uncertain = document.querySelectorAll('.ocr-text-line.low-confidence');
+    assert.equal(uncertain.length, 1);
+    assert.equal(document.getElementById(uncertain[0].getAttribute('aria-describedby')).textContent, '置信度 41%');
+    assert.match(document.querySelector('.ocr-visual-note').textContent, /^有 1 行文字/);
+
+    // A flattened page has no matching place on the source.
+    window.eval(`tasks[0].ocrResults=[window.turned({use_doc_unwarping:true},0)];tasks[0].updatedAt=5;renderResultPane(tasks[0])`);
+    assert.equal(document.querySelectorAll('.source-ocr-hotspot').length, 0);
+    assert.equal(document.querySelectorAll('.ocr-visual-note').length, 2);
+    dom.window.close();
+});
+
+test('the correction toolbar stays with the chosen line and works from the keyboard', async () => {
+    const { dom, window } = createBrowser();
+    await boot(window);
+    window.eval(`
+      tasks=[{id:'pp',modelId:'pp-ocrv6',status:'completed',markdown:'甲\\n乙\\n丙',batches:[],
+        ocrResults:[{parser:'pp-ocrv6',ocrLines:['甲','乙','丙'].map((text,i)=>({text,box:[0,i*10,50,i*10+8]}))}]}];
+      activeTaskId='pp';activeResultView='markdown';resetResultRenderCache('pp');renderResultPane(tasks[0]);
+      window.saves=[];
+      saveTask=(task)=>new Promise((resolve)=>window.saves.push({text:task.markdown,resolve}));
+      window.notices=[];showNotice=(message)=>window.notices.push(message);
+    `);
+    const { document } = window;
+    // Without a page size, the lines are listed as text.
+    const lines = Array.from(document.querySelectorAll('.ocr-text-only-line'));
+    assert.equal(lines.length, 3);
+    const toolbar = document.querySelector('.ocr-floating-toolbar');
+    lines[1].focus();
+    assert.equal(lines[1].nextElementSibling, toolbar);
+    lines[2].dispatchEvent(new window.Event('mouseenter'));
+    assert.equal(toolbar.dataset.text, '乙');
+    assert.ok(lines[1].classList.contains('selected') && lines[2].classList.contains('active'));
+
+    const edit = (line, text) => {
+        line.focus();
+        toolbar.querySelector('[data-action="correct"]').click();
+        const popover = document.querySelector('.ocr-correction-popover');
+        popover.querySelector('input').value = text;
+        popover.dispatchEvent(new window.Event('submit', { cancelable: true }));
+        return popover;
+    };
+    const first = edit(lines[0], '甲改');
+    edit(lines[2], '丙改');
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+    await settle();
+    // The second one waits for the first, and contains it.
+    assert.deepEqual(Array.from(window.saves, (save) => save.text.trim()), ['甲改\n乙\n丙']);
+    window.saves[0].resolve();
+    await settle();
+    assert.equal(window.saves[1].text.trim(), '甲改\n乙\n丙改');
+    window.saves[1].resolve();
+    await settle();
+    assert.equal(window.eval('tasks[0].markdown').trim(), '甲改\n乙\n丙改');
+    assert.deepEqual(lines.map((line) => line.textContent), ['甲改', '乙', '丙改']);
+    assert.equal(first.isConnected, false);
+    assert.equal(document.activeElement, lines[2]);
+
+    toolbar.querySelector('[data-action="correct"]').click();
+    const popover = document.querySelector('.ocr-correction-popover');
+    popover.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    assert.equal(popover.isConnected, false);
+    assert.equal(document.activeElement, lines[2]);
+
+    window.eval('tasks[0].manualEditedAt=1');
+    edit(lines[1], '乙改');
+    await settle();
+    assert.equal(window.saves.length, 2);
+    assert.match(window.notices[0], /整体编辑过/);
+    dom.window.close();
+});
+
+test('text that arrives for one batch leaves the finished ones alone', async () => {
+    const { dom, window } = createBrowser();
+    await boot(window);
+    window.eval(`
+      tasks=[{id:'s',modelId:'unlimited-ocr',status:'processing',updatedAt:1,images:{},ocrResults:[{parser:'unlimited-ocr'}],
+        batches:[{id:'a',status:'completed',markdown:'# 一\\n\\n完成 $x$'},{id:'b',status:'processing',markdown:'第二'}]}];
+      activeTaskId='s';activeResultView='markdown';rebuildTaskMarkdownFromBatches(tasks[0]);
+      streamingTaskId='s';window.links=0;const link=linkMarkdownToSourceBlocks;
+      linkMarkdownToSourceBlocks=(task)=>{window.links+=1;link(task)};
+      window.mathRoots=[];renderMathInElement=(root)=>window.mathRoots.push(root.textContent);
+      resetResultRenderCache('s');refreshTaskUi(tasks[0],{autoFollow:true});
+      window.arrive=(text)=>{tasks[0].batches[1].markdown=text;tasks[0].updatedAt+=1;
+        rebuildTaskMarkdownFromBatches(tasks[0]);refreshTaskUi(tasks[0],{autoFollow:true,streamPosition:null})};
+    `);
+    const view = window.document.getElementById('markdown-view');
+    const button = window.document.getElementById('follow-btn');
+    const [done, growing] = view.children;
+    const paragraph = done.querySelector('p');
+    const linksBefore = window.links;
+    window.arrive('第二批来了');
+    assert.equal(view.children[0], done);
+    assert.equal(done.querySelector('p'), paragraph);
+    assert.notEqual(view.children[1], growing);
+    assert.equal(view.children[1].textContent.trim(), '第二批来了');
+    assert.equal(window.links, linksBefore);
+    assert.equal(window.mathRoots.filter((text) => text.includes('完成')).length, 1);
+
+    // Scrolling back pauses following. Returning to the end resumes it.
+    let height = 1000;
+    Object.defineProperty(view, 'scrollHeight', { configurable: true, get: () => height });
+    Object.defineProperty(view, 'clientHeight', { configurable: true, get: () => 100 });
+    window.arrive('第二批来了一些');
+    assert.equal(view.scrollTop, 900);
+    height = 1400;
+    view.dispatchEvent(new window.Event('scroll'));
+    assert.equal(button.classList.contains('hidden'), true, 'new text alone does not pause');
+    window.arrive('第二批来了更多');
+    assert.equal(view.scrollTop, 1300);
+    view.scrollTop = 200;
+    view.dispatchEvent(new window.Event('scroll'));
+    assert.equal(button.classList.contains('hidden'), false);
+    window.arrive('第二批来了更多文字');
+    assert.equal(view.scrollTop, 200);
+    button.click();
+    assert.equal(view.scrollTop, 1300);
+    assert.equal(button.classList.contains('hidden'), true);
+    window.document.getElementById('source-viewer').dispatchEvent(new window.Event('wheel'));
+    assert.equal(button.classList.contains('hidden'), false);
+    window.eval('streamingTaskId=null;updateFollowButton()');
+    assert.equal(button.classList.contains('hidden'), true);
+
+    // The finished document is one piece, so a list may span two batches.
+    window.eval("tasks[0].batches=[{id:'a',status:'completed',markdown:'- 一'},{id:'b',status:'completed',markdown:'- 二'}];tasks[0].status='completed';rebuildTaskMarkdownFromBatches(tasks[0]);renderResultPane(tasks[0])");
+    assert.equal(view.children.length, 1);
+    assert.equal(view.querySelectorAll('ul').length, 1);
+    // Zooming redraws the source, not the text.
+    const list = view.querySelector('ul');
+    window.eval('currentZoom+=.1;sourceRenderToken+=1;renderResultPane(tasks[0])');
+    assert.equal(view.querySelector('ul'), list);
+    dom.window.close();
+});
+
+test('the exported page shows formulas by itself and cannot load or run anything', async () => {
+    const { dom, window } = createBrowser();
+    await boot(window);
+    window.eval(fs.readFileSync(path.join(rootDir, 'static/vendor/katex/katex.min.js'), 'utf8'));
+    window.eval(fs.readFileSync(path.join(rootDir, 'static/vendor/katex/contrib/auto-render.min.js'), 'utf8'));
+    const page = window.eval(`standaloneHtmlForTask({name:'<unsafe>.pdf',modelName:'Model & One',images:{},
+      markdown:'# Title\\n\\n$5 and $6, $x^2$\\n\\n$$\\\\frac{1}{2}$$\\n\\n![p](https://track.example/p.png)<script>x()</script>'})`);
+    assert.ok(page.startsWith('<!doctype html>'));
+    const saved = new JSDOM(page).window.document;
+    assert.equal(saved.title, '<unsafe>.pdf');
+    assert.match(saved.querySelector('header p').textContent, /^Model & One/);
+    assert.match(saved.querySelector('meta[http-equiv="Content-Security-Policy"]').content, /default-src 'none'; img-src data:/);
+    assert.equal(saved.querySelectorAll('math').length, 2);
+    assert.equal(saved.querySelectorAll('.katex-html, script, link').length, 0);
+    assert.match(saved.querySelector('main p').textContent, /^\$5 and \$6, /);
+
+    const text = window.eval("standaloneHtmlForTask({name:'a',modelId:'pp-ocrv6',markdown:'# 1 *x*\\n<b> $y$\\n\\n第二页'})");
+    const plain = new JSDOM(text).window.document;
+    assert.deepEqual(Array.from(plain.querySelectorAll('main p'), (p) => p.innerHTML), ['# 1 *x*<br>&lt;b&gt; $y$', '第二页']);
+    dom.window.close();
+});
+
+test('a finished result keeps the filters it was made with', async () => {
+    const { dom, window } = createBrowser();
+    await boot(window);
+    const { document } = window;
+    const labels = (settings) => {
+        window.settings = settings;
+        return Array.from(window.eval('ignoredLayoutLabels({benchmark:{parsingSettings:window.settings}})'));
+    };
+    assert.deepEqual(labels({ markdownIgnoreLabels: [] }), []);
+    assert.deepEqual(labels({ markdownIgnoreLabels: ['number', 'footnote'] }),
+        ['number', 'page_number', 'page_num', 'footnote', 'page_footnote']);
+    assert.ok(document.getElementById('ignore-header-switch').checked);
+    window.eval(`
+      const block=(block_label,block_content,y)=>({block_label,block_content,block_bbox:[0,y,9,y+5]});
+      tasks=[{id:'v',modelId:'paddleocr-vl-1.8',status:'completed',markdown:'页眉\\n\\n正文',batches:[],
+        benchmark:{parsingSettings:{markdownIgnoreLabels:[]}},
+        ocrResults:[{prunedResult:{width:100,height:100,parsing_res_list:[block('header','页眉',0),block('text','正文',20)]}}]}];
+      activeTaskId='v';activeResultView='markdown';resetResultRenderCache('v');renderResultPane(tasks[0]);`);
+    const shown = () => Array.from(document.querySelectorAll('.official-layout-block'), (element) => element.textContent.trim());
+    assert.deepEqual(shown(), ['页眉', '正文']);
+    document.getElementById('ignore-header-switch').click();
+    assert.deepEqual(shown(), ['页眉', '正文']);
+
+    // Only options that the selected model uses are offered.
+    const offered = (parsingOptions) => {
+        window.capabilities = { parsingOptions };
+        window.eval("updateParsingOptions({id:'m',label:'M',capabilities:window.capabilities})");
+        return Array.from(document.querySelectorAll('.settings-grid [data-option]:not([hidden])')).length;
+    };
+    assert.equal(offered([]), 0);
+    assert.match(document.getElementById('parsing-options-hint').textContent, /只列出 M 会用到的选项/);
+    assert.equal(offered(['markdownIgnoreLabels']), 5);
+    assert.equal(offered(undefined), 13);
+    assert.equal(document.getElementById('parsing-options-hint').textContent, '修改后，下次解析时生效。');
+    dom.window.close();
+});
+
+test('history rows are updated in place and another document can be removed while one is parsed', async () => {
+    const { dom, window } = createBrowser();
+    await boot(window);
+    const { document } = window;
+    window.eval(`tasks=['a','b','c'].map(id=>({id,name:id+'.pdf',status:'pending',batches:[],updatedAt:1}));
+      activeTaskId='a';processingTaskId='a';window.removed=[];deleteTask=(id)=>window.removed.push(id);renderTaskList()`);
+    const rows = () => Array.from(document.querySelectorAll('.task-item'));
+    const [first, second, third] = rows();
+    second.querySelector('.task-open').focus();
+    window.eval("tasks[1].status='completed';renderTaskList()");
+    assert.deepEqual(rows(), [first, second, third]);
+    assert.ok(second.classList.contains('status-completed'));
+    assert.equal(document.activeElement, second.querySelector('.task-open'));
+    assert.deepEqual(rows().map((row) => row.querySelector('.task-delete').disabled), [true, false, false]);
+    third.querySelector('.task-delete').click();
+    assert.deepEqual(Array.from(window.removed), ['c']);
+    window.eval('tasks.reverse();renderTaskList()');
+    assert.deepEqual(rows(), [third, second, first]);
+    assert.equal(document.activeElement, second.querySelector('.task-open'));
+    window.eval('tasks=tasks.filter(task=>task.id!=="b");renderTaskList()');
+    assert.deepEqual(rows(), [third, first]);
+    assert.ok(document.activeElement.matches('.task-open'));
+    dom.window.close();
+});
+
+test('stopping one file holds back the rest of the queue until it is continued', async () => {
+    const { dom, window } = createBrowser();
+    await boot(window);
+    window.eval(`
+      tasks=['a','b','c'].map(id=>({id,name:id,status:'pending',batches:[]}));window.parsed=[];
+      processTask=async(task)=>{window.parsed.push(task.id);task.status=task.id==='a'?'error':'completed';queueInterrupted=task.id==='a'};
+      showNotice=(message,action)=>{window.notice={message,action}};`);
+    await window.eval('processQueue([...tasks])');
+    assert.deepEqual(Array.from(window.parsed), ['a']);
+    assert.equal(window.notice.message, '还有 2 个文件没有解析。');
+    window.eval('tasks=tasks.filter(task=>task.id!=="b")');
+    await window.notice.action.run();
+    assert.deepEqual(Array.from(window.parsed), ['a', 'c']);
+    dom.window.close();
+});
+
+test('a copied token is cleaned, and a lost connection is shown until it returns', async () => {
+    const { dom, window } = createBrowser();
+    await boot(window);
+    const sent = [];
+    window.fetch = async (url, options) => {
+        sent.push(new Headers(options?.headers).get('X-Pandocr-Token') || new Headers(options?.headers).get('Authorization'));
+        return new Response('{}', { status: sent.length === 1 ? 401 : 200 });
+    };
+    window.sessionStorage.clear();
+    window.prompt = () => '\u200b secret-\u00a01 \n';
+    await window.eval("apiFetch('/api/tasks')");
+    assert.match(sent.at(-1), /secret-1$/);
+    const status = () => window.document.getElementById('model-status-text').textContent;
+    window.fetch = async () => { throw new TypeError('down'); };
+    await window.eval('loadModelRuntime({silent:true})');
+    assert.notEqual(status(), '与服务断开，正在重连');
+    await window.eval('loadModelRuntime({silent:true})');
+    assert.equal(status(), '与服务断开，正在重连');
+    window.fetch = async () => new Response('{"models":{}}', { status: 200 });
+    await window.eval('loadModelRuntime({silent:true})');
+    assert.notEqual(status(), '与服务断开，正在重连');
+    dom.window.close();
+});
+
+test('the export menu closes with Escape, a click elsewhere, or a choice', async () => {
+    const { dom, window } = createBrowser();
+    await boot(window);
+    const { document } = window;
+    const menu = document.getElementById('export-menu');
+    menu.open = true;
+    document.body.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    assert.equal(menu.open, false);
+    assert.equal(document.activeElement, menu.querySelector('summary'));
+    menu.open = true;
+    menu.querySelector('.export-menu-popover').click();
+    assert.equal(menu.open, true);
+    document.getElementById('source-viewer').click();
+    assert.equal(menu.open, false);
+    menu.open = true;
+    window.eval('downloadActiveTaskAsHtml=()=>{}');
+    document.getElementById('html-export-btn').click();
+    assert.equal(menu.open, false);
+    window.eval("announce('完成')");
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    assert.equal(document.querySelector('[role="status"]#announcer').textContent, '完成');
+    dom.window.close();
+});
+
+test('captions are linked by their number, sharp pages fit the canvas limit, and pages are remembered', async () => {
+    const { dom, window } = createBrowser();
+    await boot(window);
+    const caption = (text) => window.eval(`findCaptionLayoutBlock(normalizeMatchText(${JSON.stringify(text)}),
+      [{label:'text',text:normalizeMatchText('图 2 显示')},{label:'figure_title',text:normalizeMatchText('图 1 结构')},
+       {label:'figure_title',text:normalizeMatchText('图 12 结果')},{label:'image_caption',text:normalizeMatchText('图 2 流程')}],0)?.index`);
+    assert.equal(caption('图 2 流程图（示意，与版面识别的文字差别很大的说明）'), 3);
+    assert.equal(caption('图 12 其他'), 2);
+    assert.equal(caption('图 3 没有'), undefined);
+    assert.equal(caption('正文'), undefined);
+
+    window.devicePixelRatio = 3;
+    assert.equal(window.eval('canvasPixelRatio({width:600,height:800})'), 3);
+    const limited = window.eval('canvasPixelRatio({width:4000,height:5000})');
+    assert.ok(limited < 1 && 4000 * 5000 * limited ** 2 <= 16 * 1024 * 1024 + 1);
+
+    window.eval("activeTaskId='one';currentPage=7;updatePdfControls();activeTaskId='two';currentPage=1;updatePdfControls()");
+    assert.deepEqual(['one', 'two', 'new'].map((id) => window.eval(`sourcePageByTask.get('${id}')`)), [7, 1, undefined]);
+    window.eval("forgetTask('one')");
+    assert.equal(window.eval("sourcePageByTask.has('one')"), false);
+    dom.window.close();
+});
+
+// Requests that reach the server, with an answer for each kind.
+function recordRequests(window) {
+    const requests = [];
+    window.fetch = async (url, options = {}) => {
+        const { pathname, search } = new URL(url, 'http://localhost:8000');
+        const method = options.method || 'GET';
+        requests.push({ method, path: pathname + search, body: options.body });
+        if (pathname.endsWith('/source/pages')) {
+            const query = new URLSearchParams(search);
+            const content = `%PDF ${query.get('start_page')}-${query.get('end_page')}`;
+            return { ok: true, status: 200, headers: new Headers(), blob: async () => new window.Blob([content]) };
+        }
+        if (method === 'POST' && options.body?.get) {
+            const content = await new Promise((resolve) => {
+                const reader = new window.FileReader();
+                reader.onload = () => resolve(reader.result);
+                reader.readAsText(options.body.get('file'));
+            });
+            const [first, last] = content.match(/\d+/g).map(Number);
+            const pages = Array.from({ length: last - first + 1 }, (_, index) => ({
+                markdown: { text: `page ${first + index}\n\n![](imgs/a.png)`, images: { 'imgs/a.png': btoa(`picture ${first + index}`) } }
+            }));
+            return jsonResponse({
+                markdown: pages.map((page) => page.markdown.text).join('\n\n'),
+                images: { 'imgs/a.png': btoa(`picture ${first}`) },
+                layoutParsingResults: pages.length === 1 ? pages : pages.map((page, index) => ({
+                    markdown: { text: page.markdown.text.replace('a.png', `${index}.png`), images: { [`imgs/${index}.png`]: page.markdown.images['imgs/a.png'] } }
+                }))
+            });
+        }
+        return jsonResponse({ kept: [] });
+    };
+    return requests;
+}
+
+test('every batch reads its own pages and the pictures of all batches are kept', async () => {
+    const { dom, window } = createBrowser();
+    await boot(window);
+    const requests = recordRequests(window);
+    window.eval(`
+      renderSource=async()=>{};loadModelRuntime=async()=>modelRuntime;
+      window.doc={id:'task-pages',name:'d.pdf',sourceKind:'pdf',sourceUrl:'/api/tasks/task-pages/source',pageCount:3,pdfBatchSize:1,
+        modelId:'paddleocr-vl-1.8',status:'pending',markdown:'',images:{},ocrResults:[],batches:[]};
+      tasks=[window.doc];activeTaskId='task-pages';els.pdfBatchSizeInput.value='1';`);
+    await window.eval('processTask(window.doc)');
+    assert.equal(window.doc.status, 'completed', window.doc.error);
+    assert.deepEqual(requests.filter(({ path }) => path.includes('/source/pages')).map(({ path }) => path), [1, 2, 3].map(
+        (page) => `/api/tasks/task-pages/source/pages?start_page=${page}&end_page=${page}`));
+    assert.deepEqual([...window.doc.markdown.matchAll(/page (\d)/g)].map((match) => match[1]), ['1', '2', '3']);
+    const pictures = [...window.doc.markdown.matchAll(/!\[\]\((.+?)\)/g)].map((match) => atob(window.doc.images[match[1]]));
+    assert.deepEqual(pictures, ['picture 1', 'picture 2', 'picture 3']);
+    dom.window.close();
+});
+
+test('nothing is deleted or recognized again without the consent of the user', async () => {
+    const { dom, window } = createBrowser();
+    await boot(window);
+    const requests = recordRequests(window);
+    const reset = () => {
+        requests.length = 0;
+        window.eval(`processTask=async(task)=>{window.restarted=task.id};window.restarted='';
+          tasks=['task-a','task-b'].map(id=>({id,name:id,status:'completed',markdown:'text',images:{},ocrResults:[],batches:[{status:'completed'}]}));
+          activeTaskId='task-b'`);
+    };
+    const changed = () => requests.filter(({ method }) => method !== 'GET').map(({ method, path }) => `${method} ${path}`);
+    for (const [action, request] of [
+        ['clearHistory()', 'DELETE /api/tasks'], ["deleteTask('task-a')", 'DELETE /api/tasks/task-a'], ['restartTask(tasks[0])', null],
+    ]) {
+        reset();
+        window.confirm = () => false;
+        await window.eval(action);
+        assert.deepEqual([changed(), window.eval('tasks.length'), window.restarted], [[], 2, ''], action);
+        window.confirm = () => true;
+        await window.eval(action);
+        assert.deepEqual([changed(), window.restarted], request ? [[request], ''] : [[], 'task-a'], action);
+    }
+    dom.window.close();
+});
+
+test('exports and streams use the addresses of the server', async () => {
+    const { dom, window } = createBrowser();
+    await boot(window);
+    const requests = recordRequests(window);
+    window.eval(`downloadBlob=()=>{};
+      tasks=[{id:'task a',name:'a.pdf',status:'completed',markdown:'text',images:{},ocrResults:[],batches:[]}];activeTaskId='task a'`);
+    const { paths } = JSON.parse(fs.readFileSync(path.join(rootDir, 'webui-openapi.json'), 'utf8'));
+    for (const format of ['docx', 'xlsx', 'csv', 'searchable-pdf']) {
+        await window.eval(`downloadTaskServerExport('${format}','x',{disabled:false})`);
+        assert.equal(requests.at(-1).path, `/api/tasks/task%20a/export/${format}`);
+    }
+    assert.ok(paths['/api/tasks/{task_id}/export/{export_format}'].get);
+    window.fetch = async (url, options) => {
+        requests.push({ method: options.method, path: new URL(url, 'http://localhost:8000').pathname });
+        return new Response(JSON.stringify({ type: 'final', markdown: 'streamed', images: {}, layoutParsingResults: [] }) + '\n');
+    };
+    await window.eval(`callStreamingUnlimitedOCR({id:'b',label:'b',markdown:''},{id:'t',images:{},batches:[],markdown:''},new FormData(),
+        {endpoint:'/api/unlimited-ocr'})`).catch(() => {});
+    assert.deepEqual(requests.at(-1), { method: 'POST', path: '/api/unlimited-ocr/stream' });
+    assert.ok(paths['/api/unlimited-ocr/stream'].post);
+    dom.window.close();
+});
+
+test('screenshots and files are added by pasting, but not while writing', async () => {
+    const { dom, window } = createBrowser();
+    await boot(window);
+    window.eval('window.added=[];handleFiles=async(files)=>{window.added.push(...files)}');
+    const paste = (target, files) => {
+        const event = new window.Event('paste', { bubbles: true, cancelable: true });
+        Object.defineProperty(event, 'clipboardData', { value: { files } });
+        target.dispatchEvent(event);
+        return event.defaultPrevented;
+    };
+    const image = new window.File(['x'], 'image.png', { type: 'image/png' });
+    const report = new window.File(['x'], 'report.pdf', { type: 'application/pdf' });
+    assert.equal(paste(window.document.body, [image, report]), true);
+    assert.match(window.added[0].name, /^粘贴的图片 [\d\- ]+\.png$/);
+    assert.equal(window.added[0].type, 'image/png');
+    assert.equal(window.added[1].name, 'report.pdf');
+    assert.equal(paste(window.document.body, []), false);
+    assert.equal(paste(window.document.getElementById('task-search'), [image]), false);
+    assert.equal(window.added.length, 2);
+    dom.window.close();
+});
+
+test('the history is searched by name at once and by text from the server', async () => {
+    const { dom, window } = createBrowser();
+    await boot(window);
+    const requests = [];
+    window.fetch = async (url) => {
+        requests.push(url);
+        if (url.includes('broken')) throw new TypeError('down');
+        return jsonResponse({ tasks: [{ id: 'b', excerpt: '…the <b>invoice</b> number' }, { id: 'a', excerpt: null }] });
+    };
+    window.eval("tasks=['a','b','c'].map(id=>({id,name:id+'.pdf',status:'completed',batches:[]}))");
+    const search = async (text) => {
+        window.eval(`els.taskSearch.value=${JSON.stringify(text)}`);
+        await window.eval('searchTaskText()');
+        return [...window.document.querySelectorAll('.task-item')].map((row) => row.querySelector('.task-name').textContent);
+    };
+    assert.deepEqual(await search('Invoice &'), ['b.pdf']);
+    assert.ok(requests[0].endsWith('/api/tasks?q=invoice%20%26'));
+    assert.equal(window.document.querySelector('.task-meta').textContent, '…the <b>invoice</b> number');
+    await search('invoice &');
+    assert.equal(requests.length, 1);
+    assert.deepEqual(await search('c'), ['c.pdf']);
+    assert.equal(requests.length, 1, 'one letter is not worth reading every document');
+    window.eval("els.taskSearch.value='broken';renderTaskList()");
+    assert.deepEqual(await search('broken'), []);
+    assert.deepEqual(await search(''), ['a.pdf', 'b.pdf', 'c.pdf']);
     dom.window.close();
 });

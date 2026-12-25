@@ -10,6 +10,7 @@ $ChinesePlaceholder = -join (@(0x8BF7, 0x66FF, 0x6362, 0x4E3A, 0x968F, 0x673A, 0
 $UnsafeTokens = @(
     'pandocr-internal-controller-v1',
     'change-this-to-a-random-long-value',
+    'local-dev-controller-token',
     $ChinesePlaceholder
 )
 

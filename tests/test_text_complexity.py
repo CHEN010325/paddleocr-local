@@ -22,10 +22,17 @@ SIZE = 64 * 1024
 TIME_LIMIT_SECONDS = 2.0
 
 
+@pytest.fixture(scope="module", autouse=True)
+def drawing_library_is_loaded():
+    # Loading it takes seconds on a busy machine and says nothing about the text.
+    exporters._formula_image("x^2")
+
+
 def _elapsed(function, value):
-    started = time.perf_counter()
+    """Processor time, so that other tests running at the same time do not count."""
+    started = time.process_time()
     function(value)
-    return time.perf_counter() - started
+    return time.process_time() - started
 
 
 EXPORTER_CASES = {
@@ -43,6 +50,15 @@ EXPORTER_CASES = {
     "latex-whitespace-without-newline": (exporters._normalize_latex_source, " " * SIZE + "x"),
     # Retried-from-every-opener scans.
     "plain-backslashes": (exporters.plain_markdown_text, "\\" * SIZE),
+    "plain-emphasis-openers": (exporters.plain_markdown_text, "**a " * (SIZE // 4) + "_b __c ~~d " * (SIZE // 10)),
+    "plain-code-openers": (exporters.plain_markdown_text, "".join("`" * (n % 300 + 1) + "a" for n in range(400))),
+    "plain-comment-openers": (exporters.plain_markdown_text, "<!--" * (SIZE // 4)),
+    "plain-unclosed-tags": (exporters.plain_markdown_text, "<sup><b a=" * (SIZE // 10)),
+    "plain-tag-attributes": (exporters.plain_markdown_text, "<div" + " a=b" * (SIZE // 4) + "<"),
+    "plain-nested-links": (exporters.plain_markdown_text, "[a](x(" * (SIZE // 6)),
+    "latex-text-braces": (exporters._formula_fallback_text, "{" * SIZE + "\\frac" * (SIZE // 5)),
+    "latex-unclosed-arrays": (exporters._formula_image, "\\begin{array}" * (SIZE // 13)),
+    "docx-soft-lines": (lambda text: exporters.build_docx({"markdown": text}), "line\n" * (SIZE // 5)),
     "plain-link-openers": (exporters.plain_markdown_text, "[" * SIZE),
     "plain-image-openers": (exporters.plain_markdown_text, "![" * (SIZE // 2)),
     "plain-link-without-paren": (exporters.plain_markdown_text, "[a](" * (SIZE // 4)),
@@ -56,17 +72,37 @@ EXPORTER_CASES = {
         lambda text: list(exporters._iter_formula_matches(text)),
         "\\begin{equation}" * (SIZE // 16),
     ),
+    "multiline-unclosed-formulas": (
+        lambda text: exporters._join_multiline_formulas(text.split("\n")),
+        "$$ a\nplain words here\n\n" * (SIZE // 24) + "$$",
+    ),
+    "multiline-unclosed-environments": (
+        lambda text: exporters._join_multiline_formulas(text.split("\n")),
+        "\\begin{array}\n\\begin{matrix}\n" * (SIZE // 28) + "\\end{equation}",
+    ),
+    "multiline-backslashes-and-backticks": (
+        lambda text: exporters._join_multiline_formulas(text.split("\n")),
+        "\\" * SIZE + "`" * (SIZE + 1),
+    ),
     "formula-shorthand-backslashes": (
         lambda text: list(exporters._iter_formula_matches(text)),
         "x " + "\\" * SIZE + "arrayl",
+    ),
+    "formula-many-prices": (
+        lambda text: list(exporters._iter_formula_matches(text)),
+        "$5 and " * (SIZE // 7),
+    ),
+    "formula-unclosed-tags-between-dollars": (
+        lambda text: list(exporters._iter_formula_matches(text)),
+        "$" + "<a " * (SIZE // 6) + " |" * (SIZE // 4) + "$",
     ),
     "shorthand-terminator-whitespace": (
         exporters._shorthand_formula_source,
         "x = \\arrayll a " + " \\" * (SIZE // 2) + " rightx",
     ),
-    "html-unclosed-tables": (exporters.extract_html_table_specs, "<table>" * (SIZE // 7)),
+    "html-unclosed-tables": (exporters._prepare_html_table_markers, "<table>" * (SIZE // 7)),
     "xlsx-table-scan": (lambda text: list(exporters._spreadsheet_tables(text)), "<table>" * (SIZE // 7)),
-    "html-table-heads-without-gt": (exporters.extract_html_table_specs, "<table " * (SIZE // 7)),
+    "html-table-heads-without-gt": (exporters._prepare_html_table_markers, "<table " * (SIZE // 7)),
     "html-table-markers": (
         lambda text: exporters._prepare_html_table_markers(text),
         "<table>" * (SIZE // 7),
@@ -116,14 +152,14 @@ def test_latex_backslash_runs_collapse_in_one_pass(source, expected):
 
 
 def test_formula_scanner_matches_regex_semantics():
-    text = "cost \\$5 and $x^2$ then \\(a\\) \\[b\\] $$c$$ \\\\(d\\) $ e f $"
+    text = "cost \\$5 and $x^2$ then \\(a\\) \\[b\\] $$c$$ \\\\(d\\) $ e f $ or 5$ and 6$"
     found = [match.group(0) for match in exporters._iter_formula_matches(text)]
-    assert found == ["$x^2$", "\\(a\\)", "\\[b\\]", "$$c$$"]
+    assert found == ["$x^2$", "\\(a\\)", "\\[b\\]", "$$c$$", "$ e f $"]
 
 
 def test_links_and_images_are_flattened_as_before():
-    text = "[a [b](u) ![alt](img.png \"t\") [[x](y) [no]( ) [z](w)"
-    assert exporters.plain_markdown_text(text) == "a [b alt [x no z"
+    text = "[a [b](/u) ![alt](img.png \"t\") [[x](#y) [no]( ) [z](w.md)"
+    assert exporters.plain_markdown_text(text) == "[a b alt [x [no]( ) z"
 
 
 @pytest.mark.parametrize(

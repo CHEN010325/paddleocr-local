@@ -4,16 +4,14 @@ WORKDIR /app
 
 COPY requirements-bootstrap.txt ./
 RUN python -m pip install --no-cache-dir --require-hashes -r requirements-bootstrap.txt
-RUN python -m pip install --no-cache-dir \
-      fastapi==0.136.1 \
-      uvicorn==0.46.0 \
-      httpx==0.28.1 \
-      Pillow==13.0.0 \
-      pymupdf==1.27.2.2 \
+COPY requirements-hpd-adapter.lock ./
+RUN python -m pip install --no-cache-dir --require-hashes --only-binary :all: -r requirements-hpd-adapter.lock \
     && python -m pip check
 
 COPY hpd_parsing_adapter.py /app/hpd_parsing_adapter.py
 COPY ocr_pages.py /app/ocr_pages.py
 
+# The controller compares this copy with the current file to find outdated images.
+COPY Dockerfile.hpd-parsing-adapter /app/Dockerfile.hpd-parsing-adapter
 ENTRYPOINT []
 CMD ["uvicorn", "hpd_parsing_adapter:app", "--host", "0.0.0.0", "--port", "8080"]

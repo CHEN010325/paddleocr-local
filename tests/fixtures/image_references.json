@@ -1,0 +1,13 @@
+{
+  "names": {"imgs/a.png": "p1/a.png", "imgs/a(1).png": "p1/a(1).png", "a&b.png": "p1/a&b.png", "a b.png": "p1/ab.png"},
+  "cases": [
+    ["![](imgs/a.png)", "![](p1/a.png)"],
+    ["![](imgs/a.png \"图1\") ![x](<imgs/a.png> '图 (1)')", "![](p1/a.png \"图1\") ![x](<p1/a.png> '图 (1)')"],
+    ["![图 [1]](imgs/a.png) ![图 [1] 和 [2]](imgs/a(1).png)", "![图 [1]](p1/a.png) ![图 [1] 和 [2]](p1/a(1).png)"],
+    ["![](a b.png) [file](imgs/a.png)", "![](p1/ab.png) [file](p1/a.png)"],
+    ["<img src=imgs/a.png> <img alt=\"x\" src='imgs/a.png' width=5>", "<img src=\"p1/a.png\"> <img alt=\"x\" src='p1/a.png' width=5>"],
+    ["<img src=\"a&amp;b.png\"><img src=\"a&b.png\"/>", "<img src=\"p1/a&amp;b.png\"><img src=\"p1/a&amp;b.png\"/>"],
+    ["<img data-src=\"imgs/a.png\" src=\"other.png\"> ![](x/imgs/a.png) ![](imgs/a.png.bak)", "<img data-src=\"imgs/a.png\" src=\"other.png\"> ![](x/imgs/a.png) ![](imgs/a.png.bak)"],
+    ["imgs/a.png is text", "imgs/a.png is text"]
+  ]
+}

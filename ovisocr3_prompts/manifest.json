@@ -21,9 +21,9 @@
     "ovisocr3_prompts/text_translation.txt": "82d6fecdacebd20f864e43c4d5d024b4dba03801118a83b48c5943b1c8b38dd7",
     "ovisocr3_prompts/visual_question_answering.txt": "910753f062284aeb81a4b02e7233ba838dc34b427e245801713381cd3e60c2d9",
     "ovisocr3_prompts/word_spotting.txt": "7fb246da0a3b37529562e71e2fc685ac43fcf0266d22a443855fac70cc768a77",
-    "ovisocr3_reference.py": "08d1061848426a81a2a31e33f9c8be2b11dfab1aa269eea2935dc3883e8f05d8",
+    "ovisocr3_reference.py": "5c9048310688f220a166f460eb258f34412b9bb77e15ce36e89538bd2314bd0d",
     "ovisocr3_assets/mathjax.js": "a4354ff94fd868aea0cc6eaaa79a57fda0588646fc46ee3700a349ee0a11cbe6"
   },
   "upstreamReferenceSha256": "3c5d4ded915fee1e27c4b662b37f11f231f0b5fb9b8a12e60a3586a53272e2ad",
-  "referenceAdaptation": "Explicit UTF-8 text I/O on Windows and canonical LF source line endings; structured category projection retains literal code fences instead of unwrapping them as response fences. TABLE matching uses a linear-time scanner with results identical to the original regex (avoids quadratic scans on unclosed tables). Inference prompts and table reconstruction algorithm unchanged."
+  "referenceAdaptation": "Explicit UTF-8 text I/O on Windows and canonical LF source line endings; structured category projection retains literal code fences instead of unwrapping them as response fences. TABLE matching uses a linear-time scanner with results identical to the original regex (avoids quadratic scans on unclosed tables). A failed page pair is reported in pair_errors while the other pairs are still reconstructed, and a cancelled request stops the document. Model-supplied HTML is rendered under a Content-Security-Policy that runs only the local MathJax bundle, and comments, CDATA and declarations are removed. Inference prompts and table reconstruction algorithm unchanged."
 }

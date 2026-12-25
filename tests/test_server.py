@@ -1,4 +1,3 @@
-import asyncio
 import importlib
 import io
 import json
@@ -329,7 +328,10 @@ class ServerTaskApiTests(unittest.TestCase):
         self.assertEqual(dockerfile, expected)
         self.assertEqual(
             self.server.docker_build_args_for("unlimited-ocr-sglang"),
-            {"UNLIMITED_OCR_SGLANG_WHEEL_URL": self.server.UNLIMITED_OCR_SGLANG_WHEEL_URL},
+            {
+                "CUDA_BASE_IMAGE": self.server.UNLIMITED_OCR_SGLANG_CUDA_BASE_IMAGE,
+                "UNLIMITED_OCR_SGLANG_WHEEL_URL": self.server.UNLIMITED_OCR_SGLANG_WHEEL_URL,
+            },
         )
         self.assertEqual(
             self.server.docker_build_args_for("paddleocr-ocr-api"),
@@ -384,28 +386,6 @@ class ServerTaskApiTests(unittest.TestCase):
                 settings_path.unlink(missing_ok=True)
             else:
                 settings_path.write_text(previous, encoding="utf-8")
-
-    def test_unlimited_ocr_backend_switch_restores_previous_backend_on_failure(self):
-        previous_backend = self.server.unlimited_ocr_runtime_backend
-        previous_lock = self.server.model_runtime_lock
-        self.server.unlimited_ocr_runtime_backend = "sglang"
-        self.server.model_runtime_lock = asyncio.Lock()
-        ensure_mock = AsyncMock(side_effect=[RuntimeError("preload failed"), None])
-        try:
-            with (
-                patch.object(self.server, "model_runtime_status", new=AsyncMock(return_value={"running": True})),
-                patch.object(self.server, "ensure_unlimited_ocr_backend_runtime", new=ensure_mock),
-                patch.object(self.server.logger, "exception"),
-            ):
-                asyncio.run(self.server.activate_unlimited_ocr_backend("transformers"))
-
-            self.assertEqual(self.server.unlimited_ocr_runtime_backend, "sglang")
-            self.assertEqual([call.args[0] for call in ensure_mock.await_args_list], ["transformers", "sglang"])
-            self.assertEqual(self.server.model_runtime_operation["state"], "error")
-        finally:
-            self.server.unlimited_ocr_runtime_backend = previous_backend
-            self.server.model_runtime_lock = previous_lock
-            self.server.set_model_runtime_operation("idle", "", "paddleocr-vl-1.8")
 
     def test_cross_origin_mutation_is_rejected_without_allowlisted_origin(self):
         response = self.client.post(
@@ -550,6 +530,25 @@ class ServerTaskApiTests(unittest.TestCase):
 
         self.assertEqual(box, (184, 576, 1016, 1824))
 
+    def test_unlimited_ocr_crops_the_marked_region_at_every_page_size(self):
+        import base64
+        adapter = importlib.import_module("unlimited_ocr_adapter")
+        from PIL import Image
+
+        # A4 at 96 DPI, a phone photo, a tall receipt, and a page wider than 1400 px.
+        for width, height in ((794, 1123), (1080, 1920), (683, 2048), (1654, 2339)):
+            with self.subTest(size=(width, height)):
+                page = Image.new("RGB", (width, height), "white")
+                left, top, right, bottom = (int(v) for v in (width * .5, height * .6, width * .9, height * .8))
+                page.paste("red", (left, top, right, bottom))
+                buffer = io.BytesIO()
+                page.save(buffer, format="PNG")
+                block = {"bbox": [500, 600, 900, 800], "label": "image", "page_index": 0}
+                _, encoded = adapter.crop_block_image(block, [buffer.getvalue()], 1)
+                with Image.open(io.BytesIO(base64.b64decode(encoded))) as crop:
+                    red = sum(count for count, color in crop.getcolors(1 << 24) if color == (255, 0, 0))
+                self.assertEqual(red, (right - left) * (bottom - top))
+
     def test_ovisocr2_visual_regions_are_cropped_and_rewritten(self):
         adapter = importlib.import_module("ovisocr2_adapter")
         from PIL import Image
@@ -621,13 +620,13 @@ class ServerTaskApiTests(unittest.TestCase):
 
     def test_unlimited_ocr_repetition_guard_flags_degenerate_output(self):
         adapter = importlib.import_module("unlimited_ocr_adapter")
-        repeated = " ".join(["attention weight normalization"] * 20)
+        repeated = " ".join(["attention weight normalization"] * 40)
 
         self.assertEqual(adapter.detect_degenerate_repetition(repeated), "attention weight normalization")
 
     def test_unlimited_ocr_repetition_guard_flags_dense_numbered_loop(self):
         adapter = importlib.import_module("unlimited_ocr_adapter")
-        repeated = " ".join(f"attention weight normalization {index}" for index in range(20))
+        repeated = " ".join(f"attention weight normalization {index}" for index in range(40))
 
         self.assertEqual(adapter.detect_degenerate_repetition(repeated), "attention weight normalization")
 
@@ -814,12 +813,14 @@ class ServerTaskApiTests(unittest.TestCase):
         )
         self.assertEqual(
             export_parameter["schema"]["enum"],
-            ["docx", "xlsx", "searchable-pdf"],
+            ["docx", "xlsx", "csv", "searchable-pdf"],
         )
         expected_media_types = {
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             "application/pdf",
+            "text/csv",
+            "application/zip",
         }
         response_content = operation["responses"]["200"]["content"]
         self.assertEqual(set(response_content), expected_media_types)

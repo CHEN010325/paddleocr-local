@@ -1,13 +1,41 @@
-# Optional overlay for docker-compose.cpu.yml. Reuse only the isolated converter.
+# Optional overlay for docker-compose.cpu.yml.
 services:
+  # The same converter as in docker-compose.yml, and a test compares them. It is
+  # not taken from there with "extends", because Compose would then ask for the
+  # controller token of the GPU deployment. No image name: Compose scopes the
+  # local image to the CPU project.
   office:
-    extends:
-      file: docker-compose.yml
-      service: pandocr-office-converter
-    container_name: !reset null
-    # Let Compose scope the local image to the CPU project too.
-    image: !reset null
-    pull_policy: !reset null
+    build:
+      context: .
+      dockerfile: Dockerfile.office-converter
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+    environment:
+      - PANDOCR_MAX_UPLOAD_MB=${PANDOCR_MAX_UPLOAD_MB:-512}
+      - PANDOCR_MAX_HTTP_BODY_MB=${PANDOCR_MAX_HTTP_BODY_MB:-0}
+      - PANDOCR_OFFICE_TIMEOUT_SECONDS=${PANDOCR_OFFICE_TIMEOUT_SECONDS:-180}
+      - PANDOCR_OFFICE_CONCURRENCY=${PANDOCR_OFFICE_CONCURRENCY:-2}
+    read_only: true
+    tmpfs:
+      - /tmp:size=${PANDOCR_OFFICE_TMP_SIZE:-2g},mode=1777
+    mem_limit: ${PANDOCR_OFFICE_MEMORY:-4g}
+    pids_limit: 512
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8080/health')\" || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    networks:
+      - pandocr-document-network
   web:
     environment:
       PANDOCR_OFFICE_CONVERTER_URL: http://office:8080/convert

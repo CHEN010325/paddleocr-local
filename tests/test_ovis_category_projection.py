@@ -94,10 +94,10 @@ def test_crosspage_projection_keeps_table_caption_code_math_and_raw_inputs():
     with Image.new('RGB', (100, 100)) as image:
         result = enhance_document([image], raws, 'figure_captioning', unexpected_infer, object())
     assert result['status'] == 'complete'
-    assert blocks[0]['content'] in result['markdown']
-    assert blocks[1]['content'] in result['markdown']
-    assert '$$\n\\text{price}=5\\$\n$$' in result['markdown']
-    assert '# Document title' in result['markdown']
+    assert blocks[0]['content'] in result['pages'][0]
+    assert blocks[1]['content'] in result['pages'][0]
+    assert '$$\n\\text{price}=5\\$\n$$' in result['pages'][0]
+    assert '# Document title' in result['pages'][0]
     assert raws == [raw]
 
 
@@ -112,4 +112,4 @@ def test_crosspage_structured_algorithm_at_page_start_keeps_code_fences(language
     with Image.new('RGB', (100, 100)) as image:
         result = enhance_document([image], [json.dumps(blocks)], 'figure_captioning', None, object())
     assert result['status'] == 'complete'
-    assert result['markdown'].strip() == code + '\n\nFollowing paragraph'
+    assert result['pages'][0].strip() == code + '\n\nFollowing paragraph'

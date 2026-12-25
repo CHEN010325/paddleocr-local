@@ -21,4 +21,6 @@ def resolve_model_settings(environ=None):
 
 
 def ovis_env(suffix, default):
-    return os.getenv('OVISOCR3_' + suffix, os.getenv('OVISOCR2_' + suffix, default))
+    """One setting; an empty value counts as not set. An image can bring its own defaults."""
+    names = ('OVISOCR3_' + suffix, 'OVISOCR2_' + suffix, 'OVISOCR3_DEFAULT_' + suffix)
+    return next((value for name in names if (value := os.getenv(name, '').strip())), default)

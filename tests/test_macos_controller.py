@@ -5,7 +5,7 @@ import os
 import subprocess
 import sys
 import threading
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -30,16 +30,14 @@ def controller(tmp_path, monkeypatch):
             "HPD_PARSING_MACOS_VENV": str(tmp_path / "not-installed"),
         },
     ):
-        with patch.dict(sys.modules):
-            sys.modules.pop("server", None)
-            sys.modules.pop("macos_controller", None)
+        # Only these two are loaded again: extension modules cannot be loaded twice.
+        previous = {name: sys.modules.pop(name) for name in ("server", "macos_controller") if name in sys.modules}
+        try:
             module = importlib.import_module("macos_controller")
             for name in ("paddle", "ovis"):
                 executable = tmp_path / name / "bin" / "python"
                 executable.parent.mkdir(parents=True)
                 executable.touch(mode=0o755)
-            for command in ("paddlex", "mlx_vlm.server", "activate"):
-                (tmp_path / "paddle" / "bin" / command).touch(mode=0o755)
             active = ["unlimited-ocr"]
 
             async def runtime_status(model_id):
@@ -74,6 +72,10 @@ def controller(tmp_path, monkeypatch):
             monkeypatch.setattr(module.subprocess, "run", run)
             with TestClient(module.app, headers={"X-Pandocr-Controller-Token": module.TOKEN}) as client:
                 yield module, client, calls
+        finally:
+            sys.modules.pop("macos_controller", None)
+            sys.modules.pop("server", None)
+            sys.modules.update(previous)
 
 
 def test_macos_backend_contract_is_authenticated_and_matches_web(controller):
@@ -89,6 +91,14 @@ def test_macos_backend_contract_is_authenticated_and_matches_web(controller):
     assert client.post("/unlimited-ocr/backend", json={"backend": "sglang"}).status_code == 400
     assert client.post("/unlimited-ocr/backend", json={"backend": "transformers"}).status_code == 200
     assert calls == []
+
+
+def test_macos_reconcile_releases_a_lease_left_by_a_killed_web_process(controller):
+    _, client, _ = controller
+    client.post("/ocr-leases/acquire", json={"modelId": "unlimited-ocr"})
+    assert client.post("/model-runtime/switch", json={"modelId": "pp-ocrv6"}).status_code == 409
+    assert client.post("/ocr-leases/reconcile", json={"activeLeaseIds": []}).json()["released"] == 1
+    assert client.post("/model-runtime/switch", json={"modelId": "pp-ocrv6"}).status_code == 200
 
 
 def test_macos_lease_prevents_stop_until_released(controller):
@@ -155,27 +165,54 @@ def test_mac_rejects_unknown_or_uninstalled_target_before_stopping(controller):
     assert calls == []
 
 
-@pytest.mark.parametrize("entry", ["paddlex", "activate", "mlx_vlm.server"])
-def test_missing_paddle_entrypoint_does_not_stop_working_model(controller, tmp_path, entry):
+def test_missing_python_does_not_stop_the_working_model(controller, tmp_path):
     _, client, calls = controller
-    (tmp_path / "paddle" / "bin" / entry).unlink()
+    # The other commands of the environment are not used: they break when the folder is moved.
+    assert [path.name for path in (tmp_path / "paddle/bin").iterdir()] == ["python"]
+    (tmp_path / "paddle/bin/python").unlink()
     response = client.post("/model-runtime/switch", json={"modelId": "paddleocr-vl-1.8"})
-    assert response.status_code == 409
+    assert response.status_code == 409 and "one-click" in response.json()["detail"]
     assert calls == []
     assert client.get("/model-runtime").json()["activeModelId"] == "unlimited-ocr"
-    if entry == "mlx_vlm.server":
-        assert client.post("/model-runtime/switch", json={"modelId": "pp-ocrv6"}).status_code == 200
 
 
 def test_mac_failure_is_reported_and_switch_can_be_retried(controller, monkeypatch):
     module, client, _ = controller
 
-    def fail(command, **_):
-        raise subprocess.CalledProcessError(1, command)
+    original = module.subprocess.run
+
+    def fail(command, **kwargs):
+        if command[-1] == "scripts/start-macos.sh":
+            raise subprocess.CalledProcessError(1, command, output="Port 8082 is already in use\n")
+        return original(command, **kwargs)
 
     with monkeypatch.context() as context:
         context.setattr(module.subprocess, "run", fail)
-        assert client.post("/model-runtime/switch", json={"modelId": "pp-ocrv6"}).status_code == 500
+        response = client.post("/model-runtime/switch", json={"modelId": "pp-ocrv6"})
+        assert response.status_code == 500 and "Port 8082 is already in use" in response.json()["detail"]
         assert client.get("/model-runtime").json()["operation"]["state"] == "error"
     assert client.post("/model-runtime/switch", json={"modelId": "ovisocr3"}).status_code == 200
     assert client.get("/model-runtime").json()["activeModelId"] == "ovisocr2"
+
+
+def test_mac_waits_for_a_model_that_loads_after_its_service_answers(controller, monkeypatch):
+    module, client, _ = controller
+    status, states = module.server.model_runtime_status, iter(["warming"])
+    monkeypatch.setattr(module.server.asyncio, "sleep", AsyncMock())
+
+    async def warming(model_id):
+        current = await status(model_id)
+        if model_id == "pp-ocrv6" and current["ready"] and (state := next(states, None)):
+            return {**current, "ready": False, "state": state}
+        return current
+
+    monkeypatch.setattr(module.server, "model_runtime_status", warming)
+    assert client.post("/model-runtime/switch", json={"modelId": "pp-ocrv6"}).status_code == 200
+
+
+def test_mac_names_a_script_that_takes_too_long(controller, monkeypatch):
+    module, _, _ = controller
+    error = subprocess.TimeoutExpired("bash", 5, output="Downloading weights\n".encode())
+    monkeypatch.setattr(module.subprocess, "run", Mock(side_effect=error))
+    with pytest.raises(RuntimeError, match="took longer than 5 seconds.*\n.*Downloading weights"):
+        module._run_script("scripts/start-macos.sh", {}, 5)

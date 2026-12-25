@@ -7,16 +7,22 @@ import logging
 import math
 import os
 import re
+from functools import lru_cache
 from html.parser import HTMLParser
 from typing import Any
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from PIL import Image
-from ocr_pages import input_file_type, page_count as pdf_page_count, render_pages
+from ocr_pages import (
+    REPETITION_DETECTION, REPETITION_WARNING, RequestLog, configure_logging,
+    input_file_type, load_image, page_count as pdf_page_count, render_pages, resolve_file_type, stop_if_disconnected,
+    without_repetition,
+)
 
 
-logging.basicConfig(level=os.getenv("HPD_PARSING_LOG_LEVEL", "INFO"))
+LOG_LEVEL = os.getenv("HPD_PARSING_LOG_LEVEL", "INFO")
+configure_logging(LOG_LEVEL)
 logger = logging.getLogger("hpd-parsing-adapter")
 
 SERVER_URL = os.getenv("HPD_PARSING_SERVER_URL", "http://hpd-parsing-server:8118").rstrip("/")
@@ -27,6 +33,8 @@ PDF_DPI = int(os.getenv("HPD_PARSING_PDF_DPI", "200"))
 MAX_PAGES = int(os.getenv("HPD_PARSING_MAX_PAGES_PER_REQUEST", "50"))
 MAX_RENDER_PIXELS = max(1, int(os.getenv("HPD_PARSING_MAX_RENDER_PIXELS", "60000000")))
 MAX_CONCURRENCY = max(1, int(os.getenv("HPD_PARSING_MAX_CONCURRENCY", "1")))
+# The model itself reduces a page to about 5 million pixels.
+MAX_PAGE_EDGE = max(448, int(os.getenv("HPD_PARSING_MAX_PAGE_EDGE", "4096")))
 REQUEST_TIMEOUT = float(os.getenv("HPD_PARSING_REQUEST_TIMEOUT", "1200"))
 PROMPT = "document parsing with fork."
 
@@ -44,6 +52,7 @@ TABLE_CAPTION_TYPES = {"table_caption"}
 TITLE_TYPES = {"doc_title", "title", "section_title", "paragraph_title", "subtitle", "reference_title", "ref_title"}
 FORMULA_TYPES = {"formula", "display_formula", "equation"}
 REFERENCE_TYPES = {"reference", "reference_content", "reference_text", "ref_text"}
+CODE_TYPES = {"code", "algorithm"}
 
 # Kept in sync with PaddlePaddle/HPD-Parsing's official
 # eval/hpd_to_markdown.py post-processing defaults.
@@ -80,9 +89,12 @@ _KNOWN_FUNCS = {
 }
 _CJK_RUN = re.compile(r"[\u4e00-\u9fff]+")
 _MATH_SPAN = re.compile(r"(\\\[.*?\\\]|\$\$.*?\$\$|\\\(.*?\\\)|\$.*?\$)", re.DOTALL)
-_SEGMENT_CONTENT_RE = re.compile(r"[^<]*<CHILD>(.*)", re.DOTALL)
+# A single "$" is usually a currency sign in documents, so it is not a delimiter here.
+_EXPLICIT_MATH_SPAN = re.compile(r"\\\[.*?\\\]|\$\$.*?\$\$|\\\(.*?\\\)", re.DOTALL)
+_FORMULA_TAG_RE = re.compile(r"\\tag\s*\{([^{}]*)\}")
 
 app = FastAPI(title="HPD-Parsing Adapter", docs_url=None, redoc_url=None)
+app.add_middleware(RequestLog, level=LOG_LEVEL)
 
 
 def decode_input(payload: dict[str, Any]) -> tuple[bytes, int]:
@@ -97,10 +109,7 @@ def decode_input(payload: dict[str, Any]) -> tuple[bytes, int]:
         raw = base64.b64decode(encoded, validate=True)
     except Exception as error:
         raise HTTPException(status_code=400, detail="Invalid base64 file input") from error
-    file_type = input_file_type(payload.get("fileType"))
-    if file_type is None:
-        file_type = 0 if raw.startswith(b"%PDF-") else 1
-    return raw, file_type
+    return raw, resolve_file_type(raw, input_file_type(payload.get("fileType")))
 
 
 def input_page_count(raw: bytes, file_type: int) -> int:
@@ -115,16 +124,10 @@ def load_pages(
 ) -> list[Image.Image]:
     if file_type == 0:
         return render_pages(raw, dpi=PDF_DPI, max_pages=MAX_PAGES, max_pixels=MAX_RENDER_PIXELS,
-                            start=start_page, limit=page_limit, batch_pixels=MAX_RENDER_PIXELS)
+                            start=start_page, limit=page_limit, max_edge=MAX_PAGE_EDGE, batch_pixels=MAX_RENDER_PIXELS)
     if start_page > 0:
         return []
-    try:
-        with Image.open(io.BytesIO(raw)) as image:
-            if image.width * image.height > MAX_RENDER_PIXELS:
-                raise HTTPException(413, "Image exceeds the HPD-Parsing pixel limit")
-            return [image.convert("RGB")]
-    except (OSError, ValueError, Image.DecompressionBombError) as error:
-        raise HTTPException(status_code=400, detail="Unsupported image input") from error
+    return [load_image(raw, MAX_RENDER_PIXELS, MAX_PAGE_EDGE)]
 
 
 def image_data_url(image: Image.Image) -> str:
@@ -414,6 +417,52 @@ def convert_html_tables(text: str) -> str:
     )
 
 
+_BULLET = r"[•●○▪◦■□]"
+_LIST_ITEM = re.compile(
+    r"^(?:[-*+]\s+|" + _BULLET + r"\s*|\d{1,3}[.)](?!\d)\s*|\d{1,3}[、）]|"
+    r"[（(]\s*(?:\d{1,3}|[一二三四五六七八九十]{1,3}|[A-Za-z])\s*[)）]|"
+    r"[一二三四五六七八九十]{1,3}、|[①-⑳])"
+)
+# The first entry of a list. Wrapped prose rarely has it at the start of a line.
+_LIST_START = re.compile(r"^(?:[-*+]\s|" + _BULLET + r"|1[.)、）]|[（(]\s*(?:1|一|a|A)\s*[)）]|一、|①)")
+_CJK = r"\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef"
+_CJK_WRAP = re.compile(r"(?<=[" + _CJK + r"]) (?=[" + _CJK + r"“‘《（【…—])|(?<=[”’》）】…—]) (?=[" + _CJK + r"])")
+
+
+def _join_wrapped_lines(lines: list[str]) -> str:
+    """Undo line wrapping. Chinese and Japanese text has no space at a wrap."""
+    joined = lines[0]
+    for line in lines[1:]:
+        # Only the seam may lose its space; the lines themselves stay as recognised.
+        joined += _CJK_WRAP.sub("", f"{joined[-1:]} {line[:1]}")[1:-1] + line
+    return joined
+
+
+def _join_prose_or_list(lines: list[str]) -> str:
+    starts = [index for index, line in enumerate(lines) if _LIST_ITEM.match(line)]
+    if len(starts) < 2 or (starts[0] > 0 and not _LIST_START.match(lines[starts[0]])):
+        return _join_wrapped_lines(lines)
+    parts = [_join_wrapped_lines(lines[: starts[0]])] if starts[0] else []
+    items = [
+        re.sub("^" + _BULLET + r"\s*", "- ", _join_wrapped_lines(lines[begin:end]))
+        for begin, end in zip(starts, [*starts[1:], len(lines)], strict=True)
+    ]
+    # Markdown knows only "-" and "1." as lists. Other numbering needs a
+    # paragraph of its own, or a renderer would run the entries together.
+    native = all(re.match(r"^(?:[-*+]|\d{1,3}[.)])\s", item) for item in items)
+    return "\n\n".join([*parts, "\n".join(items) if native else "\n\n".join(items)])
+
+
+def format_code(text: str) -> str:
+    """Keep the lines of a listing. Pseudo-code with formulas cannot use a code fence."""
+    text = text.strip("\n")
+    if not text.strip() or re.search(r"(?m)^\s*(?:```|~~~)", text):
+        return text
+    if _EXPLICIT_MATH_SPAN.search(text):
+        return "  \n".join(line.rstrip() for line in text.split("\n") if line.strip())
+    return f"```\n{text}\n```"
+
+
 def normalize_prose(text: str) -> str:
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     if re.search(r'(?m)^\s*(?:```|~~~)|^(?: {4}|\t)\S', text):
@@ -426,9 +475,7 @@ def normalize_prose(text: str) -> str:
     lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.split("\n") if line.strip()]
     if not lines:
         return ""
-    if all(re.match(r"^(?:[-*+]\s+|\d+[.)]\s+)", line) for line in lines):
-        return "\n".join(lines)
-    return re.sub(r"\s+", " ", " ".join(lines)).strip()
+    return _join_prose_or_list(lines)
 
 
 def heading_level(block_type: str, text: str, bbox: Any) -> int:
@@ -489,6 +536,8 @@ def format_rag_text_block(block_type: str, text: str, bbox: Any) -> str:
         return f"**{caption}**" if caption else ""
     if block_type in REFERENCE_TYPES:
         return format_reference(text)
+    if block_type in CODE_TYPES:
+        return format_code(text)
     prose = normalize_prose(text)
     abstract = re.match(r"^(Abstract|摘要)\s*[—–:-]\s*(.+)$", prose, re.IGNORECASE | re.DOTALL)
     if abstract:
@@ -637,7 +686,8 @@ def normalize_arith(text: str) -> str:
     )
 
 
-def clean_block_text(text: str) -> str:
+def _strip_model_artifacts(text: str) -> str:
+    """Drop the model's stock no-text replies and close truncated wrappers."""
     text = text.strip()
     text = text.replace("The image is too blurry to recognize any text content.", "").strip()
     text = text.replace(
@@ -652,35 +702,37 @@ def clean_block_text(text: str) -> str:
         text += "</table>"
     if text.startswith(r"\[") and not text.endswith(r"\]"):
         text += "\n\\]"
+    return text
+
+
+def _clean_formula_text(text: str) -> str:
     if "\\[\n" in text and "\\\\" not in text:
         text = text.replace("\\[\n", r"\(").replace("\n\\]", r"\)")
     text = text.replace(r"\) \(", "\\)\n\n\\(")
     if "÷" in text and r"\(" not in text:
         text = r"\( " + text + r" \)"
-    text = re.sub(r"\\tag\s*\{[^{}]*\}", "", text)
-    text = text.replace(r"\supset", r"\sqsupset")
+    text = _FORMULA_TAG_RE.sub(r"\\quad (\1)", text)
     text = simplify_left_right(text)
     text = clean_formula_tail(text)
     return normalize_arith(text)
 
 
-def remove_block_fork_tags(raw_text: str) -> str:
-    """Official HPD-Parsing Markdown export, with all documented defaults enabled."""
-    lines: list[str] = []
-    for segment in raw_text.split("<BLOCK>")[1:]:
-        category = re.match(r"\s*([a-zA-Z_]+)", segment)
-        if category and category.group(1).lower() in EMPTY_CONTENT_TYPES:
-            continue
-        content = _SEGMENT_CONTENT_RE.match(segment)
-        if not content:
-            continue
-        text = content.group(1).strip()
-        text = re.sub(r"\b\w+\s*\[\s*[-\d.,\s]+\]\s*<(?:FORK|CHILD|BLOCK)>", "", text)
-        text = re.sub(r"<(?:FORK|CHILD|BLOCK)>", "", text).strip()
-        text = clean_block_text(text)
-        if text:
-            lines.append(text)
-    return "\n\n".join(lines).strip()
+def clean_document_text(text: str, block_type: str) -> str:
+    """Clean text for people to read. Only formulas may be rewritten as LaTeX.
+
+    The official benchmark rules turn prose such as ``第一章-概述`` or a phone number
+    into a formula, because they contain an operator character.
+    """
+    if block_type.lower() in CODE_TYPES:
+        return text.strip("\n")
+    text = _strip_model_artifacts(text)
+    if not text:
+        return ""
+    if block_type.lower() in FORMULA_TYPES:
+        return _clean_formula_text(text)
+    return _EXPLICIT_MATH_SPAN.sub(
+        lambda match: _convert_unicode_ops(simplify_left_right(match.group(0))), text
+    )
 
 
 def parse_blocks(raw_text: str) -> list[dict[str, Any]]:
@@ -698,13 +750,15 @@ def parse_blocks(raw_text: str) -> list[dict[str, Any]]:
                 values = []
             if len(values) == 4 and all(math.isfinite(value) for value in values):
                 bbox = [int(value) if value.is_integer() else value for value in values]
-        text = ""
+        text, repeated = "", None
         # Chart/seal normally have no child text. Preserve any text the model
         # actually emits, while the official Markdown utility keeps its defaults.
         content = re.search(r"<CHILD>(.*)", segment, re.DOTALL)
         if content:
-            text = clean_block_text(re.split(r"<(?:FORK|CHILD|BLOCK)>", content.group(1))[0])
-        blocks.append({"type": block_type, "bbox": bbox, "text": text})
+            text = re.split(r"<(?:FORK|CHILD|BLOCK)>", content.group(1))[0]
+            repeated = without_repetition(text)
+            text = clean_document_text(text if repeated is None else repeated, block_type)
+        blocks.append({"type": block_type, "bbox": bbox, "text": text, **({"repeated": True} if repeated else {})})
     return blocks
 
 
@@ -716,7 +770,15 @@ def blocks_to_official_markdown(blocks: list[dict[str, Any]]) -> str:
     ).strip()
 
 
-async def parse_page(client: httpx.AsyncClient, image: Image.Image, semaphore: asyncio.Semaphore) -> tuple[str, list[dict[str, Any]], str]:
+@lru_cache(maxsize=1)
+def model_slots(_loop: asyncio.AbstractEventLoop, count: int) -> asyncio.Semaphore:
+    """The limit belongs to the graphics card, so every request shares it."""
+    return asyncio.Semaphore(count)
+
+
+async def parse_page(
+    client: httpx.AsyncClient, image: Image.Image, semaphore: asyncio.Semaphore, page_number: int = 1,
+) -> tuple[str, list[dict[str, Any]], str]:
     body = {
         "model": MODEL_NAME,
         "messages": [{
@@ -728,9 +790,16 @@ async def parse_page(client: httpx.AsyncClient, image: Image.Image, semaphore: a
         }],
         "max_tokens": MAX_TOKENS,
         "temperature": 0,
+        # Blocks are read independently. One that repeats itself ends without the others.
+        "repetition_detection": REPETITION_DETECTION,
     }
-    async with semaphore:
-        response = await client.post(f"{SERVER_URL}/v1/chat/completions", json=body)
+    try:
+        async with semaphore:
+            response = await client.post(f"{SERVER_URL}/v1/chat/completions", json=body)
+    except httpx.TimeoutException as error:
+        raise HTTPException(504, f"HPD-Parsing did not finish page {page_number} in time") from error
+    except httpx.RequestError as error:
+        raise HTTPException(502, f"The HPD-Parsing model server stopped responding on page {page_number}") from error
     if response.status_code != 200:
         raise HTTPException(status_code=response.status_code, detail=f"HPD-Parsing server error: {response.text}")
     try:
@@ -738,8 +807,9 @@ async def parse_page(client: httpx.AsyncClient, image: Image.Image, semaphore: a
         raw_text = choice["message"]["content"]
     except Exception as error:
         raise HTTPException(status_code=502, detail="Unexpected response from HPD-Parsing server") from error
+    # "repetition" means that a block ended early. Its text shows which one.
     if choice.get("finish_reason") == "length":
-        raise HTTPException(502, "HPD-Parsing response was truncated. Increase the output token limit.")
+        raise HTTPException(502, f"HPD-Parsing response was truncated on page {page_number}. Increase the output token limit.")
     if not isinstance(raw_text, str):
         raise HTTPException(502, "HPD-Parsing returned invalid text")
     blocks = parse_blocks(raw_text)
@@ -812,6 +882,8 @@ def build_response(
             "markdown": {"text": page_markdown, "images": page_images},
             "parsing_res_list": parsing_blocks,
         })
+        if any(block.get("repeated") for block in blocks):
+            results[-1]["warnings"] = [REPETITION_WARNING]
         if len(parsed_page) > 2:
             results[-1]['rawOutput'] = parsed_page[2]
     return {
@@ -824,7 +896,7 @@ def build_response(
 @app.get("/health")
 async def health() -> dict[str, Any]:
     try:
-        async with httpx.AsyncClient(timeout=3.0) as client:
+        async with httpx.AsyncClient(timeout=3.0, trust_env=False) as client:
             response = await client.get(f"{SERVER_URL}/health")
         ready = 200 <= response.status_code < 300
     except Exception:
@@ -844,14 +916,16 @@ async def ocr(request: Request) -> dict[str, Any]:
     page_count = await asyncio.to_thread(input_page_count, raw, file_type)
     if page_count < 1:
         raise HTTPException(status_code=400, detail="Input contains no pages")
-    semaphore = asyncio.Semaphore(MAX_CONCURRENCY)
+    semaphore = model_slots(asyncio.get_running_loop(), MAX_CONCURRENCY)
     timeout = None if REQUEST_TIMEOUT <= 0 else REQUEST_TIMEOUT
     markdown_chunks: list[str] = []
     all_images: dict[str, str] = {}
     layout_results: list[dict[str, Any]] = []
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    # The model server runs next to this process. A proxy could not reach it.
+    async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
         page_offset = 0
         while page_offset < page_count:
+            await stop_if_disconnected(request)
             pages = await asyncio.to_thread(
                 load_pages, raw, file_type, page_offset, MAX_CONCURRENCY,
             )
@@ -859,7 +933,8 @@ async def ocr(request: Request) -> dict[str, Any]:
                 raise HTTPException(400, "No pages were produced")
             try:
                 parsed = await asyncio.gather(
-                    *(parse_page(client, page, semaphore) for page in pages), return_exceptions=True
+                    *(parse_page(client, page, semaphore, number) for number, page in enumerate(pages, page_offset + 1)),
+                    return_exceptions=True,
                 )
                 for result in parsed:
                     if isinstance(result, BaseException):

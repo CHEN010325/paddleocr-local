@@ -21,7 +21,7 @@ MODEL_REVISION = os.getenv("HPD_PARSING_MODEL_REVISION") or (
     "91de80054c23ab4238e3d7073fa2b83c2a7e301e" if MODEL_ID == DEFAULT_MODEL_ID else None
 )
 MODEL_NAME = os.getenv("HPD_PARSING_SERVED_MODEL_NAME", "HPD-Parsing")
-MAX_TOKENS = max(1, int(os.getenv("HPD_PARSING_MAX_TOKENS", "4096")))
+MAX_TOKENS = max(1, int(os.getenv("HPD_PARSING_MAX_TOKENS", "8000")))
 USE_MTP = os.getenv("HPD_PARSING_USE_MTP", "0").lower() in {"1", "true", "yes"}
 MODEL_CACHE = os.getenv("HPD_PARSING_HF_HOME", str(Path("model_cache_hpd_parsing_macos").resolve()))
 os.environ.setdefault("HF_HOME", MODEL_CACHE)
@@ -120,18 +120,40 @@ def hpd_cache_compat(model):
         module.DynamicCache = cache_type
 
 
-def generate(image: Image.Image, prompt: str, max_tokens: int) -> str:
+@contextmanager
+def truncation_watch(model):
+    """Collect branches that ended at the token limit; the checkpoint does not report them."""
+    truncated = []
+    decode = model._decode_from
+
+    def watched(cache, first_embeds, eos_ids, max_new_tokens, *args, **kwargs):
+        result = decode(cache, first_embeds, eos_ids, max_new_tokens, *args, **kwargs)
+        tokens = result[0]
+        if len(tokens) >= max_new_tokens and tokens[-1] not in eos_ids:
+            truncated.append(len(tokens))
+        return result
+
+    model._decode_from = watched
+    try:
+        yield truncated
+    finally:
+        model._decode_from = decode
+
+
+def generate(image: Image.Image, prompt: str, max_tokens: int) -> tuple[str, str]:
+    """Return the text and the OpenAI finish reason."""
     model, tokenizer, preprocess, dtype, device = load_runtime()
     # The official tiler opens its input by filename. Close the writer first.
     with tempfile.TemporaryDirectory(prefix="hpd-page-") as folder:
         filename = Path(folder) / "page.png"
         image.save(filename, format="PNG")
         pixel_values = preprocess.load_image(str(filename)).to(dtype=dtype, device=device)
-    with hpd_cache_compat(model):
-        return model.generate_hpd(
+    with hpd_cache_compat(model), truncation_watch(model) as truncated:
+        text = model.generate_hpd(
             tokenizer, pixel_values, prompt, {"max_new_tokens": max_tokens},
             use_mtp=USE_MTP, num_speculative_tokens=6, batch_children=False,
         )
+    return text, "length" if truncated else "stop"
 
 
 @app.get("/health")
@@ -171,10 +193,10 @@ def chat(payload: dict):
             raise HTTPException(400, "Unsupported or corrupt image") from exc
         with decoded:
             try:
-                text = generate(decoded, prompt, min(tokens, MAX_TOKENS))
+                text, reason = generate(decoded, prompt, min(tokens, MAX_TOKENS))
             except Exception as exc:
                 logger.exception("HPD-Parsing inference failed")
                 raise HTTPException(500, "HPD-Parsing inference failed") from exc
     return {"id": "hpd-macos", "object": "chat.completion", "choices": [
-        {"index": 0, "message": {"role": "assistant", "content": str(text)}, "finish_reason": "stop"}
+        {"index": 0, "message": {"role": "assistant", "content": str(text)}, "finish_reason": reason}
     ]}

@@ -5,11 +5,28 @@ import logging
 
 from fastapi import HTTPException
 
-from ovisocr3_tasks import task_prompt, decode_result, VISUAL_CATEGORIES
+from ocr_pages import RepeatedOutput
+from ovisocr3_tasks import task_prompt, decode_result, infer_page, VISUAL_CATEGORIES
 
 logger = logging.getLogger(__name__)
 
 VISUAL_LABELS = VISUAL_CATEGORIES
+# Notes, captions and references often read "name: text" without being a form.
+_NOT_A_FIELD = {'figure_title', 'vision_footnote', 'footnote', 'reference_content', 'header', 'footer',
+                'number', 'formula_number', 'aside_text', 'algorithm', 'display_formula'}
+_FIELD = re.compile(r'\s*(?!(?:fig(?:ure)?|table|tab|note|source|图|表|注|说明|来源|备注)\b|(?:图|表|注|说明|来源|备注)\s*\d*\s*[:：])'
+                    r'[^\n:：]{1,24}[:：]\s*\S[^\n]{0,80}', re.I)
+_FORM_NAME = re.compile(r'\b(?:invoice|receipt|application form)\b|发票|收据|申请表|报销单', re.I)
+
+
+def looks_like_form(blocks):
+    """Whether most of the page consists of "name: value" lines, or it is titled as a form."""
+    lines = [line for block in blocks if block['category'] not in _NOT_A_FIELD | VISUAL_LABELS
+             for line in block['content'].splitlines() if line.strip()]
+    if any(len(line) <= 40 and _FORM_NAME.search(line) for line in lines):
+        return True
+    fields = sum(bool(_FIELD.fullmatch(line)) for line in lines)
+    return fields >= 4 and fields * 2 >= len(lines)
 
 
 def parse_document_page(image, infer, *, refine=None):
@@ -17,15 +34,26 @@ def parse_document_page(image, infer, *, refine=None):
     refine = refine or infer
     warnings, traces = [], []
     logger.info("Document page primary figure_captioning started")
-    raw = infer([image], task_prompt('figure_captioning'))
-    logger.info('Document page primary completed: %d characters', len(raw))
+    raw, blocks = '', None
     try:
+        raw = infer_page(infer, image, 'figure_captioning')
+        logger.info('Document page primary completed: %d characters', len(raw))
         blocks = decode_result('figure_captioning', raw)
     except HTTPException:
-        traces.append({'task':'figure_captioning','rawOutput':raw})
-        raw = infer([image], task_prompt('document_structured'))
-        blocks = decode_result('document_structured', raw)
-        warnings.append({'message':'图像描述输出无效，已使用结构化文档解析保留正文和版面。'})
+        pass
+    if blocks is None or isinstance(raw, RepeatedOutput):
+        # Long diagram descriptions can also exceed the output limit.
+        try:
+            plain = infer_page(infer, image, 'document_structured')
+            plain_blocks = decode_result('document_structured', plain)
+        except HTTPException:
+            if blocks is None:
+                raise
+        else:
+            if blocks is None or not isinstance(plain, RepeatedOutput) or len(plain) > len(raw):
+                traces.append({'task':'figure_captioning','rawOutput':raw})
+                raw, blocks = plain, plain_blocks
+                warnings.append({'message':'图像描述输出无效，已使用结构化文档解析保留正文和版面。'})
     extras = {'charts':[], 'keyValues':{}, 'visualText':[], 'warnings':warnings, 'rawOutputs':traces}
     source_blocks = [
         {'block_bbox':b['bbox'], 'block_label':b['category'], 'block_content':b['content']}
@@ -76,9 +104,7 @@ def parse_document_page(image, infer, *, refine=None):
                     extras['charts'].append({'blockIndex':index,'bbox':block['bbox'],'data':data})
         finally:
             crop.close()
-    source = '\n'.join(b['block_content'] for b in source_blocks)
-    fields = re.findall(r'(?m)^\s*[^\n:：]{1,40}[:：]\s*[^\n]{1,120}$', source)
-    if len(fields) >= 2 or re.search(r'\b(?:invoice|receipt|application form)\b|发票|收据|申请表', source, re.I):
+    if looks_like_form(blocks):
         extracted = tool('kie_open', [image])
         if extracted is not None:
             extras['keyValues'] = extracted
@@ -100,12 +126,3 @@ def document_supplement(extras):
     if extras.get('keyValues'):
         sections.append('### 结构化字段\n\n````json\n'+json.dumps(extras['keyValues'],ensure_ascii=False,indent=2)+'\n````')
     return '\n\n'.join(sections)
-
-
-def append_document_supplements(markdown, records):
-    supplements=[]
-    for index,record in enumerate(records):
-        text=document_supplement(record.get('documentExtras',{}))
-        if text:
-            supplements.append(('## 第 '+str(index+1)+' 页补充信息\n\n' if len(records)>1 else '')+text)
-    return markdown+('\n\n'+'\n\n'.join(supplements) if supplements else '')

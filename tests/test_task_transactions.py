@@ -138,7 +138,7 @@ def test_malformed_update_never_overwrites_a_valid_document(store, body):
 def test_corrupt_summary_is_rebuilt_but_missing_declared_results_are_not_silently_emptied(store):
     server, client = store
     client.put(URL, json=document("recoverable")).raise_for_status()
-    server.task_summary_path(TASK_ID).write_text("truncated")
+    (server.task_dir_path(TASK_ID) / server.TASK_SUMMARY_FILE).write_text("truncated")
     assert_version(client, "recoverable")
     result = server.task_result_path(TASK_ID)
     result.write_text("broken")
@@ -178,7 +178,7 @@ def test_metadata_and_list_do_not_revive_or_discard_sidecar_results(store):
     metadata = server.task_file_path(TASK_ID)
     server.write_json_file(metadata, {**server.read_task_file(metadata), "detailLoaded": False})
     before = server.task_result_path(TASK_ID).read_bytes()
-    server.task_summary_path(TASK_ID).unlink()
+    (server.task_dir_path(TASK_ID) / server.TASK_SUMMARY_FILE).unlink()
     assert client.get("/api/tasks").json()["tasks"][0]["name"] == "saved"
     assert server.task_result_path(TASK_ID).read_bytes() == before
     assert_version(client, "saved")

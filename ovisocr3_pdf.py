@@ -15,11 +15,17 @@ import re
 import fitz
 from ocr_pages import on_pdf_worker
 from ovisocr3_pdf_order import project_native_pdf_pages, source_page_index
-from ovisocr3_tasks import CATEGORIES, VISUAL_CATEGORIES, valid_bbox, document_content, caption_markdown
+from ovisocr3_tasks import CATEGORIES, CAPTION_TITLE, FIGURE_NUMBER, VISUAL_CATEGORIES, caption_markdown, document_content, normalize_bbox
 
 
-_CAPTION = re.compile(r'^\s*(?:Fig(?:ure)?\.?\s*\d+[A-Za-z]?|图\s*\d+)\s*(?:[.:：、]|\s|$)', re.I)
-_FIGURE_ID = re.compile(r'(?:Fig(?:ure)?\.?\s*(\d+[A-Za-z]?)|图\s*(\d+))', re.I)
+# Results that carry this version need no further work when a task is opened.
+RECOVERY_VERSION = 3
+_CAPTION = re.compile(r'^\s*(?:Fig(?:ure)?\.?|图)\s*' + FIGURE_NUMBER + CAPTION_TITLE, re.I)
+_FIGURE_ID = re.compile(r'(?:Fig(?:ure)?\.?|图)\s*' + FIGURE_NUMBER, re.I)
+# A model crop, in the enhanced document or renamed when the task was saved.
+_MODEL_CROP = re.compile(r'(?:enhanced_)?page_(\d+)[/_](?:images/)?bbox_(\d+)_(\d+)_(\d+)_(\d+)')
+
+
 class _LinearImageLinkPattern:
     r"""Markdown image or ``<img src>`` link, with the API subset used here.
 
@@ -121,7 +127,7 @@ def _image_key(match):
 
 def _figure_id(text):
     match = _FIGURE_ID.search(text)
-    return (match.group(1) or match.group(2)).lower() if match else None
+    return match.group(1).lower().replace('–', '-') if match else None
 
 
 def _horizontal_overlap(a, b):
@@ -200,7 +206,9 @@ def recover_pdf_figures(pdf_source, *, page_indices=None):
                 pixmap = page.get_pixmap(matrix=fitz.Matrix(2, 2), clip=clip, colorspace=fitz.csRGB, alpha=False)
                 bbox = [round(clip.x0 / page.rect.width * 1000), round(clip.y0 / page.rect.height * 1000),
                         round(clip.x1 / page.rect.width * 1000), round(clip.y1 / page.rect.height * 1000)]
-                key = f'ocr_images/ovisocr3_pdf_p{page_index + 1}_figure_{_figure_id(caption)}.png'
+                name = f'ocr_images/ovisocr3_pdf_p{page_index + 1}_figure_{_figure_id(caption)}'
+                repeated = sum(item['key'].rsplit('_part', 1)[0].removesuffix('.png') == name for item in recovered)
+                key = f'{name}_part{repeated + 1}.png' if repeated else f'{name}.png'
                 recovered.append({'pageIndex': page_index, 'bbox': bbox, 'caption': caption,
                                   'key': key, 'imageBase64': base64.b64encode(pixmap.tobytes('png')).decode('ascii')})
     return recovered
@@ -241,8 +249,9 @@ def _restore_model_layout(result, page_map, pdf_source, merged_tables):
             value, source = page.get('taskResult'), 'task-result'
         if not isinstance(value, list) or not all(
                 isinstance(b, dict) and isinstance(b.get('category'), str) and b['category'] in CATEGORIES
-                and valid_bbox(b.get('bbox')) and isinstance(b.get('content'), str) for b in value):
+                and normalize_bbox(b.get('bbox')) and isinstance(b.get('content'), str) for b in value):
             continue
+        value = [dict(b, bbox=normalize_bbox(b['bbox'])) for b in value]
         if [b['category'] for b in value] == [b.get('block_label') for b in page.get('parsing_res_list', [])]:
             continue
         pending.append((index, page, value, source))
@@ -381,11 +390,16 @@ def enrich_ovis_pdf_result(result, pdf_source):
         if page.get('batchId'):
             removed_keys.update(f'ocr_images/{page["batchId"]}_{old_key.rsplit("/", 1)[-1]}'
                                 for old_key in list(removed_keys) if old_key != key)
-        for old_key in all_images:
-            match = re.search(r'enhanced_page_(\d+)_bbox_(\d+)_(\d+)_(\d+)_(\d+)', old_key)
+        page_links = {_image_key(match) for match in _IMAGE_LINK.finditer(text)}
+        for old_key in page_links.union(all_images):
+            match = _MODEL_CROP.search(old_key)
             if (match and int(match[1]) == figure['pageIndex'] + 1 and
                     _overlaps([int(match[i]) for i in range(2, 6)], figure['bbox'])):
                 removed_keys.add(old_key)
+        # The same source figure, recovered while this page was a file of its own.
+        name = key.rsplit('/', 1)[-1].split('_figure_', 1)[-1]
+        removed_keys.update(old_key for old_key in page_links
+                            if re.search(r'ovisocr3_pdf_p\d+_figure_' + re.escape(name) + '$', old_key))
         inserted = False
         def replace_image(match, keys=removed_keys, replacement=link):
             nonlocal inserted
@@ -421,4 +435,14 @@ def enrich_ovis_pdf_result(result, pdf_source):
             inserted = False
             aggregate = _IMAGE_LINK.sub(replace_image, aggregate)
             result['markdown'] = aggregate if inserted else _insert_by_caption(aggregate, figure, link)
-    return project_native_pdf_pages(result, pdf_source, figures)
+    project_native_pdf_pages(result, pdf_source, figures)
+    for page in page_map.values():
+        page['sourceRecovery'] = RECOVERY_VERSION
+    return result
+
+
+def needs_source_recovery(result):
+    """Results saved by an earlier version still lack the recovery of the model service."""
+    pages = result.get('ocrResults') or []
+    return not result.get('manualEditedAt') and any(
+        not isinstance(page, dict) or page.get('sourceRecovery') != RECOVERY_VERSION for page in pages)

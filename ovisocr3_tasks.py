@@ -7,6 +7,8 @@ from pathlib import Path
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
+from ocr_pages import RepeatedOutput, without_repetition
+
 PROMPT_DIR = Path(__file__).with_name('ovisocr3_prompts')
 # The official prompt defines four content encodings, not 24 independent renderers.
 # In particular headers, references, algorithms, seals, notes and vertical text
@@ -23,6 +25,10 @@ CATEGORY_CONTENT_KINDS = {
     'vertical_text': 'markdown', 'vision_footnote': 'markdown',
 }
 CATEGORIES = set(CATEGORY_CONTENT_KINDS)
+# "3", "3a" and the chapter-wise "3.1" or "3-1". The look-ahead keeps "3.1" whole.
+# "Figure 3 compares ..." and "图 3 展示了" begin a sentence about a figure, not its caption.
+CAPTION_TITLE = (r'(?=\s*[.:：、]|\s*$|\s+(?!(?:展示|显示|给出|描述|表示|说明|比较|对比|反映|列出|表明|可以|可见|所示|中的?|为|是|和|与|及|将|则)|(?-i:[a-z])))')
+FIGURE_NUMBER = r'(\d+(?:[.\-–]\d+)*[A-Za-z]?)(?![.\-–]?\d)'
 VISUAL_CATEGORIES = frozenset(label for label, kind in CATEGORY_CONTENT_KINDS.items() if kind == 'visual')
 
 # Public parameter names deliberately match the API and saved-task snapshot.
@@ -67,6 +73,26 @@ def valid_bbox(box):
     return (isinstance(box, list) and len(box) == 4
             and all(type(n) is int and 0 <= n < 1000 for n in box)
             and box[0] < box[2] and box[1] < box[3])
+
+
+def normalize_bbox(box):
+    """Repair a box the model wrote slightly wrong, or return None if it has no usable position.
+
+    A hairline or a box that touches the edge is still a correct location.
+    Inference is deterministic, so rejecting it would fail on every retry.
+    """
+    if (not isinstance(box, (list, tuple)) or len(box) != 4
+            # Far outside the page are pixels or nonsense, not a rounding error.
+            or any(isinstance(n, bool) or not isinstance(n, (int, float)) or not -20 <= n <= 1020 for n in box)):
+        return None
+    left, top, right, bottom = (max(0, min(999, round(n))) for n in box)
+    result = []
+    for low, high in ((left, right), (top, bottom)):
+        low, high = min(low, high), max(low, high)
+        if low == high:
+            low, high = (low, high + 1) if high < 999 else (low - 1, high)
+        result.append((low, high))
+    return [result[0][0], result[1][0], result[0][1], result[1][1]]
 
 
 def validate_options(task, options=None):
@@ -117,11 +143,12 @@ def task_prompt(task, options=None):
 
 
 def _shape_matches(value, template):
+    """Compare the structure. The prompt asks for values as printed, so a number may be a string."""
     if isinstance(template, dict):
         return isinstance(value, dict) and set(value) == set(template) and all(_shape_matches(value[k], v) for k, v in template.items())
     if isinstance(template, list):
         return isinstance(value, list) and (not template or all(_shape_matches(x, template[0]) for x in value))
-    return isinstance(value, type(template)) and not (isinstance(value, bool) and not isinstance(template, bool))
+    return template is None or not isinstance(value, (dict, list))
 
 
 def decode_result(task, text, options=None):
@@ -132,7 +159,10 @@ def decode_result(task, text, options=None):
             if not isinstance(value, list):
                 raise ValueError('Expected a JSON array')
             for item in value:
-                if not isinstance(item, dict) or not valid_bbox(item.get('bbox')):
+                if not isinstance(item, dict):
+                    raise ValueError('Expected JSON objects')
+                item['bbox'] = normalize_bbox(item.get('bbox'))
+                if item['bbox'] is None:
                     raise ValueError('Invalid normalized bounding box')
                 if task in {'word_spotting', 'reference_grounding'}:
                     key = 'text' if task == 'word_spotting' else 'reference'
@@ -149,8 +179,9 @@ def decode_result(task, text, options=None):
                 if not _shape_matches(value, options['schema']):
                     raise ValueError('Output does not follow the requested JSON example')
             else:
-                if not isinstance(value, dict) or any(not isinstance(v, (str, list)) or (isinstance(v, list) and any(not isinstance(x, str) for x in v)) for v in value.values()):
-                    raise ValueError('Expected key/value object with string or repeated string values')
+                # Receipts contain nested items, and a missing value may be null.
+                if not isinstance(value, dict):
+                    raise ValueError('Expected a key/value object')
                 if task == 'kie_fields' and set(value) != set(options['fields']):
                     raise ValueError('Output fields do not match requested fields')
         elif task == 'chart_parsing':
@@ -167,8 +198,13 @@ def decode_result(task, text, options=None):
             if not isinstance(value, dict) or not isinstance(value.get('answer'), str) or not isinstance(value.get('bbox'), str):
                 raise ValueError('Invalid answer/bbox JSON')
             match = re.fullmatch(r'\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)', value['bbox'])
-            if not match or not valid_bbox([int(n) for n in match.groups()]):
-                raise ValueError('Invalid answer bounding box')
+            # The prompt allows 1000 as the far edge, one more than other tasks do.
+            box = [min(int(n), 999) for n in match.groups() if int(n) <= 1000] if match else []
+            if len(box) == 4 and valid_bbox(box):
+                value['bbox'] = '(' + ','.join(str(n) for n in box) + ')'
+            else:
+                # The answer is useful without its position.
+                value.update(bbox=None, warning='The model returned no valid position for this answer')
         elif task == 'image_classification' and value.strip() not in options['candidateLabels']:
             raise ValueError('Output is not a candidate label')
         elif task == 'crosspage_table':
@@ -177,6 +213,49 @@ def decode_result(task, text, options=None):
         return value
     except (ValueError, TypeError, KeyError, RecursionError) as exc:
         raise HTTPException(502, 'Invalid OvisOCR3 ' + task + ' result: ' + str(exc)) from exc
+
+
+class IncompleteOutput(HTTPException):
+    """The model was stopped before it ended its answer. ``text`` is what it wrote until then."""
+
+    def __init__(self, text, reason):
+        super().__init__(502, f'OvisOCR3 task output is incomplete: {reason}')
+        self.text = text
+
+
+def complete_blocks(text):
+    """The blocks of a JSON list that was cut. The last one ends where the text ends."""
+    decoder, blocks, position = json.JSONDecoder(strict=False), [], 0
+    while (start := text.find('{', position)) >= 0:
+        try:
+            block, position = decoder.raw_decode(text, start)
+        except ValueError:
+            try:
+                # Not in the middle of an escape sequence.
+                block = json.loads(re.sub(r'(?<!\\)((?:\\\\)*)\\(?:u[0-9a-fA-F]{0,3})?$', r'\1', text[start:]) + '"}', strict=False)
+            except ValueError:
+                break
+            position = len(text)
+        if isinstance(block, dict) and {'bbox', 'category', 'content'} <= block.keys():
+            blocks.append(block)
+    return RepeatedOutput(json.dumps(blocks, ensure_ascii=False)) if blocks else None
+
+
+def infer_page(infer, image, task, prompt=None):
+    """The output of a task for a whole page.
+
+    When the model repeats itself without end, the page keeps what came before.
+    One such page made a document of 21 pages fail.
+    """
+    try:
+        return infer([image], prompt or task_prompt(task))
+    except IncompleteOutput as error:
+        kept = without_repetition(error.text) if task in DOCUMENT_TASKS else None
+        if kept is not None and task != 'document_markdown':
+            kept = complete_blocks(kept)
+        if kept is None:
+            raise
+        return kept
 
 
 def _replace_elements(content, opening, closing, render):
@@ -205,10 +284,32 @@ def _replace_elements(content, opening, closing, render):
     return ''.join(pieces)
 
 
+GENERATED_CAPTION = '图片描述（模型生成）：'
+
+
+def _generated_caption(body):
+    # The page does not contain this text, so it must not read like a paragraph of it.
+    lines = [line.strip() for line in body.strip().splitlines()]
+    return '\n\n> ' + '\n> '.join([GENERATED_CAPTION + lines[0], *lines[1:]]) + '\n\n' if lines else ''
+
+
 def caption_markdown(content):
     """Keep descriptions and Mermaid source visible without executing generated markup."""
-    content = _replace_elements(content, '<caption>', '</caption>', lambda body: '\n\n' + body.strip() + '\n\n')
+    content = _replace_elements(content, '<caption>', '</caption>', _generated_caption)
     return _replace_elements(content, '<mermaid>', '</mermaid>', lambda body: '\n\n```mermaid\n' + body.strip() + '\n```\n')
+
+
+_BBOX_IMAGE = re.compile(r'<img\b[^>]*\bbbox_\d+_\d+_\d+_\d+', re.I)
+
+
+def visual_content(block):
+    """Markdown of a figure block: its crop once, followed by the description."""
+    content = caption_markdown(block['content'])
+    if _BBOX_IMAGE.search(content):
+        # Structured parsing already writes the crop into the content.
+        return content
+    box = '_'.join(str(n) for n in block['bbox'])
+    return f'<img src="images/bbox_{box}.jpg" />' + ('\n\n' + content if content.strip() else '')
 
 
 def document_content(label, content):

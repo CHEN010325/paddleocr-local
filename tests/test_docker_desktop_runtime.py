@@ -109,7 +109,7 @@ def test_shared_launcher_calls_recovery_before_compose():
     script = (ROOT / "scripts/windows-one-click.ps1").read_text(encoding="utf-8")
     assert '"docker-desktop-runtime.ps1"' in script
     assert "Ensure-DockerDesktopReady -DryRun:$DryRun" in script
-    assert script.index("Ensure-DockerDesktopReady -DryRun:$DryRun") < script.index('Description "Checking Docker Compose"')
+    assert script.index("Ensure-DockerDesktopReady -DryRun:$DryRun") < script.index("Assert-ComposeVersion")
 
 
 @pytest.mark.parametrize("endpoint,allowed", [

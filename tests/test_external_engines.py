@@ -107,13 +107,14 @@ def test_openai_pdf_order_and_limits():
         result = asyncio.run(engines.recognize(config(), pdf(), 0, {}))
         assert result["markdown"] == "page 1\n\npage 2"
         assert [p["pageIndex"] for p in result["layoutParsingResults"]] == [0, 1]
-        for engine, content, kind in [(config(maxPages=1), pdf(), 0),
-                                      (config(maxPixels=1), pdf(), 0),
-                                      (config(maxPixels=1), png(), 1)]:
-            with pytest.raises(HTTPException) as error:
-                asyncio.run(engines.recognize(engine, content, kind, {}))
-            assert error.value.status_code == 413
-    assert len(calls) == 2
+        with pytest.raises(HTTPException) as error:
+            asyncio.run(engines.recognize(config(maxPages=1), pdf(), 0, {}))
+        assert error.value.status_code == 413
+        assert len(calls) == 2
+        for content, kind in [(pdf(1), 0), (png(), 1)]:
+            page = asyncio.run(engines.recognize(config(maxPixels=100), content, kind, {}))["layoutParsingResults"][0]
+            assert 0 < page["width"] * page["height"] <= 100
+    assert all(json.loads(call.content)["temperature"] == 0 for call in calls)
 
 
 @pytest.mark.parametrize("protocol", ["paddle", "unified"])
@@ -350,3 +351,37 @@ def test_external_document_api_enforces_limit_before_upload_and_rejects_missing_
             asyncio.run(engines.recognize(engine, pdf(2), 0, {}))
         assert missing.value.status_code == 502
         assert len(requests) == 1
+
+
+def test_one_unusable_key_does_not_hide_the_other_engines(monkeypatch):
+    monkeypatch.setenv("TEST_OCR_KEY", "abc\u200bdef")
+    broken = config(apiKeyEnv="TEST_OCR_KEY", healthUrl="http://ocr.test/health")
+    with pytest.raises(HTTPException, match="TEST_OCR_KEY contains invalid characters") as error:
+        broken.headers()
+    assert error.value.status_code == 503 and "abc" not in error.value.detail
+    assert asyncio.run(engines.engine_status(broken))["state"] == "unavailable"
+    with patch.object(engines.httpx, "AsyncClient", side_effect=RuntimeError("bug")):
+        assert asyncio.run(engines.engine_status(config(healthUrl="http://ocr.test/health")))["ready"] is False
+
+
+def test_page_limit_is_public_for_every_protocol():
+    for protocol in ("openai", "paddle", "unified"):
+        assert config(protocol=protocol, maxPages=7).public()["capabilities"]["maxPages"] == 7
+
+
+def test_image_references_follow_the_shared_examples():
+    from pathlib import Path
+
+    from ocr_assets import rewrite_image_references
+
+    samples = json.loads((Path(__file__).parent / "fixtures/image_references.json").read_text(encoding="utf-8"))
+    for source, expected in samples["cases"]:
+        assert rewrite_image_references(source, samples["names"]) == expected
+
+
+def test_an_empty_prompt_sends_the_picture_alone():
+    values = {"id": "ocr", "label": "OCR", "protocol": "openai", "url": "http://127.0.0.1:1/v1/chat/completions", "model": "m"}
+    for prompt, expected in (("", ["image_url"]), ("  ", ["image_url"]), ("Read", ["text", "image_url"])):
+        settings = engines.EngineConfig.model_validate({**values, "prompt": prompt})
+        content = engines.openai_payload(settings, b"png")["messages"][0]["content"]
+        assert [part["type"] for part in content] == expected

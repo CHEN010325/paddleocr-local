@@ -92,7 +92,7 @@ Footnotes and sidebar text are retained by default; explicit ignore switches are
 | --- | --- |
 | Keep private documents offline | Local WebUI and on-machine task history |
 | Work with limited VRAM | PP-OCRv6 / OvisOCR3 with on-demand switching |
-| Parse papers, tables, and formulas | PaddleOCR-VL 1.8 or HPD-Parsing |
+| Parse papers, tables, and formulas | PaddleOCR-VL 1.8 or NaviDC-OCR |
 | Automate batches | CLI, folder batching, or Watch Folder |
 | Use Apple Silicon | Native macOS path or OvisOCR3 MLX |
 
@@ -104,7 +104,7 @@ Footnotes and sidebar text are retained by default; explicit ignore switches are
 | Unlimited-OCR-2 | Continuous multipage documents, layout and tables | NVIDIA 16 GB recommended | Transformers / SGLang backends, dedicated one-command deployment |
 | PP-OCRv6 | Text OCR and lower-memory systems | CPU / NVIDIA 4 GB+ | Independent CPU deployment; see [CPU setup](docs/cpu.md) |
 | OvisOCR3 | Document understanding, Apple Silicon | NVIDIA 8 GB+ / Apple Silicon | Uses MLX by default on macOS |
-| HPD-Parsing | High-quality document parsing | NVIDIA 8 GB+ | Official customized vLLM runtime |
+| HPD-Parsing | High-throughput document parsing | NVIDIA 8 GB+ | Official customized vLLM runtime |
 | NaviDC-OCR | Complex documents, layout, tables and formulas | NVIDIA 8 GB+ | Official NaviOCRClient vLLM async two-step pipeline (Transformers backend optional) |
 
 These are startup compatibility guidelines, not guarantees for every document. See the [compatibility guide](docs/compatibility.md).
@@ -132,12 +132,11 @@ Linux / Docker:
 
 ```bash
 make doctor
-cp env.docker env.txt
-./build.sh
-./deploy.sh
+bash build.sh
+bash deploy.sh
 ```
 
-Then open <http://localhost:8000>. Each of the six logical models is guarded by its own Compose profile. The deployment script creates stopped standby containers and lets the controller start exactly one selected model. A switch fully stops the old model and releases its GPU memory before the new model starts, so GPU memory contains only the currently selected logical model at every moment. The scripts never use a bare `docker compose up` that could load multiple models. The first run downloads images or model weights. See [Docker deployment](DOCKER_DEPLOY.md) for advanced configuration, or use the [60-second demo](docs/QUICK_DEMO.md) to exercise export and recovery first.
+Then open <http://localhost:8000>. Each of the six logical models is guarded by its own Compose profile. The deployment script creates stopped standby containers and lets the controller start exactly one selected model. A switch fully stops the old model and releases its GPU memory before the new model starts, so GPU memory contains only the currently selected logical model at every moment. The scripts never use a bare `docker compose up` that could load multiple models. The first run downloads images or model weights. See [Docker deployment](DOCKER_DEPLOY.md) for advanced configuration, or start with the [first-run guide](docs/QUICK_DEMO.md).
 
 ## Features
 
@@ -156,7 +155,8 @@ Then open <http://localhost:8000>. Each of the six logical models is guarded by 
 
 ## Quality and security
 
-- 250+ Python tests and 48+ frontend tests with 95%+ coverage gates, including a dedicated exporter floor
+- Python and frontend tests with a 95% line coverage gate for every module, and 92% of branches in the frontend
+- Behaviour tests of the deployment scripts against stand-ins for Docker and macOS
 - Dependency vulnerability audits in CI
 - Pinned container images, Actions, and model revisions
 - Isolated Web, Docker controller, and LibreOffice converter services
@@ -168,8 +168,8 @@ See [CHANGELOG](CHANGELOG.md), [SECURITY](SECURITY.md), and [SUPPORT](SUPPORT.md
 - One local entry point for images, PDFs, Word, and PowerPoint instead of separate model-specific setups.
 - Strict single-GPU switching so large models do not unexpectedly occupy the GPU together.
 - Editable, batch-friendly output that can feed a personal workflow or internal service.
-- No default document upload or telemetry; hardware claims are backed by reproducible reports.
+- No default document upload and no telemetry; the anonymous usage statistics of vLLM are turned off. Hardware claims are backed by reproducible reports.
 
-Contributions, hardware reports, model adapters, and documentation improvements are welcome. The project is licensed under [Apache-2.0](LICENSE).
+Contributions, hardware reports, model adapters, and documentation improvements are welcome. The code of this project is licensed under [Apache-2.0](LICENSE). PyMuPDF, which it uses for PDF files, is licensed under AGPL-3.0 or a commercial license. Read the [third-party notices](THIRD_PARTY_NOTICES.md) before you offer a modified version as a service or distribute images.
 
 > PaddleOCR Local is a community project and is not an official PaddlePaddle product. Product and model names belong to their respective owners.

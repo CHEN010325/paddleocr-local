@@ -32,11 +32,10 @@ def test_navidc_backend_environment_belongs_to_the_navidc_service():
     assert "NAVIDC_OCR_BACKEND=${NAVIDC_OCR_BACKEND:-vllm-async-engine}" in navidc
 
 
-def test_navidc_is_included_in_release_image_matrix_and_overlay():
+def test_navidc_is_built_by_the_user_and_not_published():
+    # Its vLLM version has known vulnerabilities.
     workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
     release_compose = (ROOT / "docker-compose.release.yml").read_text(encoding="utf-8")
 
-    assert "name: navidc-ocr" in workflow
-    assert "dockerfile: Dockerfile.navidc-ocr" in workflow
-    navidc = compose_service_block(release_compose, "navidc-ocr-api")
-    assert "ghcr.io/chen010325/paddleocr-local-navidc-ocr:${PANDOCR_IMAGE_TAG:-latest}" in navidc
+    assert "Dockerfile.navidc-ocr" not in workflow
+    assert "navidc" not in release_compose

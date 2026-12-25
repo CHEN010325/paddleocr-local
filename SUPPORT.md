@@ -11,10 +11,16 @@ Windows：
 
 ```powershell
 .\windows-one-click.bat -DryRun
-$baseEnv = (Resolve-Path .\env.docker).Path
-$runtimeEnv = & .\scripts\prepare-runtime-env.ps1 -BaseEnvFile $baseEnv
-docker compose --env-file $baseEnv --env-file $runtimeEnv --profile "*" ps
-docker compose --env-file $baseEnv --env-file $runtimeEnv --profile "*" logs --tail=200
+scripts\compose.bat ps -a
+scripts\compose.bat logs --tail=200
+```
+
+Linux：
+
+```bash
+make doctor
+bash scripts/compose.sh ps -a
+bash scripts/compose.sh logs --tail=200
 ```
 
 macOS：
@@ -22,18 +28,8 @@ macOS：
 ```bash
 make doctor
 ./macos-one-click.command --dry-run
+tail -n 200 logs/*.log
 ```
-
-Linux：
-
-```bash
-./scripts/doctor.sh
-runtime_env="$(bash ./scripts/prepare-runtime-env.sh env.docker)"
-docker compose --env-file env.docker --env-file "$runtime_env" --profile "*" ps
-docker compose --env-file env.docker --env-file "$runtime_env" --profile "*" logs --tail=200
-```
-
-helper 会复用 Git 已忽略的 `tmp/pandocr-runtime.env`，不会把 controller token 写入 `env.docker`。即使只查看状态或日志，也保留第二个 `--env-file`，避免复制命令用于后续重建时意外换密钥。
 
 ## 日志安全
 

@@ -17,10 +17,16 @@ docker compose -f docker-compose.cpu.yml up -d --build --wait --wait-timeout 120
 不挂载 Docker socket，不启动模型控制器。识别服务健康后才启动 WebUI。
 端口被占用时设置 `PANDOCR_CPU_PORT=8001`。Web 默认仅绑定本机。
 
+默认使用 PP-OCRv6 medium。处理大量普通文字时，可以设置 `PANDOCR_CPU_OCR_MODEL=small` 换成更快的小模型，
+再执行上面的启动命令。官方在 Xeon 8350C 上测得每张图 2.05 秒降到 0.79 秒，识别准确率从 83.2% 降到 81.3%；
+本项目的容器没有复测，请用自己的文档比较。
+
 ```sh
 docker compose -f docker-compose.cpu.yml logs --tail 100 ocr
 docker compose -f docker-compose.cpu.yml down
 ```
+
+可以在环境中设置 `PANDOCR_API_TOKEN`、`PANDOCR_CORS_ORIGINS`、`PANDOCR_ALLOWED_HOSTS`、`PANDOCR_MAX_UPLOAD_MB`、`PADDLE_REQUEST_TIMEOUT` 和 `PANDOCR_DOCX_FORMULA_MODE`，含义见 [Docker 部署说明](../DOCKER_DEPLOY.md#常用设置)。放在反向代理后面时，`PANDOCR_CORS_ORIGINS` 填浏览器中的地址。
 
 `down` 保留模型和任务卷。每批 1 页开始测试，大尺寸图片和预处理会增加耗时。
 建议先用小文档测量速度与内存，再决定批量大小。
@@ -43,6 +49,18 @@ docker compose -f docker-compose.cpu.yml -f docker-compose.cpu-office.yml down
 第二条验证命令检查中英混排、发票金额和双页表格各页的关键字。它可以在没有系统中文字体的环境中生成测试图。
 
 Web、OCR 和转换器均使用只读根文件系统，禁用附加权限，通过 `/tmp` 提供临时写入空间。保留 `/app/data` 的任务卷和 `/root/.paddlex` 的模型缓存卷。仅 Office 转换器使用 UID 10001，Web 与 OCR 沿用原有卷的用户。已在 Linux x86-64 容器中分别用空卷和已有校对记录的卷验证。验收细节见[审查报告](project-review-2026-12-23.md)。
+
+### 备份与恢复
+
+任务保存在 Docker 卷 `pandocr-cpu_cpu-data` 中。先停止 Web，再把数据复制到当前目录的 `pandocr-backup`：
+
+```sh
+docker compose -f docker-compose.cpu.yml stop web
+docker compose -f docker-compose.cpu.yml cp web:/app/data ./pandocr-backup
+docker compose -f docker-compose.cpu.yml start web
+```
+
+恢复时同样先停止 Web，用 `docker compose -f docker-compose.cpu.yml cp ./pandocr-backup/. web:/app/data` 复制回去，再启动。`docker compose down -v` 会删除这个卷，请不要用它来升级。
 
 ## 独立 Python 环境
 

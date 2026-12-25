@@ -29,7 +29,7 @@ validate_token() {
     normalized="${normalized%"${normalized##*[![:space:]]}"}"
     [ -n "${normalized}" ] || fail "${source} contains an empty ${TOKEN_KEY}."
     case "${normalized}" in
-        pandocr-internal-controller-v1|change-this-to-a-random-long-value|请替换为随机长值)
+        pandocr-internal-controller-v1|change-this-to-a-random-long-value|local-dev-controller-token|请替换为随机长值)
             fail "${source} contains an unsafe placeholder ${TOKEN_KEY}."
             ;;
     esac

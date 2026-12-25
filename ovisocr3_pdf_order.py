@@ -3,6 +3,7 @@
 Model blocks and sourceTextBlocks remain untouched.  The derived view records
 its own geometry and keeps the original Markdown for inspection or rollback.
 """
+import math
 import os
 import re
 from copy import deepcopy
@@ -11,11 +12,13 @@ from difflib import SequenceMatcher
 from itertools import pairwise
 
 import fitz
+from PIL import Image
 
-from ovisocr3_tasks import VISUAL_CATEGORIES
+from ovisocr3_document import document_supplement
+from ovisocr3_tasks import FIGURE_NUMBER, VISUAL_CATEGORIES
 
 
-_FIG = re.compile(r'^\s*(?:Fig(?:ure)?\.?\s*(\d+[A-Za-z]?)|图\s*(\d+))\s*[.:：、]', re.I)
+_FIG = re.compile(r'^\s*(?:Fig(?:ure)?\.?\s*' + FIGURE_NUMBER + r'\s*[.:：、]|图\s*' + FIGURE_NUMBER + r'(?:\s*[.:：、]|\s))', re.I)
 _TABLE = re.compile(r'^\s*TABLE\s+([IVXLCDM]+|\d+)\s*(?:\n|$)', re.I)
 _EQUATION = re.compile(r'\((\d+)\)\s*$')
 _FORMULAS = {'formula', 'display_formula', 'equation'}
@@ -32,13 +35,54 @@ def _text(block):
     return block.get('block_content', block.get('text', ''))
 
 
-def _native_blocks(page):
+class _VisibleText:
+    """Read native characters that a person can see on the rendered page.
+
+    PDFs may hold text under a black box, white on white, or without any ink.
+    Looking at the pixels covers every way of hiding text. It also keeps the
+    text layer of a scan, whose characters lie on their printed picture.
+    """
+    DPI = 100
+    CONTRAST = 16
+
+    def __init__(self, page):
+        pixmap = page.get_pixmap(dpi=self.DPI, colorspace=fitz.csGRAY, alpha=False)
+        self.image = Image.frombytes('L', (pixmap.width, pixmap.height), pixmap.samples)
+        self.hidden = 0
+
+    def _shown(self, box):
+        scale = self.DPI / 72
+        x0, y0, x1, y1 = box
+        # The outer edge may show a neighbour or the border of a cover.
+        inset = (x1 - x0) * .15
+        area = (max(0, int((x0 + inset) * scale)), max(0, int(y0 * scale)),
+                min(self.image.width, math.ceil((x1 - inset) * scale)), min(self.image.height, math.ceil(y1 * scale)))
+        if area[2] <= area[0] or area[3] <= area[1]:
+            return True
+        low, high = self.image.crop(area).getextrema()
+        return high - low >= self.CONTRAST
+
+    def __call__(self, span):
+        text, shown = [], True
+        for character in span['chars']:
+            if character['c'].isalnum():
+                shown = self._shown(character['bbox'])
+                self.hidden += not shown
+            if shown:
+                text.append(character['c'])
+        return ''.join(text)
+
+
+def _native_blocks(page, visible=None):
     result = []
-    for block in page.get_text('dict')['blocks']:
+    visible = visible or _VisibleText(page)
+    for block in page.get_text('rawdict')['blocks']:
         if block.get('type') != 0:
             continue
         lines = []
         for line in block['lines']:
+            for span in line['spans']:
+                span['text'] = visible(span)
             text = ''.join(span['text'] for span in line['spans']).strip()
             if text:
                 lines.append((fitz.Rect(line['bbox']), text, line.get('dir', (1, 0))))
@@ -143,8 +187,32 @@ def _merge_title_lines(blocks):
     return merged
 
 
+def _standard_columns(units, full):
+    """Whether neighbours are only ever the left and the right of two columns.
+
+    Three columns, sidebars and rows of cards also have items beside each other.
+    Reading them as two columns would mix their text.
+    """
+    for index, unit in enumerate(units):
+        for other in units[index + 1:]:
+            a, b = unit['rect'], other['rect']
+            shared = min(a.y1, b.y1) - max(a.y0, b.y0)
+            if shared <= max(2, .25 * min(a.height, b.height)) or min(a.x1, b.x1) - max(a.x0, b.x0) > 1:
+                continue
+            if unit in full or other in full:
+                return False
+            left, right = (a, b) if a.x0 < b.x0 else (b, a)
+            if not left.x1 <= right.x0 + 1 or unit['left'] == other['left']:
+                return False
+    return True
+
+
 def _reading_order(units, page):
-    """Full-width items divide the page into bands; read columns within a band."""
+    """Full-width items divide the page into bands; read columns within a band.
+
+    Returns None for a layout other than one or two columns. The order of the
+    model is the better evidence there.
+    """
     middle = page.rect.width / 2
     asides = [u for u in units if u.get('aside')]
     body = [u for u in units if not u.get('aside')]
@@ -164,6 +232,10 @@ def _reading_order(units, page):
                    if u['rect'].x0 < middle - page.rect.width * .04
                    and u['rect'].x1 > middle + page.rect.width * .04],
                   key=lambda u: u['rect'].y0)
+    for unit in body:
+        unit['left'] = (unit['rect'].x0 + unit['rect'].x1) / 2 < middle
+    if not _standard_columns(body, full):
+        return None
     narrow = [u for u in body if u not in full]
 
     def columns(items):
@@ -413,7 +485,8 @@ def _equation_units(native, model, page):
 def _project_page(page, output, figures):
     if page.rotation:
         return None
-    native = _native_blocks(page)
+    visible = _VisibleText(page)
+    native = _native_blocks(page, visible)
     font_weights = Counter()
     for block in native:
         for size, count in block['fonts']:
@@ -522,10 +595,24 @@ def _project_page(page, output, figures):
         unit = _unit(box, *_text_parts(lines, block, page, body_font, aside))
         unit['aside'] = aside
         units.append(unit)
-    blocks, reason = _preserve_semantics(_reading_order(units, page), model, output.get('sourceFigureBlocks'))
+    ordered = _reading_order(units, page)
+    if ordered is None:
+        output['sourceOrderDiagnostic'] = {'method': 'model-preserved', 'reason': 'unsupported-column-layout'}
+        return None
+    blocks, reason = _preserve_semantics(ordered, model, output.get('sourceFigureBlocks'))
     if reason:
         output['sourceOrderDiagnostic'] = {'method': 'model-preserved', 'reason': reason}
-    return blocks
+        return blocks
+    # Line numbers of manuscripts and stray marks are not text the model missed.
+    marks = [b for b in blocks if b['block_label'] == 'text' and b.get('sourceModelIndex') is None
+             and not any(c.isalpha() for c in b['block_content'])]
+    output['sourceOrderOmitted'] = {'hiddenCharacters': visible.hidden, 'marks': [b['block_content'] for b in marks]}
+    return [b for b in blocks if not any(b is mark for mark in marks)]
+
+
+def _page_markdown(output):
+    markdown = output.get('markdown')
+    return markdown.get('text') if isinstance(markdown, dict) else markdown
 
 
 def source_page_index(output, position):
@@ -548,7 +635,8 @@ def project_native_pdf_pages(result, pdf_source, figures):
             result.get('ovisResult', {}).get('enhancement', {}).get('crossPageTables')):
         return result
     pages = result.get('layoutParsingResults') or result.get('ocrResults') or []
-    if not pages:
+    # The document is put together from its pages again. That needs all of them.
+    if not pages or any(not isinstance(_page_markdown(page), str) for page in pages):
         return result
     doc = (fitz.open(stream=bytes(pdf_source), filetype='pdf')
            if isinstance(pdf_source, (bytes, bytearray, memoryview)) else fitz.open(os.fspath(pdf_source)))
@@ -586,12 +674,13 @@ def project_native_pdf_pages(result, pdf_source, figures):
                 md = output['markdown'] = {'text': old, 'images': {}}
             else:
                 output['markdown'] = md
-            md['text'] = '\n\n'.join(b['block_content'] for b in blocks)
+            supplement = document_supplement(output.get('documentExtras'))
+            md['text'] = '\n\n'.join([*(b['block_content'] for b in blocks), *([supplement] if supplement else [])])
             for figure in page_figures:
                 md.setdefault('images', {})[figure['key']] = figure['imageBase64']
                 result.setdefault('images', {})[figure['key']] = figure['imageBase64']
             output['sourceOrderBlocks'] = blocks
-            output['sourceOrder'] = {'method': 'pdf-native', 'version': 2}
+            output['sourceOrder'] = {'method': 'pdf-native', 'version': 3}
             changed.append(index)
     if changed or restored:
         result.setdefault('originalMarkdown', result.get('markdown', ''))
@@ -600,5 +689,5 @@ def project_native_pdf_pages(result, pdf_source, figures):
             p['markdown'].get('text', '') if isinstance(p.get('markdown'), dict)
             else p.get('markdown') or '' for _, p in ordered)
         result['sourceOrder'] = {'method': 'pdf-native' if changed else 'model-preserved',
-                                 'version': 2, 'pageIndices': changed}
+                                 'version': 3, 'pageIndices': changed}
     return result

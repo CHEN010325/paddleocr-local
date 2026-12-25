@@ -42,7 +42,7 @@ def test_adapters_reject_unreadable_pdf_as_a_client_error(module, content, monke
 
 
 @pytest.mark.parametrize("module", [ovis, hpd, navi])
-def test_pdf_budget_checked_before_pixmap_allocation(module, monkeypatch):
+def test_large_page_is_reduced_before_pixmap_allocation(module, monkeypatch):
     content = pdf(1)
     calls = []
     orig = fitz.Page.get_pixmap
@@ -53,13 +53,13 @@ def test_pdf_budget_checked_before_pixmap_allocation(module, monkeypatch):
 
     monkeypatch.setattr(fitz.Page, "get_pixmap", record)
     monkeypatch.setattr(module, "MAX_RENDER_PIXELS", 100, raising=False)
-    with pytest.raises(HTTPException) as exc:
-        if module is hpd:
-            module.load_pages(content, 0)
-        else:
-            module.render_pdf(content)
-    assert exc.value.status_code == 413
-    assert calls == []
+    pages = module.load_pages(content, 0) if module is hpd else module.render_pdf(content)
+    page, = pages
+    with page:
+        # The whole page in its own proportions, never a crop or an error.
+        assert 50 < page.width * page.height <= 100
+        assert abs(page.width / page.height - 96 / 72) < 0.2
+    assert len(calls) == 1
 
 
 def test_ovis_structured_pdf_releases_each_raster_before_inference_on_the_next_page(monkeypatch):
@@ -233,10 +233,12 @@ def test_unlimited_does_not_send_invalid_or_oversized_image_to_backend(monkeypat
     generate = AsyncMock(return_value=("output", {}))
     monkeypatch.setattr(unlimited, "generate_markdown", generate)
     client = TestClient(unlimited.app, raise_server_exceptions=False)
-    for data, status in [(buf.getvalue(), 413), (b"not an image", 400)]:
-        response = client.post("/ocr", files={"file": ("input.png", data)})
-        assert response.status_code == status
+    assert client.post("/ocr", files={"file": ("input.png", b"not an image")}).status_code == 400
     generate.assert_not_awaited()
+    assert client.post("/ocr", files={"file": ("input.png", buf.getvalue())}).status_code == 200
+    (pages, _, _), _ = generate.await_args
+    with Image.open(io.BytesIO(pages[0])) as image:
+        assert image.width * image.height <= 109
 
 
 def test_cached_crosspage_replay_enforces_same_pixel_budget(monkeypatch):
@@ -245,9 +247,9 @@ def test_cached_crosspage_replay_enforces_same_pixel_budget(monkeypatch):
     monkeypatch.setenv("OVISOCR3_MAX_RENDER_PIXELS", "1")
     records = [dict(pageIndex=0, task="document_structured", rawOutput="[]")]
     pages = crosspage.PDFPages(pdf(1), records, "document_structured", dpi=72, max_pages=1)
-    with pytest.raises(HTTPException) as exc:
+    # One pixel cannot be the page that was recognised.
+    with pytest.raises(HTTPException, match="source pixels"):
         list(pages)
-    assert exc.value.status_code == 413
 
 
 @pytest.mark.parametrize("start, end", [(-1, 1), (1, 1), (2, 1), (0, 3)])
@@ -259,7 +261,7 @@ def test_pdf_slice_rejects_out_of_range_windows_instead_of_clamping(start, end):
     assert error.value.status_code == 400
 
 
-def test_oversized_later_page_frees_earlier_rasters(monkeypatch):
+def test_failing_later_page_frees_earlier_rasters(monkeypatch):
     import ocr_pages
 
     with fitz.open() as doc:
@@ -270,6 +272,8 @@ def test_oversized_later_page_frees_earlier_rasters(monkeypatch):
     frombytes = Image.frombytes
 
     def remember(*args, **kwargs):
+        if rasters:
+            raise RuntimeError("damaged page")
         image = frombytes(*args, **kwargs)
         rasters.append(image)
         return image
@@ -277,7 +281,7 @@ def test_oversized_later_page_frees_earlier_rasters(monkeypatch):
     monkeypatch.setattr(Image, "frombytes", remember)
     with pytest.raises(HTTPException) as error:
         ocr_pages.render_pages(content, dpi=72, max_pages=2, max_pixels=72 * 72)
-    assert error.value.status_code == 413
+    assert error.value.status_code == 400
     assert len(rasters) == 1
     with pytest.raises(ValueError):
         rasters[0].getpixel((0, 0))

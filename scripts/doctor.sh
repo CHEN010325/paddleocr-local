@@ -1,175 +1,132 @@
 #!/usr/bin/env bash
-
+# Report what a deployment on this computer needs. Changes nothing.
 set -uo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT_DIR"
-
-# shellcheck source=scripts/macos-python.sh
-source "$ROOT_DIR/scripts/macos-python.sh"
+cd "$ROOT_DIR" || exit 1
 
 failures=0
 warnings=0
+pass() { printf '[OK] %s\n' "$1"; }
+concern() { warnings=$((warnings + 1)); printf '[WARN] %s\n' "$1"; }
+problem() { failures=$((failures + 1)); printf '[FAIL] %s\n' "$1"; }
 
-pass() {
-  printf "[OK] %s\n" "$1"
-}
-
-warn() {
-  warnings=$((warnings + 1))
-  printf "[WARN] %s\n" "$1"
-}
-
-fail() {
-  failures=$((failures + 1))
-  printf "[FAIL] %s\n" "$1"
-}
-
-has_cmd() {
-  command -v "$1" >/dev/null 2>&1
-}
-
-check_cmd() {
-  local name="$1"
-  local hint="$2"
-  if has_cmd "$name"; then
-    pass "$name found: $(command -v "$name")"
+check_service() {
+  # check_service LABEL HOST PORT HEALTH_PATH
+  if ! (exec 3<>"/dev/tcp/$2/$3") 2>/dev/null; then
+    pass "$1: port $3 is free"
+  elif curl --noproxy '*' -fsS --max-time 5 "http://$2:$3$4" >/dev/null 2>&1; then
+    pass "$1: running at http://$2:$3"
   else
-    fail "$name not found. $hint"
+    concern "$1: port $3 is in use, but $4 does not answer. The service is still loading, or another program has the port."
   fi
 }
 
-check_http() {
-  local label="$1"
-  local url="$2"
-  if has_cmd curl && curl -fsS --max-time 3 "$url" >/dev/null 2>&1; then
-    pass "$label is reachable at $url"
+check_macos() {
+  # shellcheck source=scripts/macos-python.sh
+  source "$ROOT_DIR/scripts/macos-python.sh"
+  # shellcheck source=scripts/macos-settings.sh
+  source "$ROOT_DIR/scripts/macos-settings.sh"
+  local python model venv output url address
+
+  python="$(PYTHON_BIN='' find_supported_macos_python 2>/dev/null || true)"
+  if [[ -n "$python" ]]; then
+    pass "Python for the models: $python ($("$python" --version 2>&1))"
   else
-    warn "$label is not reachable at $url"
+    problem "Python 3.12 or 3.13 not found. The one-click script installs it when Homebrew is available."
   fi
-}
 
-check_port_hint() {
-  local port="$1"
-  local label="$2"
-  if has_cmd lsof && lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
-    warn "Port $port is already in use ($label). This is fine if PaddleOCR Local is already running."
+  printf '\nEnvironments\n'
+  if [[ ! -x "$PANDOCR_WEB_MACOS_VENV/bin/python" ]]; then
+    concern "WebUI: not installed yet. The one-click script creates it."
+  elif output="$("$PANDOCR_WEB_MACOS_VENV/bin/python" -m pip check 2>&1)"; then
+    pass "WebUI: $PANDOCR_WEB_MACOS_VENV"
   else
-    pass "Port $port is free or lsof is unavailable ($label)"
+    concern "WebUI: ${output%%$'\n'*}"
   fi
-}
-
-printf "PaddleOCR Local doctor\n"
-printf "Repository: %s\n\n" "$ROOT_DIR"
-
-os_name="$(uname -s 2>/dev/null || echo unknown)"
-arch_name="$(uname -m 2>/dev/null || echo unknown)"
-printf "System: %s %s\n\n" "$os_name" "$arch_name"
-
-check_cmd curl "Install curl or use your OS package manager."
-
-case "$os_name:$arch_name" in
-  Darwin:arm64)
-    printf "\nmacOS Apple Silicon checks\n"
-    supported_python="$(PYTHON_BIN= find_supported_macos_python 2>/dev/null || true)"
-    if [[ -n "$supported_python" ]]; then
-      pass "supported $("$supported_python" --version 2>&1) found: $supported_python"
+  for model in paddleocr-vl-1.8 pp-ocrv6 unlimited-ocr ovisocr2 hpd-parsing; do
+    venv="$(model_venv "$model")"
+    if [[ ! -x "$venv/bin/python" ]]; then
+      pass "$(model_label "$model"): not installed (./macos-one-click.command --model $model installs it)"
+    elif output="$("$venv/bin/python" scripts/check-mlx-runtime.py --model "$model" 2>&1)"; then
+      pass "$(model_label "$model"): $venv"
     else
-      fail "Python 3.12 or 3.13 not found. The one-click installer will use Homebrew to install Python 3.13 when available."
+      concern "$(model_label "$model"): ${output##*$'\n'} Run ./macos-one-click.command --model $model to repair it."
     fi
+  done
 
-	    if [[ -x ".venv-macos/bin/python" ]]; then
-	      if .venv-macos/bin/python - <<'PY' >/dev/null 2>&1
-import importlib.util
-raise SystemExit(0 if importlib.util.find_spec("mlx_vlm") else 1)
-PY
-	      then
-	        if .venv-macos/bin/python scripts/check-mlx-runtime.py >/dev/null 2>&1; then
-	          pass "macOS MLX runtime is importable and uses the pinned versions."
-	        else
-	          warn "macOS virtual environment exists but the MLX runtime is incompatible. Rerun ./macos-one-click.command to repair it."
-	        fi
-	      else
-	        pass "macOS virtual environment exists; optional MLX runtime is not installed."
-	      fi
-	    else
-	      warn "macOS virtual environment is not installed yet. The one-click script will create it."
-	    fi
+  printf '\nServices\n'
+  check_service "WebUI" "$(local_host "$PANDOCR_HOST")" "$PANDOCR_PORT" /healthz
+  check_service "Model controller" 127.0.0.1 "$PANDOCR_MACOS_CONTROLLER_PORT" /health
+  for model in paddleocr-vl-1.8 pp-ocrv6 unlimited-ocr ovisocr2 hpd-parsing; do
+    url="$(model_health_url "$model")"
+    address="${url#http://}"
+    address="${address%%/*}"
+    check_service "$(model_label "$model")" "${address%:*}" "${address##*:}" /health
+  done
+  check_service "MLX-VLM" "$(local_host "$MLX_HOST")" "$MLX_PORT" /v1/models
+  check_service "HPD-Parsing backend" 127.0.0.1 "$HPD_PARSING_BACKEND_PORT" /health
+  printf '\nStart with: ./macos-one-click.command\n'
+}
 
-	    if [[ -x ".venv-unlimited-ocr-macos/bin/python" ]]; then
-	      if .venv-unlimited-ocr-macos/bin/python - <<'PY' >/dev/null 2>&1
-import importlib.util
-import torch
-missing = [
-    name
-    for name in ["fastapi", "fitz", "PIL", "torch", "torchvision", "transformers", "uvicorn"]
-    if importlib.util.find_spec(name) is None
-]
-raise SystemExit(1 if missing else 0)
-PY
-	      then
-	        pass "macOS Unlimited-OCR-2 virtual environment exists: .venv-unlimited-ocr-macos"
-	      else
-	        warn "macOS Unlimited-OCR-2 virtual environment exists but dependencies are incomplete."
-	      fi
-	    else
-	      warn "macOS Unlimited-OCR-2 virtual environment is not installed yet. The one-click script will create it."
-	    fi
-	
-	    check_port_hint 8000 "WebUI"
-	    check_port_hint 8081 "PaddleOCR-VL API"
-	    check_port_hint 8082 "PP-OCRv6 API"
-	    check_port_hint 8083 "Unlimited-OCR-2 API"
-	    check_port_hint 8111 "MLX-VLM"
-	
-	    check_http "WebUI" "http://127.0.0.1:8000/"
-	    check_http "PaddleOCR-VL API" "http://127.0.0.1:8081/health"
-	    check_http "PP-OCRv6 API" "http://127.0.0.1:8082/health"
-	    check_http "Unlimited-OCR-2 API" "http://127.0.0.1:8083/health"
+local_host() { if [[ "$1" == 0.0.0.0 ]]; then echo 127.0.0.1; else echo "$1"; fi; }
 
-    printf "\nRecommended one-click command:\n"
-    printf "  ./macos-one-click.command\n"
-    ;;
-
-  *)
-    printf "\nNVIDIA Docker checks\n"
-    check_cmd docker "Install Docker Desktop or Docker Engine."
-    if has_cmd docker; then
-      if docker compose version >/dev/null 2>&1; then
-        pass "docker compose is available"
-      else
-        fail "docker compose is not available. Install Docker Compose v2."
+check_docker() {
+  # shellcheck source=scripts/deployment-common.sh
+  source "$ROOT_DIR/scripts/deployment-common.sh"
+  local output version file service
+  if ! command -v docker >/dev/null; then
+    problem "docker not found. Install Docker Desktop or Docker Engine."
+  else
+    if output="$(docker info --format '{{json .Runtimes}}' 2>/dev/null)"; then
+      pass "Docker is running"
+      if [[ "$(uname -s)" == Linux && "$output" != *nvidia* ]]; then
+        concern "Docker has no NVIDIA runtime. Install the NVIDIA Container Toolkit and restart Docker."
       fi
-      if docker info >/dev/null 2>&1; then
-        pass "Docker daemon is running"
-      else
-        fail "Docker daemon is not running. Start Docker Desktop or the Docker service."
-      fi
-    fi
-
-    if has_cmd nvidia-smi; then
-      pass "nvidia-smi found"
-      nvidia-smi --query-gpu=index,name,memory.total,memory.free --format=csv,noheader,nounits 2>/dev/null || warn "nvidia-smi did not return GPU details"
     else
-      warn "nvidia-smi not found. NVIDIA Docker deployment requires an NVIDIA GPU and driver."
+      problem "Docker is not running, or this user may not use it."
     fi
+    # The shared checks end the shell with a message when something is wrong.
+    if output="$(require_compose_version 2>&1)"; then
+      version="$(docker compose version --short 2>/dev/null)"
+      pass "Docker Compose $version"
+    else
+      problem "${output#\[FAILED\] }"
+    fi
+  fi
 
-    [[ -f "env.txt" ]] && pass "env.txt exists" || fail "env.txt is missing"
-    [[ -f "env.docker" ]] && pass "env.docker exists" || fail "env.docker is missing"
+  if output="$(nvidia-smi --query-gpu=index,name,memory.total,memory.free,driver_version --format=csv,noheader 2>/dev/null)" && [[ -n "$output" ]]; then
+    pass "GPU (index, name, memory, free memory, driver):"
+    printf '     %s\n' "${output//$'\n'/$'\n'     }"
+  else
+    concern "No NVIDIA GPU found. Without one, use docs/cpu.md."
+  fi
 
-    check_port_hint 8000 "WebUI"
-    check_port_hint 8081 "PaddleOCR-VL API"
-    check_port_hint 8082 "PP-OCRv6 API"
+  if file="$(select_env_file 2>&1)"; then
+    pass "Settings: $file"
+    ENV_FILES=("$file")
+    printf '\nServices\n'
+    check_service "WebUI" 127.0.0.1 "$(setting PANDOCR_WEB_PORT 8000)" /healthz
+    for service in "PaddleOCR-VL PADDLEOCR_VL_API_PORT 8081" "PP-OCRv6 PPOCR_V6_API_PORT 8082" \
+                   "Unlimited-OCR-2 UNLIMITED_OCR_API_PORT 8083" "HPD-Parsing HPD_PARSING_API_PORT 8085" \
+                   "NaviDC-OCR NAVIDC_OCR_API_PORT 8086"; do
+      # shellcheck disable=SC2086
+      set -- $service
+      check_service "$1" 127.0.0.1 "$(setting "$2" "$3")" /health
+    done
+    check_service "OvisOCR3" 127.0.0.1 "$(setting OVISOCR3_API_PORT "$(setting OVISOCR2_API_PORT 8084)")" /health
+  else
+    problem "${file#\[FAILED\] }"
+  fi
+  printf '\nStart with: .\\windows-one-click.bat (Windows), or bash build.sh and bash deploy.sh (Linux)\n'
+}
 
-    printf "\nRecommended one-click command on Windows NVIDIA:\n"
-    printf "  .\\windows-one-click.bat\n"
-    printf "\nManual Docker command starts with:\n"
-    printf "  runtime_env=\"\$(bash ./scripts/prepare-runtime-env.sh env.txt)\"\n"
-    printf "  docker compose --env-file env.txt --env-file \"\$runtime_env\" config --quiet\n"
-    ;;
-esac
-
-printf "\nSummary: %s failure(s), %s warning(s)\n" "$failures" "$warnings"
-if (( failures > 0 )); then
-  exit 1
+printf 'PaddleOCR Local doctor\n%s (%s %s)\n\n' "$ROOT_DIR" "$(uname -s)" "$(uname -m)"
+command -v curl >/dev/null || problem "curl not found. Install it with the package manager of your system."
+if [[ "$(uname -s)" == Darwin ]]; then
+  if [[ "$(uname -m)" == arm64 ]]; then check_macos; else problem "macOS needs Apple Silicon. Intel Macs can use docs/cpu.md."; fi
+else
+  check_docker
 fi
+printf '\n%s failure(s), %s warning(s)\n' "$failures" "$warnings"
+((failures == 0))

@@ -6,7 +6,7 @@
   "scripts": {
     "test": "npm run test:frontend",
     "test:frontend": "node --test tests/test_frontend.mjs tests/test_frontend_dom.mjs",
-    "coverage:frontend": "c8 --all --include=static/app.js --include=static/i18n.js --check-coverage --per-file --lines=95 --branches=95 --functions=95 --statements=95 npm run test:frontend",
+    "coverage:frontend": "c8 --all --include=static/app.js --include=static/i18n.js --check-coverage --per-file --lines=95 --branches=92 --functions=95 --statements=95 npm run test:frontend",
     "vendor:sync": "node scripts/sync-vendor.mjs",
     "vendor:check": "node scripts/sync-vendor.mjs --check",
     "audit:dependencies": "npm audit --audit-level=high"

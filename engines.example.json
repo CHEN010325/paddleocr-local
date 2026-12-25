@@ -16,7 +16,8 @@
       "id": "my-paddle-service",
       "label": "Paddle API",
       "protocol": "paddle",
-      "url": "http://127.0.0.1:8081/layout-parsing"
+      "url": "http://127.0.0.1:8081/layout-parsing",
+      "maxPages": 50
     }
   ]
 }

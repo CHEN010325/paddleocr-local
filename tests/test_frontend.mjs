@@ -452,7 +452,7 @@ test('binary and filename helpers produce safe deterministic values', () => {
     );
 });
 
-test('standalone HTML export embeds images and escapes metadata', () => {
+test('exported Markdown embeds the pictures of the document', () => {
     const markdown = evaluate(`embedTaskImagesInMarkdown({
         markdown: '![figure](ocr_images/figure.png)',
         images: { 'ocr_images/figure.png': 'aGVsbG8=' }
@@ -460,45 +460,19 @@ test('standalone HTML export embeds images and escapes metadata', () => {
     assert.equal(markdown.includes('data:image/png;base64,aGVsbG8='), true);
     assert.equal(evaluate("imageMimeTypeForPath('figure.JPG')"), 'image/jpeg');
     assert.equal(evaluate("imageMimeTypeForPath('figure.unknown')"), 'application/octet-stream');
-
-    const html = evaluate(`standaloneHtmlForTask({
-        name: '<unsafe>.pdf',
-        modelName: 'Model & One',
-        markdown: '# Title',
-        images: {}
-    })`);
-    assert.equal(html.startsWith('<!doctype html>'), true);
-    assert.equal(html.includes('&lt;unsafe&gt;.pdf'), true);
-    assert.equal(html.includes('Model &amp; One'), true);
-    assert.equal(html.includes('<meta charset="utf-8">'), true);
 });
 
-test('Markdown tables export to standards-compliant CSV', () => {
-    const tables = plain(evaluate(`extractMarkdownTables([
-        '| Name | Note |',
-        '| --- | :---: |',
-        '| Alice | a\\\\|b |',
-        '| Bob | says "hi" |',
-        '| Formula | =2+2 |',
-        '',
-        '~~~text',
-        '| ignored | table |',
-        '| --- | --- |',
-        '~~~'
-    ].join('\\n'))`));
-    assert.equal(tables.length, 1);
-    assert.deepEqual(tables[0], [
-        ['Name', 'Note'],
-        ['Alice', 'a|b'],
-        ['Bob', 'says "hi"'],
-        ['Formula', '=2+2']
-    ]);
-    const csv = evaluate(`markdownTableToCsv(${JSON.stringify(tables[0])})`);
-    assert.equal(csv, '"Name","Note"\r\n"Alice","a|b"\r\n"Bob","says ""hi"""\r\n"Formula","\'=2+2"');
-    evaluate("cachedMarkdownTableSource=null;cachedMarkdownTables=[]");
-    const first = evaluate("cachedExtractMarkdownTables('| A | B |\\n| --- | --- |\\n| 1 | 2 |')");
-    const second = evaluate("cachedExtractMarkdownTables('| A | B |\\n| --- | --- |\\n| 1 | 2 |')");
-    assert.equal(first, second);
+test('tables are counted for the export buttons as the server will export them', () => {
+    const count = (markdown) => evaluate(`countDocumentTables(${JSON.stringify(markdown)})`);
+    const table = '| A | B |\n| --- | --- |\n| 1 | 2 |\n';
+    assert.equal(count(`${table}\n文字\n\n${table}`), 2);
+    assert.equal(count(`\`\`\`\n${table}\`\`\`\n~~~\n<table><tr><td>1</td></tr></table>`), 0);
+    assert.equal(count('<table><tr><td>1<table><tr><td>2</td></tr></table></td></tr></table>'), 1);
+    assert.equal(count(`<table border=1><tr><td>1</td></tr></table>\n\n${table}`), 2);
+    assert.equal(count('<table><tr><td>1</td><td>2\n\n第二页\n\n<table><tr><td>3</td></tr></table>'), 2);
+    assert.equal(count('a | b\n--- \n<table></table> <table> 没有单元格'), 0);
+    assert.equal(evaluate(`(() => { const task = {id:'t', markdown:${JSON.stringify(table)}};
+        return cachedDocumentTableCount(task) + cachedDocumentTableCount(task); })()`), 2);
 });
 
 test('Markdown table parsing preserves literal backslashes and pipe escape parity', () => {

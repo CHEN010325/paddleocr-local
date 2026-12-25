@@ -16,7 +16,8 @@ After upgrading to the full task API, rebuild the model image once. For an alrea
 updated local image use `-SkipBuild -SkipPull`. The shared launcher retains
 Docker socket recovery, GPU checks, and exclusive model switching.
 The standard `windows-one-click.bat -Model ovisocr3` selection also works.
-Linux uses the existing managed deployment with the `ovisocr2` Compose service/profile.
+On Linux, deploy with `build.sh` and `deploy.sh` and select OvisOCR3 in the WebUI.
+Its Compose service and profile are still named `ovisocr2`.
 
 macOS Apple Silicon:
 
@@ -45,8 +46,7 @@ The earlier [Docker run](docs/ovisocr3-validation.md) used the previous dependen
 The Windows launcher selects this compatible profile automatically; pixel budget is
 1,048,576 and idle CUDA caches are released between calls. Default caches use `model_cache_ovisocr3/`,
 `model_cache_ovisocr3_vllm/`, or `model_cache_ovisocr3_macos/`.
-Existing OvisOCR2 weights and tasks are preserved. The optional private runtime environment
-`tmp/pandocr-runtime.env` is still prepared through `prepare-runtime-env`; keep it private.
+Existing OvisOCR2 weights and tasks are preserved.
 
 ## Output and resources
 

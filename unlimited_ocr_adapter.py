@@ -20,12 +20,16 @@ import anyio
 import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
-from ocr_pages import input_file_type, on_pdf_worker, render_pngs
+from ocr_pages import (
+    RequestLog, configure_logging,
+    input_file_type, load_image, on_pdf_worker, render_pngs, resolve_file_type, until_disconnected,
+)
 
 logger = logging.getLogger("pandocr.unlimited_ocr")
-logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
+configure_logging(LOG_LEVEL)
 
 
 def parse_bool_env(name: str, default: str = "0") -> bool:
@@ -106,6 +110,7 @@ TRANSFORMERS_MPS_OOM_RETRY_MAX_TOKENS = int(
 SGLANG_MAX_TOKENS = int(os.getenv("UNLIMITED_OCR_SGLANG_MAX_TOKENS", "28672"))
 CONTEXT_LENGTH = int(os.getenv("UNLIMITED_OCR_CONTEXT_LENGTH", "32768"))
 MAX_PAGE_TOKENS = int(os.getenv("UNLIMITED_OCR_MAX_PAGE_TOKENS", "20000"))
+PAGE_TOKEN_ID = 128827
 SGLANG_CONTEXT_TOKEN_RESERVE = int(os.getenv("UNLIMITED_OCR_SGLANG_CONTEXT_TOKEN_RESERVE", "128"))
 ENABLE_DEGENERATION_GUARD = os.getenv("UNLIMITED_OCR_ENABLE_DEGENERATION_GUARD", "1").strip().lower() not in {
     "0",
@@ -113,9 +118,11 @@ ENABLE_DEGENERATION_GUARD = os.getenv("UNLIMITED_OCR_ENABLE_DEGENERATION_GUARD",
     "no",
     "off",
 }
-DEGENERATION_REPEAT_THRESHOLD = int(os.getenv("UNLIMITED_OCR_DEGENERATION_REPEAT_THRESHOLD", "12"))
+# A decoder loop never ends, but a form may repeat a line many times. Waiting for
+# more repeats costs a second; stopping a good document costs the whole batch.
+DEGENERATION_REPEAT_THRESHOLD = int(os.getenv("UNLIMITED_OCR_DEGENERATION_REPEAT_THRESHOLD", "24"))
 DEGENERATION_CONSECUTIVE_REPEAT_THRESHOLD = int(
-    os.getenv("UNLIMITED_OCR_DEGENERATION_CONSECUTIVE_REPEAT_THRESHOLD", "4")
+    os.getenv("UNLIMITED_OCR_DEGENERATION_CONSECUTIVE_REPEAT_THRESHOLD", "24")
 )
 DEGENERATION_REPEAT_MAX_EXTRA_GAP = int(os.getenv("UNLIMITED_OCR_DEGENERATION_REPEAT_MAX_EXTRA_GAP", "3"))
 DEGENERATION_WINDOW_CHARS = int(os.getenv("UNLIMITED_OCR_DEGENERATION_WINDOW_CHARS", "4000"))
@@ -172,10 +179,6 @@ def transformers_runtime_label() -> str:
     return f"{device}/{dtype}"
 
 
-def transformers_status_markdown(message: str) -> str:
-    return f"**Unlimited-OCR-2 status**\n\n{message}"
-
-
 def is_accelerator_oom(error: BaseException) -> bool:
     detail = str(error).lower()
     return "out of memory" in detail or "mps backend out of memory" in detail
@@ -212,6 +215,7 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="Unlimited-OCR-2 Adapter", version="0.1.0", lifespan=lifespan)
+app.add_middleware(RequestLog, level=LOG_LEVEL)
 
 # ``\s*(?:(\[...\])\s*)?`` rather than ``\s*(\[...\])?\s*``: with the box
 # absent, two adjacent ``\s*`` split the same whitespace run in quadratically
@@ -236,7 +240,11 @@ COMMON_LAYOUT_GRAMS = {
     "right right right",
     "left right left",
 }
-COMMON_LAYOUT_WORDS = {"td", "tr", "th", "li", "left", "right", "text", "rowspan", "colspan"}
+COMMON_LAYOUT_WORDS = {
+    "td", "tr", "th", "li", "left", "right", "text", "rowspan", "colspan",
+    # Blanks and leaders of exam papers and tables of contents.
+    "quad", "qquad", "hspace", "underline", "cdots", "ldots", "dots", "dotfill", "hfill",
+}
 _UNLIMITED_LATEX_COMMAND_RUN_RE = re.compile(
     r"(?:\\(?:left|right|middle|text|frac|begin|end)\s*){6,}",
     re.IGNORECASE,
@@ -253,10 +261,6 @@ IMAGE_LABELS = {"image", "figure", "picture", "chart", "img", "seal"}
 UNLIMITED_OCR_COORDINATE_SIZE = 1000
 
 
-class DegenerateGenerationError(RuntimeError):
-    pass
-
-
 
 def decode_base64_payload(value: str) -> bytes:
     payload = value.split("base64,", 1)[1] if "base64," in value else value
@@ -264,12 +268,6 @@ def decode_base64_payload(value: str) -> bytes:
         return base64.b64decode(payload, validate=True)
     except Exception as err:
         raise HTTPException(status_code=400, detail="Invalid base64 file payload") from err
-
-
-def infer_file_type(file_bytes: bytes, file_type: int | None) -> int:
-    if file_type is not None:
-        return file_type
-    return 0 if file_bytes.startswith(b"%PDF-") else 1
 
 
 async def read_input(request: Request) -> tuple[bytes, int, str]:
@@ -282,7 +280,7 @@ async def read_input(request: Request) -> tuple[bytes, int, str]:
             file_type = input_file_type(form.get("fileType"))
             backend = normalize_backend(form.get("backend") or form.get("unlimitedOcrBackend"), DEFAULT_BACKEND)
             file_bytes = await upload.read()
-            return file_bytes, infer_file_type(file_bytes, file_type), backend
+            return file_bytes, resolve_file_type(file_bytes, file_type), backend
 
     try:
         payload = await request.json()
@@ -296,46 +294,33 @@ async def read_input(request: Request) -> tuple[bytes, int, str]:
         raise HTTPException(status_code=400, detail="Missing JSON field: file")
     file_bytes = decode_base64_payload(raw_file)
     backend = normalize_backend(payload.get("backend") or payload.get("unlimitedOcrBackend"), DEFAULT_BACKEND)
-    return file_bytes, infer_file_type(file_bytes, input_file_type(payload.get("fileType"))), backend
+    return file_bytes, resolve_file_type(file_bytes, input_file_type(payload.get("fileType"))), backend
 
 
 def image_bytes_to_png(file_bytes: bytes) -> bytes:
-    try:
-        with Image.open(io.BytesIO(file_bytes)) as image:
-            if MAX_RENDER_PIXELS > 0 and image.width * image.height > MAX_RENDER_PIXELS:
-                raise HTTPException(413, "Image exceeds the Unlimited-OCR-2 pixel limit")
-            if getattr(image, "is_animated", False):
-                image.seek(0)
-            output = io.BytesIO()
-            if image.mode in {"RGB", "L"}:
-                image.save(output, format="PNG")
-            else:
-                with image.convert("RGB") as rgb:
-                    rgb.save(output, format="PNG")
-            return output.getvalue()
-    except (OSError, ValueError, Image.DecompressionBombError) as exc:
-        raise HTTPException(400, "Unsupported or corrupt image") from exc
+    output = io.BytesIO()
+    with load_image(file_bytes, MAX_RENDER_PIXELS) as page:
+        page.save(output, format="PNG")
+    return output.getvalue()
 
 
 def pdf_to_png_pages(file_bytes: bytes, dpi: int) -> list[bytes]:
     return render_pngs(file_bytes, dpi=dpi, max_pages=MAX_PAGES_PER_REQUEST,
-                       max_pixels=MAX_RENDER_PIXELS, max_edge=PDF_MAX_DIMENSION)
+                       max_pixels=MAX_RENDER_PIXELS, max_edge=PDF_MAX_DIMENSION,
+                       # The model reads every page at this size.
+                       min_edge=1024)
 
 
 @on_pdf_worker
 def extract_pdf_page_texts(file_bytes: bytes) -> list[str]:
-    if not file_bytes.startswith(b"%PDF-"):
-        return []
     import fitz
 
-    document = fitz.open(stream=file_bytes, filetype="pdf")
     try:
-        return [normalize_anchor_text(page.get_text("text")) for page in document]
+        with fitz.open(stream=file_bytes, filetype="pdf") as document:
+            return [normalize_anchor_text(page.get_text("text")) for page in document]
     except Exception:
         logger.debug("Failed to extract PDF text anchors", exc_info=True)
         return []
-    finally:
-        document.close()
 
 
 def prepare_image_pages_and_texts(
@@ -465,6 +450,19 @@ def configure_ocr2_inputs(model, device: str, dtype) -> None:
     model.model.register_forward_pre_hook(align_prefill, with_kwargs=True)
 
 
+def memory_for_whole_files() -> bool:
+    """Whether there is room to read the weights without a memory map.
+
+    Docker Desktop reads a mounted file ten times faster in one go. For a
+    moment that takes twice the size of a file, about 10 GB in all.
+    """
+    try:
+        available = re.search(r"^MemAvailable:\s+(\d+) kB", Path("/proc/meminfo").read_text(), re.M)
+    except OSError:
+        return False
+    return bool(available) and int(available[1]) >= 14 * 1024 * 1024
+
+
 def load_ocr2_transformers(dtype):
     import transformers
 
@@ -530,6 +528,8 @@ def _load_pinned_ocr2_v5(dtype, options):
     tokenizer = AutoTokenizer.from_pretrained(
         MODEL_NAME, config=config, trust_remote_code=True, revision=MODEL_REVISION
     )
+    if memory_for_whole_files():
+        options = {**options, "disable_mmap": True}
     yarn = ROPE_INIT_FUNCTIONS["yarn"]
 
     def ocr_yarn(params, *args, **kwargs):
@@ -549,6 +549,21 @@ def _load_pinned_ocr2_v5(dtype, options):
     finally:
         ROPE_INIT_FUNCTIONS["yarn"] = yarn
     return tokenizer, model
+
+
+def read_a_first_page(tokenizer, model) -> None:
+    """Compile the attention for this graphics card before the service reports ready.
+
+    A service that cannot recognize anything must not look like one that can.
+    """
+    with Image.new("RGB", (640, 640), "white") as page, io.BytesIO() as png:
+        ImageDraw.Draw(page).text((60, 60), "Unlimited-OCR-2\nfirst page", "black", ImageFont.load_default(40))
+        page.save(png, "PNG")
+        content = png.getvalue()
+    began = time.monotonic()
+    with contextlib.suppress(DegenerateGenerationError):
+        run_transformers_inference_sync(tokenizer, model, [content], 1)
+    logger.info("Unlimited-OCR-2 read its first page in %.1f s", time.monotonic() - began)
 
 
 async def get_transformers_components():
@@ -582,6 +597,8 @@ async def get_transformers_components():
                 "attentionImplementation": TRANSFORMERS_ATTENTION_IMPLEMENTATION or None,
             }
             logger.info("Unlimited-OCR-2 weights are ready on %s", device)
+            if device == "cuda":
+                read_a_first_page(tokenizer, model)
             return tokenizer, model
 
         if TRANSFORMERS_LOAD_TASK is None or TRANSFORMERS_LOAD_TASK.done():
@@ -617,8 +634,11 @@ async def preload_transformers_components(force: bool = False) -> None:
         logger.info("Preloading Unlimited-OCR-2 Transformers backend: %s", MODEL_NAME)
         await get_transformers_components()
         logger.info("Unlimited-OCR-2 Transformers backend is warm")
-    except Exception:
+    except Exception as err:
         logger.exception("Failed to preload Unlimited-OCR-2 Transformers backend")
+        if force:
+            # The controller must not wait for a model that will never be ready.
+            raise HTTPException(503, f"Unlimited-OCR-2 could not be loaded: {transformers_error_detail(err)}") from err
 
 
 async def unload_transformers_components() -> dict:
@@ -654,11 +674,39 @@ def write_temp_image_files(image_pages: list[bytes], directory: str) -> list[str
     return paths
 
 
+class DegenerateGenerationError(RuntimeError):
+    """The model repeats itself without end."""
+
+
 class QueueTextWriter:
-    def __init__(self, output_queue: queue.Queue[str] | None = None, cancelled: threading.Event | None = None):
+    """Collect generated text, and stop the generation from the inside.
+
+    The queue receives None when a new attempt starts over.
+    """
+
+    def __init__(self, output_queue: queue.Queue[str | None] | None = None, cancelled: threading.Event | None = None):
         self.output_queue = output_queue
         self.cancelled = cancelled
         self.parts: list[str] = []
+        self._tail = ""
+        self._unchecked = 0
+        self._structured = False
+
+    def reset(self) -> None:
+        self.parts.clear()
+        self._tail, self._unchecked, self._structured = "", 0, False
+        if self.output_queue is not None:
+            self.output_queue.put(None)
+
+    def _check_repetition(self, text: str) -> None:
+        self._tail = (self._tail + text)[-max(512, DEGENERATION_WINDOW_CHARS):]
+        self._structured = self._structured or has_layout_marker(self._tail)
+        self._unchecked += len(text)
+        if self._unchecked >= 512:
+            self._unchecked = 0
+            reason = detect_degenerate_repetition(self._tail, structured=self._structured)
+            if reason:
+                raise DegenerateGenerationError(reason)
 
     def write(self, text: str) -> int:
         if text:
@@ -667,6 +715,7 @@ class QueueTextWriter:
             self.parts.append(text)
             if self.output_queue is not None:
                 self.output_queue.put(text)
+            self._check_repetition(text)
         return len(text or "")
 
     def flush(self) -> None:
@@ -790,7 +839,8 @@ def single_image_transformers_attempts() -> list[dict[str, Any]]:
         }
     ]
 
-    if TRANSFORMERS_MPS_OOM_RETRY:
+    # A graphics card that is too small needs other settings, not a worse result.
+    if TRANSFORMERS_MPS_OOM_RETRY and TRANSFORMERS_RUNTIME.get("device") != "cuda":
         attempts.append(
             {
                 "label": "base-mps-oom-retry",
@@ -856,7 +906,6 @@ def run_transformers_inference_sync(
                         result = model.infer_multi(tokenizer, image_files=image_paths, **options)
                     images_config = {"image_mode": "base", "backend": "transformers"}
                 else:
-                    last_error: BaseException | None = None
                     attempts = single_image_transformers_attempts()
                     for attempt_index, attempt in enumerate(attempts):
                         if attempt_index:
@@ -864,6 +913,10 @@ def run_transformers_inference_sync(
                                 "Retrying Unlimited-OCR-2 Transformers with %s after accelerator OOM",
                                 attempt["label"],
                             )
+                            # The failed attempt keeps its tensors until its
+                            # exception is gone, that is, outside the except block.
+                            cleanup_torch_accelerator_cache()
+                            capture.reset()
                         try:
                             result = model.infer(
                                 tokenizer,
@@ -888,14 +941,15 @@ def run_transformers_inference_sync(
                                 "image_size": attempt["image_size"],
                                 "max_tokens": attempt["max_tokens"],
                             }
+                            if attempt_index:
+                                images_config["warnings"] = [{
+                                    "code": "reduced-resolution",
+                                    "message": "Memory was too low. This page was read at a lower resolution; please check it.",
+                                }]
                             break
                         except Exception as err:
-                            last_error = err
                             if attempt_index >= len(attempts) - 1 or not is_accelerator_oom(err):
                                 raise
-                            cleanup_torch_accelerator_cache()
-                    else:
-                        raise last_error or RuntimeError("Unlimited-OCR-2 Transformers inference failed")
             if isinstance(result, tuple) and len(result) > 1 and isinstance(result[1], int):
                 images_config["output_tokens"] = result[1]
                 images_config["finish_reason"] = "length" if result[1] >= MAX_TOKENS else "stop"
@@ -905,10 +959,24 @@ def run_transformers_inference_sync(
                 for key in ("time", "prefill_time", "finish_reason"):
                     if key in result:
                         images_config[key] = result[key]
+                if page_limit_reached(result.get("token_ids")):
+                    images_config["finish_reason"] = "length"
             raw_layout_text = extract_layout_text_from_transformers_stdout(capture.text())
             return extract_text_from_transformers_result(result, output_dir) or raw_layout_text, images_config
     finally:
         cleanup_torch_accelerator_cache()
+
+
+def page_limit_reached(token_ids: Any) -> bool:
+    """The model is made to end a page at this limit, which then looks like a normal end."""
+    if MAX_PAGE_TOKENS <= 0 or not isinstance(token_ids, list):
+        return False
+    length = 0
+    for token in token_ids:
+        length = 0 if token == PAGE_TOKEN_ID else length + 1
+        if length >= MAX_PAGE_TOKENS:
+            return True
+    return False
 
 
 async def finish_gpu_worker(task: asyncio.Task, *, suppress_errors: bool = False) -> bool:
@@ -967,7 +1035,8 @@ async def stream_transformers_adapter_events(
                 f"with max {MAX_TOKENS} tokens."
             ),
         }
-        output_queue: queue.Queue[str] = queue.Queue()
+        output_queue: queue.Queue[str | None] = queue.Queue()
+        image_pages = PageRasters(image_pages)
         cancelled = threading.Event()
         stdout_writer = QueueTextWriter(output_queue, cancelled)
         result_holder: dict[str, Any] = {}
@@ -996,11 +1065,22 @@ async def stream_transformers_adapter_events(
             stdout_parts: list[str] = []
             inference_started_at = time.monotonic()
             last_status_emit_at = inference_started_at
+            next_render_at = 0.0
+            pending = False
             while thread.is_alive() or not output_queue.empty():
-                try:
+                while not output_queue.empty():
                     chunk = output_queue.get_nowait()
-                except queue.Empty:
-                    now = time.monotonic()
+                    if chunk is None:
+                        stdout_parts.clear()
+                        last_markdown, last_emit_size = "", 0
+                    elif chunk:
+                        stdout_parts.append(chunk)
+                        pending = True
+                if not thread.is_alive() and last_markdown:
+                    # The final result follows at once. Older previews would only delay it.
+                    break
+                now = time.monotonic()
+                if not pending or now < next_render_at:
                     if (
                         STREAM_HEARTBEAT_SECONDS > 0
                         and not last_markdown
@@ -1017,8 +1097,7 @@ async def stream_transformers_adapter_events(
                         last_status_emit_at = now
                     await asyncio.sleep(0.08)
                     continue
-                if chunk:
-                    stdout_parts.append(chunk)
+                pending = False
                 raw_text = extract_layout_text_from_transformers_stdout("".join(stdout_parts))
                 if not raw_text:
                     continue
@@ -1028,6 +1107,9 @@ async def stream_transformers_adapter_events(
                     image_pages,
                     page_texts,
                 )
+                # Spend at most a fifth of the time on previews.
+                finished_at = time.monotonic()
+                next_render_at = finished_at + max(STREAM_RENDER_MAX_INTERVAL_SECONDS, 4 * (finished_at - now))
                 if should_emit_stream_progress(markdown, last_markdown, last_emit_size):
                     fresh_images = unsent_images(images, sent_images)
                     last_markdown = markdown
@@ -1048,13 +1130,7 @@ async def stream_transformers_adapter_events(
 
             thread.join(timeout=1)
             if result_holder.get("error"):
-                err = result_holder["error"]
-                logger.error(
-                    "Unlimited-OCR-2 Transformers inference failed",
-                    exc_info=(type(err), err, err.__traceback__),
-                )
-                yield {"type": "error", "detail": transformers_error_detail(err)}
-                return
+                raise result_holder.pop("error")
 
             result_text, images_config = result_holder.get("result", ("", {"backend": "transformers"}))
             raw_stdout = extract_layout_text_from_transformers_stdout(stdout_writer.text())
@@ -1141,7 +1217,7 @@ def build_sglang_payload(image_pages: list[bytes], file_type: int) -> dict:
         payload["custom_params"] = {
             "ngram_size": NO_REPEAT_NGRAM_SIZE,
             "window_size": ngram_window,
-            "page_token_id": 128827,
+            "page_token_id": PAGE_TOKEN_ID,
             "eos_token_id": 1,
             "max_page_tokens": MAX_PAGE_TOKENS,
         }
@@ -1217,21 +1293,43 @@ def adjust_sglang_payload_for_degeneration(payload: dict, reason: str) -> dict |
     return adjusted_payload
 
 
-def record_sglang_stream_metadata(line: str, metadata: dict) -> None:
+def read_sglang_event(line: str, metadata: dict) -> str:
+    """Return the new text of one stream line and remember how the answer ended."""
     if not line.startswith("data:"):
-        return
+        return ""
     try:
         event = json.loads(line[len("data:"):].strip())
-    except (json.JSONDecodeError, ValueError):
-        return
+    except ValueError:
+        return ""
     if not isinstance(event, dict):
-        return
+        return ""
+    # The status was already 200 when inference failed.
+    if error := event.get("error"):
+        message = error.get("message") if isinstance(error, dict) else error
+        raise HTTPException(502, f"Unlimited-OCR-2 inference failed: {str(message)[:500]}")
     usage = event.get("usage")
     if isinstance(usage, dict) and isinstance(usage.get("completion_tokens"), int):
         metadata["output_tokens"] = usage["completion_tokens"]
+    text = ""
     for choice in event.get("choices") or []:
-        if isinstance(choice, dict) and choice.get("finish_reason"):
+        if not isinstance(choice, dict):
+            continue
+        if choice.get("finish_reason"):
             metadata["finish_reason"] = choice["finish_reason"]
+        delta = choice.get("delta")
+        content = delta.get("content") if isinstance(delta, dict) else None
+        text += content if isinstance(content, str) else ""
+    return text
+
+
+def check_sglang_complete(metadata: dict, page_count: int) -> None:
+    """Only a deliberate end is a complete document. A broken stream looks the same otherwise."""
+    if (page_count == 1 and 0 < MAX_PAGE_TOKENS <= metadata.get("output_tokens", 0)):
+        metadata["finish_reason"] = "length"
+    check_generation_complete(metadata)
+    if metadata.get("finish_reason") != "stop":
+        reason = metadata.get("finish_reason") or "the connection was closed"
+        raise HTTPException(502, f"Unlimited-OCR-2 stopped before the document was complete ({reason}). Please retry.")
 
 
 def check_generation_complete(metadata: dict) -> None:
@@ -1249,23 +1347,15 @@ def should_inspect_stream_guard(size: int, previous_size: int, previous_at: floa
     )
 
 
-async def collect_streaming_response(response: httpx.Response, metadata: dict | None = None) -> str:
+async def collect_streaming_response(
+    response: httpx.Response, metadata: dict | None = None, page_count: int = 1,
+) -> str:
     metadata = {} if metadata is None else metadata
     chunks: list[str] = []
     size = guard_size = 0
     guard_at = time.monotonic()
     async for line in response.aiter_lines():
-        record_sglang_stream_metadata(line, metadata)
-        if not line or not line.startswith("data:"):
-            continue
-        data = line[len("data:") :].strip()
-        if data == "[DONE]":
-            break
-        try:
-            event = json.loads(data)
-            delta = event["choices"][0].get("delta", {}).get("content", "")
-        except (json.JSONDecodeError, KeyError, IndexError, AttributeError):
-            continue
+        delta = read_sglang_event(line, metadata)
         if delta:
             chunks.append(delta)
             size += len(delta)
@@ -1274,30 +1364,13 @@ async def collect_streaming_response(response: httpx.Response, metadata: dict | 
                 guard_size, guard_at = size, time.monotonic()
                 if reason:
                     raise DegenerateGenerationError(reason)
-    if size > guard_size:
-        _raw_text, reason = await asyncio.to_thread(inspect_sglang_chunks, chunks)
-        if reason:
-            raise DegenerateGenerationError(reason)
-    check_generation_complete(metadata)
+    check_sglang_complete(metadata, page_count)
     return "".join(chunks)
 
 
 def inspect_sglang_chunks(chunks: list[str]) -> tuple[str, str | None]:
     raw_text = "".join(chunks)
     return raw_text, detect_degenerate_repetition(raw_text)
-
-
-def parse_stream_delta(line: str) -> str:
-    if not line or not line.startswith("data:"):
-        return ""
-    data = line[len("data:") :].strip()
-    if data == "[DONE]":
-        return ""
-    try:
-        event = json.loads(data)
-        return event["choices"][0].get("delta", {}).get("content", "")
-    except (json.JSONDecodeError, KeyError, IndexError, AttributeError):
-        return ""
 
 
 async def generate_markdown(image_pages: list[bytes], file_type: int, backend: str | None = None) -> tuple[str, dict]:
@@ -1327,7 +1400,8 @@ async def generate_markdown(image_pages: list[bytes], file_type: int, backend: s
                         continue
                     raise HTTPException(status_code=response.status_code, detail=f"Unlimited-OCR-2 upstream error: {body}")
                 try:
-                    text = await collect_streaming_response(response, payload.setdefault("images_config", {}))
+                    text = await collect_streaming_response(
+                        response, payload.setdefault("images_config", {}), len(image_pages))
                 except DegenerateGenerationError as err:
                     adjusted_payload = adjust_sglang_payload_for_degeneration(payload, str(err))
                     if adjusted_payload and attempt < 2:
@@ -1384,7 +1458,11 @@ _UNLIMITED_BBOX_ARTIFACT_RE = re.compile(
 _UNLIMITED_NUMBERED_LINE_RE = re.compile(r"^\s*\d{1,3}\s*:\s*")
 
 
-def detect_unlimited_structural_artifacts(text: str) -> str | None:
+def has_layout_marker(text: str) -> bool:
+    return "<|det|>" in text or "<BLOCK>" in text
+
+
+def detect_unlimited_structural_artifacts(text: str, *, structured: bool | None = None) -> str | None:
     """Detect leaked layout/decoder scaffolding in an unstructured stream.
 
     Unlimited-OCR-2 emits layout blocks. During a bad
@@ -1399,7 +1477,7 @@ def detect_unlimited_structural_artifacts(text: str) -> str | None:
     # Once a real det block exists, numbered lines may be legitimate paper
     # content (algorithm pseudocode).  Only apply the fallback-trace detector
     # to the unstructured stream prefix where layout metadata has leaked.
-    if "<|det|>" in normalized or "<BLOCK>" in normalized:
+    if has_layout_marker(normalized) if structured is None else structured:
         return None
     bbox_count = len(_UNLIMITED_BBOX_ARTIFACT_RE.findall(normalized))
     numbered_lines = sum(
@@ -1570,34 +1648,60 @@ def has_repeat_position_run(positions: list[int], max_gap: int, min_count: int) 
     return False
 
 
-def detect_degenerate_repetition(text: str) -> str | None:
+_LAYOUT_TOKEN_RE = re.compile(r"<\|det\|>[^<]*<\|/det\|>|<level\d+>|<page>", re.IGNORECASE)
+_TABLE_RE = re.compile(r"<table\b.*?(?:</table>|\Z)", re.DOTALL)
+
+
+def repeated_tail(text: str) -> str | None:
+    """Find a passage that repeats without any change up to the end of the text.
+
+    This works for every script. Identical neighbours are common in tables, so
+    a table counts only when nothing else is left in the inspected text.
+    """
+    text = re.sub(r"\s+", " ", text)
+    for period in range(4, min(400, len(text) // 2) + 1):
+        position = len(text) - 1
+        while position >= period and text[position] == text[position - period]:
+            position -= 1
+        repeated = len(text) - 1 - position
+        if repeated < max(200, period * (max(2, DEGENERATION_REPEAT_THRESHOLD) - 1)):
+            continue
+        unit = text[-period:]
+        letters = sum(character.isalpha() for character in re.sub(r"<[^>]*>?|[^<]*>", "", unit + unit))
+        if letters < 4 or (re.search(r"</?t[dhr]\b", unit + unit) and position >= period):
+            continue
+        return unit.strip()[:160] or unit
+    return None
+
+
+def detect_degenerate_repetition(text: str, *, structured: bool | None = None) -> str | None:
+    """Recognise a decoder loop in the newest part of the output."""
     if not ENABLE_DEGENERATION_GUARD:
         return None
 
-    tail = normalize_newlines(str(text))[-max(512, DEGENERATION_WINDOW_CHARS) :].lower()
+    text = str(text)
+    if structured is None:
+        structured = has_layout_marker(text)
+    source = normalize_newlines(text)[-max(512, DEGENERATION_WINDOW_CHARS) :]
+    structural_artifact = detect_unlimited_structural_artifacts(source, structured=structured)
+    if structural_artifact:
+        return structural_artifact
+    # Labels and positions of layout blocks are not part of the document.
+    tail = _LAYOUT_TOKEN_RE.sub("\n", normalize_layout_syntax(source)).lower()
     # A valid formula may contain an occasional ``\\left``/``\\right``;
     # dozens of adjacent commands are a decoder loop.  Check this before the
     # det/layout exceptions so malformed structured output cannot bypass the
     # guard (the UI otherwise shows a wall of repeated LaTeX commands).
-    latex_run = _UNLIMITED_LATEX_COMMAND_RUN_RE.search(tail)
-    if latex_run:
+    if _UNLIMITED_LATEX_COMMAND_RUN_RE.search(tail):
         return "repeated LaTeX command"
-    # SGLang can occasionally enter a line-level loop that changes only a
-    # replacement glyph or trailing coordinate. Word n-grams are too sparse
-    # for that shape, so fail closed when the same long line is emitted again
-    # and again in the recent tail.
-    recent_lines = [re.sub(r"\s+", " ", line).strip() for line in tail.splitlines()]
-    recent_lines = [line for line in recent_lines if len(line) >= 24]
-    if recent_lines:
-        line_counts: dict[str, int] = {}
-        for line in recent_lines[-32:]:
-            line_counts[line] = line_counts.get(line, 0) + 1
-            if line_counts[line] >= 4:
-                return line[:160]
-    structural_artifact = detect_unlimited_structural_artifacts(tail)
-    if structural_artifact:
-        return structural_artifact
-    words = WORD_RE.findall(tail)
+    if repeated := repeated_tail(tail):
+        return repeated
+    # Cells of a table are often equal. The start of a long table is cut off.
+    if "</table>" in tail and "<table" not in tail[: tail.index("</table>")]:
+        tail = tail[tail.index("</table>") :]
+    elif "<table" not in tail and re.search(r"</?t[dhr]\b", tail):
+        return None
+    words = WORD_RE.findall(_TABLE_RE.sub(" ", tail))
     if len(words) < 48:
         return None
 
@@ -1695,15 +1799,10 @@ def scaled_crop_box(bbox: list[float], image: Image.Image) -> tuple[int, int, in
     if x2 <= x1 or y2 <= y1:
         return None
 
-    if width > 1400 and max(x1, y1, x2, y2) <= 1150:
-        scale_x = width / UNLIMITED_OCR_COORDINATE_SIZE
-        scale_y = height / UNLIMITED_OCR_COORDINATE_SIZE
-        x1, x2 = x1 * scale_x, x2 * scale_x
-        y1, y2 = y1 * scale_y, y2 * scale_y
-    elif x2 > width or y2 > height:
-        scale = min(width / max(x2, 1), height / max(y2, 1))
-        x1, x2 = x1 * scale, x2 * scale
-        y1, y2 = y1 * scale, y2 * scale
+    # The model always reports positions on a 1000 x 1000 grid, whatever the
+    # raster size. Small pages must not be mistaken for pixel coordinates.
+    x1, x2 = (x * width / UNLIMITED_OCR_COORDINATE_SIZE for x in (x1, x2))
+    y1, y2 = (y * height / UNLIMITED_OCR_COORDINATE_SIZE for y in (y1, y2))
 
     pad_x = max(6, int((x2 - x1) * 0.02))
     pad_y = max(6, int((y2 - y1) * 0.02))
@@ -1716,22 +1815,39 @@ def scaled_crop_box(bbox: list[float], image: Image.Image) -> tuple[int, int, in
     return left, top, right, bottom
 
 
+class PageRasters(list):
+    """Pages of a streamed answer. Every preview shows the same crops again."""
+
+    def __init__(self, pages):
+        super().__init__(pages)
+        self.crops: dict[tuple, str | None] = {}
+
+
+def _crop_page(page: bytes, bbox: list[float]) -> str | None:
+    with Image.open(io.BytesIO(page)) as image:
+        box = scaled_crop_box(bbox, image)
+        if not box:
+            return None
+        output = io.BytesIO()
+        with image.crop(box) as crop, crop.convert("RGB") as rgb:
+            rgb.save(output, format="PNG")
+        return base64.b64encode(output.getvalue()).decode("ascii")
+
+
 def crop_block_image(block: dict, image_pages: list[bytes], image_number: int) -> tuple[str, str] | None:
     bbox = block.get("bbox")
     page_index = int(block.get("page_index") or 0)
     if not bbox or not image_pages or page_index < 0 or page_index >= len(image_pages):
         return None
     try:
-        image = Image.open(io.BytesIO(image_pages[page_index])).convert("RGB")
-        box = scaled_crop_box(bbox, image)
-        if not box:
+        crops = image_pages.crops if isinstance(image_pages, PageRasters) else {}
+        key = (page_index, *bbox)
+        if key not in crops:
+            crops[key] = _crop_page(image_pages[page_index], bbox)
+        data = crops[key]
+        if data is None:
             return None
-        cropped = image.crop(box)
-        output = io.BytesIO()
-        cropped.save(output, format="PNG")
-        path = f"ocr_images/unlimited_p{page_index + 1}_{block.get('label', 'image')}_{image_number}.png"
-        data = base64.b64encode(output.getvalue()).decode("utf-8")
-        return path, data
+        return f"ocr_images/unlimited_p{page_index + 1}_{block.get('label', 'image')}_{image_number}.png", data
     except Exception as err:
         logger.warning("Failed to crop Unlimited-OCR-2 image block: %s", err)
         return None
@@ -1851,6 +1967,7 @@ def build_layout_parsing_results(
             "markdown": {"text": "", "images": {}},
             "metadata": metadata,
             "parsing_res_list": [],
+            **({"warnings": images_config["warnings"]} if images_config.get("warnings") else {}),
         })
 
     if layout is None:
@@ -1942,6 +2059,7 @@ async def stream_sglang_payload_events(
     timeout = REQUEST_TIMEOUT if REQUEST_TIMEOUT > 0 else None
     images_config = payload.get("images_config") or {}
     context_adjusted = "max_tokens_adjusted_from" in images_config
+    image_pages = PageRasters(image_pages)
 
     # Retrying recursively from inside client.stream() keeps the previous
     # response (and its generation) alive while the next request starts.  Keep
@@ -1954,6 +2072,7 @@ async def stream_sglang_payload_events(
         last_markdown = ""
         last_emit_size = 0
         last_render_size = 0
+        next_render_at = 0.0
         last_render_at = time.monotonic()
         sent_images: dict[str, str] = {}
         retry_payload: dict | None = None
@@ -1984,8 +2103,7 @@ async def stream_sglang_payload_events(
                         }
                 else:
                     async for line in response.aiter_lines():
-                        record_sglang_stream_metadata(line, payload.setdefault("images_config", {}))
-                        delta = parse_stream_delta(line)
+                        delta = read_sglang_event(line, payload.setdefault("images_config", {}))
                         if not delta:
                             continue
                         raw_chunks.append(delta)
@@ -2011,7 +2129,7 @@ async def stream_sglang_payload_events(
                                 }
                             break
                         now = time.monotonic()
-                        if not should_render_stream_snapshot(
+                        if now < next_render_at or not should_render_stream_snapshot(
                             raw_text,
                             last_render_size,
                             last_render_at,
@@ -2026,6 +2144,7 @@ async def stream_sglang_payload_events(
                         )
                         last_render_size = len(raw_text)
                         last_render_at = time.monotonic()
+                        next_render_at = last_render_at + 4 * (last_render_at - now)
                         if should_emit_stream_progress(markdown, last_markdown, last_emit_size):
                             fresh_images = unsent_images(images, sent_images)
                             last_markdown = markdown
@@ -2054,14 +2173,7 @@ async def stream_sglang_payload_events(
             yield terminal_error
             return
         if response_completed:
-            if raw_size > guard_size:
-                _raw_text, repetition = await asyncio.to_thread(inspect_sglang_chunks, raw_chunks)
-                if repetition:
-                    adjusted_payload = adjust_sglang_payload_for_degeneration(payload, repetition)
-                    if adjusted_payload and attempt < 2:
-                        payload = adjusted_payload
-                        continue
-                    raise DegenerateGenerationError(repetition)
+            check_sglang_complete(payload.setdefault("images_config", {}), len(image_pages))
             raw_text = await asyncio.to_thread("".join, raw_chunks)
             result = await asyncio.to_thread(
                 build_adapter_response,
@@ -2087,33 +2199,59 @@ async def stream_adapter_events(
     backend: str | None = None,
     page_texts: list[str] | None = None,
 ):
-    resolved_backend = normalize_backend(backend, DEFAULT_BACKEND)
-    if resolved_backend == "transformers":
-        async for event in stream_transformers_adapter_events(image_pages, file_type, page_texts):
-            yield event
-        return
-
-    payload = await asyncio.to_thread(build_sglang_payload, image_pages, file_type)
     try:
-        async for event in stream_sglang_payload_events(
-            payload,
-            image_pages,
-            file_type,
-            page_texts,
-        ):
-            yield event
-    except DegenerateGenerationError as err:
-        yield {
-            "type": "error",
-            "detail": (
-                "Unlimited-OCR-2 generation became repetitive "
-                f"near '{err}'. Try a smaller PDF batch size, such as 5 pages, "
-                "or use the Transformers backend for this document."
-            ),
-        }
+        if normalize_backend(backend, DEFAULT_BACKEND) == "transformers":
+            events = stream_transformers_adapter_events(image_pages, file_type, page_texts)
+        else:
+            payload = await asyncio.to_thread(build_sglang_payload, image_pages, file_type)
+            events = stream_sglang_payload_events(payload, image_pages, file_type, page_texts)
+        async with contextlib.aclosing(events):
+            async for event in events:
+                yield event
     except Exception as err:
-        logger.exception("Unlimited-OCR-2 streaming failed")
-        yield {"type": "error", "detail": str(err)}
+        # The status is already 200, so the reason has to be an event.
+        yield {"type": "error", "detail": recognition_error(err).detail}
+
+
+def recognition_error(error: Exception) -> HTTPException:
+    """Turn any failure into an answer that says what the user can do."""
+    if isinstance(error, HTTPException):
+        return error
+    if isinstance(error, DegenerateGenerationError):
+        return HTTPException(502, (
+            f"Unlimited-OCR-2 generation became repetitive near '{error}'. "
+            "Try a smaller PDF batch size, such as 5 pages, or another model for this document."
+        ))
+    logger.error("Unlimited-OCR-2 recognition failed", exc_info=error)
+    if isinstance(error, httpx.TimeoutException):
+        return HTTPException(504, "Unlimited-OCR-2 inference timed out")
+    if isinstance(error, httpx.RequestError):
+        return HTTPException(502, "Could not connect to the Unlimited-OCR-2 inference service")
+    return HTTPException(500, transformers_error_detail(error))
+
+
+async def recognize_document(request: Request, file_bytes: bytes, file_type: int, backend: str) -> dict:
+    image_pages, page_texts = await asyncio.to_thread(
+        prepare_image_pages_and_texts,
+        file_bytes,
+        file_type,
+        SGLANG_PDF_DPI if backend == "sglang" else None,
+    )
+    if not image_pages:
+        raise HTTPException(status_code=400, detail="No images were produced for OCR.")
+    try:
+        markdown, images_config = await until_disconnected(request, generate_markdown(image_pages, file_type, backend))
+        return await asyncio.to_thread(
+            build_adapter_response,
+            markdown,
+            len(image_pages),
+            file_type,
+            images_config,
+            image_pages,
+            page_texts,
+        )
+    except Exception as err:
+        raise recognition_error(err) from err
 
 
 async def ndjson_event_stream(events):
@@ -2195,27 +2333,7 @@ async def unload_transformers_backend():
 
 @app.post("/ocr")
 async def ocr(request: Request):
-    file_bytes, file_type, backend = await read_input(request)
-    image_pages, page_texts = await asyncio.to_thread(
-        prepare_image_pages_and_texts,
-        file_bytes,
-        file_type,
-        SGLANG_PDF_DPI if backend == "sglang" else None,
-    )
-
-    if not image_pages:
-        raise HTTPException(status_code=400, detail="No images were produced for OCR.")
-
-    markdown, images_config = await generate_markdown(image_pages, file_type, backend)
-    return await asyncio.to_thread(
-        build_adapter_response,
-        markdown,
-        len(image_pages),
-        file_type,
-        images_config,
-        image_pages,
-        page_texts,
-    )
+    return await recognize_document(request, *await read_input(request))
 
 
 @app.post("/ocr/stream")
@@ -2239,27 +2357,12 @@ async def ocr_stream(request: Request):
 
 @app.post("/ocr/multipart")
 async def ocr_multipart(
+    request: Request,
     file: UploadFile = File(...),
     fileType: int | None = Form(None),
     backend: str | None = Form(None),
 ):
     file_bytes = await file.read()
-    resolved_type = infer_file_type(file_bytes, fileType)
+    resolved_type = resolve_file_type(file_bytes, input_file_type(fileType))
     resolved_backend = normalize_backend(backend, DEFAULT_BACKEND)
-    image_pages, page_texts = await asyncio.to_thread(
-        prepare_image_pages_and_texts,
-        file_bytes,
-        resolved_type,
-        SGLANG_PDF_DPI if resolved_backend == "sglang" else None,
-    )
-
-    markdown, images_config = await generate_markdown(image_pages, resolved_type, resolved_backend)
-    return await asyncio.to_thread(
-        build_adapter_response,
-        markdown,
-        len(image_pages),
-        resolved_type,
-        images_config,
-        image_pages,
-        page_texts,
-    )
+    return await recognize_document(request, file_bytes, resolved_type, resolved_backend)

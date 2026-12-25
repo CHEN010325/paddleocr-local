@@ -1,3 +1,13 @@
+# Modified copy of document_crosspage.py from https://huggingface.co/ATH-MaaS/OvisOCR3
+# at revision 4833d5d2afa6e769ee933f024504d67ace80a24c, licensed under Apache-2.0
+# (ovisocr3_assets/LICENSE). Changes made by PaddleOCR Local:
+# - Text files are read and written as UTF-8 on every system.
+# - Structured parsing keeps literal code fences.
+# - Tables are found by a linear-time scanner with the results of the original regex.
+# - A page pair that fails is reported, and the other pairs are still processed.
+#   A cancelled request stops the document.
+# - Model-supplied HTML is rendered under a Content-Security-Policy that only runs
+#   the local MathJax bundle, and unescaped markup nodes are removed.
 """Single-file OvisOCR3 document parsing and cross-page table reconstruction.
 
 Reading guide: public entry point -> document pipeline -> text/table helpers ->
@@ -158,6 +168,11 @@ class DocumentState:
     steps: list[dict] = field(default_factory=list)
     merged_tables: list[dict] = field(default_factory=list)
     parse_warnings: list[dict] = field(default_factory=list)
+    pair_errors: list[dict] = field(default_factory=list)
+
+
+class DocumentCancelled(Exception):
+    """Raised by a backend when the result is no longer wanted."""
 
 
 # Public entry point and document pipeline.
@@ -227,8 +242,8 @@ def _run_document(
 ):
     """Parse pages, reconstruct adjacent pairs backwards, then persist results.
 
-    Recovery is confined to Stage 1 output parsing. A failed window stops further
-    reconstruction while preserving earlier pages, merges and failure details.
+    Recovery is confined to Stage 1 output parsing. A failed window leaves its two
+    pages as they were and is reported; the other windows are independent of it.
     No benchmark labels are used. The output directory must not already exist.
     """
     images = _document_images(image_paths)
@@ -269,11 +284,26 @@ def _run_document(
             context = {"stage": 2, "pages": [left, right]}
             folder = output / "stage2" / f"pair_{left:04d}_{right:04d}"
             folder.mkdir(parents=True)
-            pair = _prepare_pair(
-                state.pages[left - 1 : right], images, folder, renderer
-            )
-            tables = _predict_pair(pair, folder, backend, table_prompt)
-            _apply_merge(state, pair, tables)
+            try:
+                pair = _prepare_pair(
+                    state.pages[left - 1 : right], images, folder, renderer
+                )
+                tables = _predict_pair(pair, folder, backend, table_prompt)
+                _apply_merge(state, pair, tables)
+            except DocumentCancelled:
+                raise
+            except Exception as exc:
+                failure = {
+                    "type": type(exc).__name__,
+                    "message": str(getattr(exc, "detail", None) or exc),
+                    **context,
+                }
+                state.pair_errors.append(failure)
+                save(
+                    folder / "failure.json",
+                    {**failure, "traceback": traceback.format_exc()},
+                )
+                continue
             state.steps.append(
                 {
                     "pages": list(pair.page_numbers),
@@ -530,6 +560,7 @@ def _finalize_document(state, images, output, error):
         "steps": state.steps,
         "merged_tables": state.merged_tables,
         "stage1_parse_warnings": state.parse_warnings,
+        "pair_errors": state.pair_errors,
         "image_export_errors": crop_errors,
     }
     save(output / "result.json", result)
@@ -1210,10 +1241,13 @@ def prepare_source(source, parser, dollar_math="auto", html_document=False):
 
 
 def sanitize(soup):
-    from bs4 import Comment
+    from bs4.element import PreformattedString
 
     removed = 0
-    for node in list(soup.find_all(string=lambda t: isinstance(t, Comment))):
+    # Comments, CDATA sections, declarations and processing instructions are
+    # written back without escaping. A browser ends them earlier than the
+    # parser does, so their text could become active markup.
+    for node in list(soup.find_all(string=lambda t: isinstance(t, PreformattedString))):
         node.extract()
     for tag in list(soup.find_all(True)):
         if tag.name is None:
@@ -1361,6 +1395,8 @@ class Renderer:
         self.page.set_default_timeout(self.limits.timeout_ms)
         # No external assets, CSS or network dependencies in model-supplied HTML.
         self.page.route("**/*", lambda route: route.abort())
+        # Only the local MathJax bundle carries this value and may run.
+        self.nonce = uuid.uuid4().hex
         self.md = MarkdownIt("commonmark", {"html": True}).enable(
             ["table", "strikethrough"]
         )
@@ -1567,7 +1603,11 @@ class Renderer:
         with Image.open(paths[owner - 1]) as original:
             width = max(original.width, columns * 120 + 56)
         document = (
-            '<!doctype html><html><head><meta charset="utf-8"><style>'
+            '<!doctype html><html><head><meta charset="utf-8">'
+            + '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; '
+            + "img-src data:; style-src 'unsafe-inline'; script-src 'nonce-"
+            + self.nonce
+            + "'\"><style>"
             + _CSS
             + '</style></head><body><div id="capture" style="width:'
             + str(width)
@@ -1593,7 +1633,15 @@ class Renderer:
             page.evaluate(
                 "window.MathJax={startup:{typeset:false},svg:{fontCache:'none'},tex:{maxBuffer:100000,packages:['base','ams','newcommand']}}"
             )
-            page.add_script_tag(path=str(self.mathjax))
+            page.evaluate(
+                """([code, nonce]) => {
+                    const script = document.createElement('script');
+                    script.nonce = nonce;
+                    script.textContent = code;
+                    document.head.append(script);
+                }""",
+                [self.mathjax.read_text(encoding="utf-8"), self.nonce],
+            )
             page.wait_for_function(
                 "window.MathJax && MathJax.startup && MathJax.startup.promise"
             )

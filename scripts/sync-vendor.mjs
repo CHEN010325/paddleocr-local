@@ -19,6 +19,7 @@ const mappings = [
     ['node_modules/dompurify/LICENSE', 'dompurify/LICENSE'],
     ['node_modules/@highlightjs/cdn-assets/highlight.min.js', 'highlight/highlight.min.js'],
     ['node_modules/@highlightjs/cdn-assets/styles/github.min.css', 'highlight/github.min.css'],
+    ['node_modules/@highlightjs/cdn-assets/styles/github-dark.min.css', 'highlight/github-dark.min.css'],
     ['node_modules/@highlightjs/cdn-assets/LICENSE', 'highlight/LICENSE'],
     ['node_modules/jszip/dist/jszip.min.js', 'jszip/jszip.min.js'],
     ['node_modules/jszip/LICENSE.markdown', 'jszip/LICENSE.markdown'],
@@ -30,7 +31,24 @@ const mappings = [
 
 const directoryMappings = [
     ['node_modules/katex/dist/fonts', 'katex/fonts'],
+    // Decoders, character maps and fonts that PDF.js loads on demand.
+    ['node_modules/pdfjs-dist/wasm', 'pdfjs/wasm'],
+    ['node_modules/pdfjs-dist/cmaps', 'pdfjs/cmaps'],
+    ['node_modules/pdfjs-dist/standard_fonts', 'pdfjs/standard_fonts'],
+    ['node_modules/pdfjs-dist/iccs', 'pdfjs/iccs'],
 ];
+// Runs the scripts inside a PDF, which the preview never does.
+const isUnused = (name) => name.startsWith('quickjs-eval.');
+
+// An outdated node_modules folder would silently replace a library with an older one.
+const { dependencies = {} } = JSON.parse(await readFile(path.join(projectRoot, 'package.json'), 'utf8'));
+for (const [name, wanted] of Object.entries(dependencies)) {
+    const manifest = path.join(projectRoot, 'node_modules', name, 'package.json');
+    const installed = await readFile(manifest, 'utf8').then((text) => JSON.parse(text).version, () => null);
+    if (installed !== wanted) {
+        throw new Error(`node_modules has ${name} ${installed || '(missing)'}, but package.json wants ${wanted}. Run "npm ci" first.`);
+    }
+}
 
 async function digest(filePath) {
     return createHash('sha256').update(await readFile(filePath)).digest('hex');
@@ -42,7 +60,7 @@ async function directoryFiles(directory, prefix = '') {
     for (const entry of entries) {
         const relative = path.join(prefix, entry.name);
         if (entry.isDirectory()) files.push(...await directoryFiles(path.join(directory, entry.name), relative));
-        else if (entry.isFile()) files.push(relative);
+        else if (entry.isFile() && !isUnused(entry.name)) files.push(relative);
     }
     return files.sort();
 }
@@ -79,7 +97,7 @@ for (const [sourceName, targetName] of directoryMappings) {
     } else {
         await rm(target, { recursive: true, force: true });
         await mkdir(path.dirname(target), { recursive: true });
-        await cp(source, target, { recursive: true });
+        await cp(source, target, { recursive: true, filter: (file) => !isUnused(path.basename(file)) });
     }
 }
 

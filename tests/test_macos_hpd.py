@@ -239,3 +239,25 @@ def test_hpd_local_path_uses_explicit_device_and_empty_revision_guard(native, mo
     with TestClient(runtime.app) as client:
         assert client.get("/health").json()["backend"] == "transformers-cuda"
     hub.snapshot_download.assert_not_called()
+
+
+def test_a_truncated_branch_is_noticed_and_the_model_is_left_as_it_was(native):
+    runtime = native[0]
+    answers = iter([([1, 2, 3], "cut off"), ([1, 9], "ended"), ([1, 2, 9], "ended at the limit")])
+    model = SimpleNamespace(_decode_from=lambda cache, embeds, eos, limit: next(answers))
+    original = model._decode_from
+    with pytest.raises(RuntimeError), runtime.truncation_watch(model) as truncated:
+        for _ in range(3):
+            model._decode_from(None, None, {9}, 3)
+        assert truncated == [3]
+        raise RuntimeError("generation failed")
+    assert model._decode_from is original
+
+
+@pytest.mark.parametrize("payload", [
+    {}, {"messages": []}, {"messages": ["text"]}, {"messages": [{"content": "text"}]},
+    {"messages": [{"content": [{"type": "text", "text": "no image"}]}]}, {"messages": [{"content": [{"type": "image_url"}]}]},
+])
+def test_requests_without_an_image_are_explained(native, payload):
+    with TestClient(native[0].app) as client:
+        assert client.post("/v1/chat/completions", json=payload).status_code == 400

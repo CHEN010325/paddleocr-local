@@ -34,6 +34,9 @@
 | 16GB | SGLang | 32768 / 28672 | 5 |
 | 24GB 及以上 | SGLang | 65536 / 57344 | 10 |
 
+两种后端的识别质量相同，速度差别很大。RTX 5070 Ti 实测 4 页论文：SGLang 约 30 秒，
+Transformers 约 5 分钟。16GB 及以上的显卡请使用 SGLang。
+
 这些是保守的自动配置策略，当前实机验证范围为 RTX 5070 Ti 16GB，其他档位已有策略测试，
 尚未完成对应实机验收。12GB 档不开放 SGLang 自动部署；资源不足会中止并说明原因。
 CPU、AMD、Intel 或旧 NVIDIA 设备可使用原来的 PP-OCRv6 CPU 入口，或连接外部 OCR 服务。
@@ -60,7 +63,7 @@ SGLang 模式仅 SGLang 服务加载权重，适配器不重复加载 Transforme
 
 macOS 通过 `./macos-one-click.command --model unlimited-ocr` 使用独立的 Transformers `5.27.1`、Hub `2.8.0`、tokenizers `0.23.3` 环境。固定版本的模型代码仍使用旧的 FX、配置及 RoPE 接口。专用加载器在载入期间临时适配这些接口，保留模型初始化的分页位置编码等缓冲区。升级模型或 Transformers 后，需要对照原版本验证生成内容和停止原因。
 
-Windows CPU 和 TITAN V 已实测这条加载路径。Apple Silicon 的 MPS 和新 CUDA 13 容器仍需真机验收。Docker 的两套运行时使用各自的依赖版本。兼容范围与未解决的依赖告警见[项目审查报告](project-review-2026-12-23.md)。
+Windows CPU 和 TITAN V 已实测这条加载路径。CUDA 13 容器已在 RTX 5070 Ti 上验收，Apple Silicon 的 MPS 仍需真机验收。Docker 的两套运行时使用各自的依赖版本。兼容范围与未解决的依赖告警见[项目审查报告](project-review-2026-12-23.md)。
 
 单页默认动态切片，多页默认 base。单页和多页均使用官方第二代默认指令
 `Multi page parsing.`，每页提示词包含 `<PAGE><image>`；输出的 `<PAGE>`
@@ -80,14 +83,15 @@ graph 元数据刷新与输入均设为 `1`，不能照搬官方 64 并发的图
 默认输出预算 28672；`UNLIMITED_OCR_CONTEXT_LENGTH` 默认 32768，保留输入空间。
 WebUI 为首次使用或旧版强制单页配置默认选择每批 5 页；显式选择的页数保留，可在设置中调整。
 同一批次的页面一次交给模型，具有跨页上下文；不同批次之间不共享模型上下文。
-每个 API 请求最多 50 页，渲染像素预算 60000000，栅格页最长边默认 2048，
+适配器每次最多接受 50 页。通过 `/api/parse` 提交的长文档由服务端按每批 5 页（12GB、24GB 档为 2 或 10 页）自动分段并合并。渲染像素预算 60000000，栅格页最长边默认 2048，
 可用 `UNLIMITED_OCR_PDF_MAX_DIMENSION` 调整。SGLang PDF 请求仍使用 base 模式、最长边 1120。
 输出达到 token 上限或显式页标记数量不匹配时返回错误，不把不完整文档标成成功。
 模型的无限长能力不代表 WebUI 取消这些资源保护。
 
 Transformers 加载采用共享任务；请求取消不会启动第二份权重拷贝。
 取模型引用、推理及卸载遵循同一锁顺序，流式请求关闭后等待工作线程退出再允许卸载。
-Windows 宿主机绑定目录上的权重加载与首次内核编译可能耗时数分钟，应与热启动识别计时分开。
+可用内存达到 14 GiB 时一次读入整个权重文件，否则使用内存映射。后者在 Windows 宿主机绑定目录上需要约 5 分钟。
+Transformers 后端先识别一张测试图，为显卡编译注意力内核，完成后才报告就绪。镜像因此需要 C 编译器和 Python 头文件。
 
 官方当前代码依赖 CUDA；原生 macOS MPS 不能据此视为已验证支持。Mac 用户可连接
 NVIDIA 主机部署的统一 `/api/parse`，参见下述外部引擎配置。

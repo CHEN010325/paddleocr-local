@@ -1,0 +1,26 @@
+# One pull request a month for each group. Security fixes do not wait for it.
+# Python packages are left out: the images install from requirements-*.lock, which
+# scripts/update-locks.sh writes, and the model environments need a real GPU or
+# Mac to be accepted. .github/workflows/audit.yml reports their vulnerabilities.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: monthly }
+    groups:
+      actions: { patterns: ["*"] }
+  - package-ecosystem: npm
+    directory: /
+    schedule: { interval: monthly }
+    groups:
+      npm: { patterns: ["*"] }
+  - package-ecosystem: docker
+    directory: /
+    schedule: { interval: monthly }
+    groups:
+      docker: { patterns: ["*"] }
+    ignore:
+      # These have to fit the PyTorch, vLLM and SGLang versions that they carry.
+      - dependency-name: nvidia/cuda
+      - dependency-name: pytorch/pytorch
+      - dependency-name: "paddlepaddle/*"

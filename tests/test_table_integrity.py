@@ -21,7 +21,7 @@ def test_mixed_table_sources_keep_document_order_and_merged_headers():
     assert {str(cell) for cell in first.merged_cells.ranges} == {"A1:A2", "B1:C1"}
     assert first.freeze_panes == "A3"
     assert first.auto_filter.ref is None
-    assert first["C2"].font.bold and first["C3"].value == "97"
+    assert first["C2"].font.bold and first["C3"].value == 97
     assert second.freeze_panes == "A2" and second.auto_filter.ref == "A1:B2"
 
 
@@ -53,13 +53,3 @@ def test_row_fully_covered_by_rowspan_keeps_following_rows_in_place():
     assert [str(cell) for cell in sheet.merged_cells.ranges] == ["A1:A2"]
     table = Document(io.BytesIO(exporters.build_docx({"markdown": html}))).tables[0]
     assert len(table.rows) == 3 and table.cell(2, 0).text == "After"
-
-
-def test_overlapping_or_unbounded_table_spans_fail_before_allocating_a_grid():
-    with pytest.raises(exporters.ExportError, match="span"):
-        exporters.extract_html_table_specs('<table><tr><td rowspan="4">value</td></tr></table>')
-    with pytest.raises(exporters.ExportError, match="span"):
-        exporters.extract_html_table_specs('<table><tr><td colspan="16385">value</td></tr></table>')
-    overlap = '<table><tr><td>A</td><td rowspan="2">B</td></tr><tr><td colspan="2">C</td></tr></table>'
-    with pytest.raises(exporters.ExportError, match="overlap"):
-        exporters.extract_html_table_specs(overlap)

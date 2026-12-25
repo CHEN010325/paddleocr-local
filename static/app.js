@@ -21,6 +21,7 @@ const STREAM_RENDER_MIN_INTERVAL_MS = 140;
 const STREAM_STATUS_MARKDOWN_RE = /^\s*\*\*Unlimited-OCR-2 status\*\*/i;
 const PDF_BATCH_SIZE_STORAGE_KEY = 'pandocr.pdfBatchSize';
 const PDF_BATCH_EXPLICIT_STORAGE_KEY = 'pandocr.pdfBatchSizeExplicit';
+const PDF_BATCH_RESTORED_STORAGE_KEY = 'pandocr.pdfBatchSizeRestored';
 const MODEL_STORAGE_KEY = 'pandocr.selectedModelId';
 const API_TOKEN_STORAGE_KEY = 'pandocr.apiToken';
 const LANGUAGE_STORAGE_KEY = 'pandocr.language';
@@ -30,6 +31,13 @@ const DEFAULT_PDF_ZOOM = 1;
 const PDF_DEFAULT_PAGE_WIDTH = 595;
 const PDF_FIT_WIDTH_GUTTER = 12;
 const MAX_DEFAULT_PDF_ZOOM = 1.3;
+const SAVE_RETRY_DELAYS_MS = [500, 2000];
+const MAX_SAVE_INTERVAL_MS = 60 * 1000;
+const MAX_CANVAS_PIXELS = 16 * 1024 * 1024;
+const LOW_CONFIDENCE = 0.8;
+const MAX_CONSECUTIVE_FAILURES = 3;
+// These answers concern the service or the account, not one page.
+const SERVICE_ERROR_STATUSES = new Set([401, 403, 404, 409, 429, 503, 507]);
 const DEFAULT_MAX_UPLOAD_BYTES = 512 * 1024 * 1024;
 const I18N_CONFIG = window.PANDOCR_I18N || {
     defaultLanguage: 'zh-CN',
@@ -55,11 +63,18 @@ let isProcessing = false;
 let processingTaskId = null;
 let processingDone = null;
 let currentPdf = null;
+let sourcePdfLoadingTask = null;
 const pdfSourceTextIndexes = new WeakMap();
+const pdfSourceTextJobs = new WeakMap();
+let pdfPageFlow = null;
+let sourceLinkToken = 0;
 let currentPage = 1;
 let currentZoom = DEFAULT_PDF_ZOOM;
 let pdfDefaultPageWidth = PDF_DEFAULT_PAGE_WIDTH;
 let sourceRenderToken = 0;
+let sourceObjectUrl = '';
+// Task id -> { text, original } for every open or unsaved Markdown editor.
+const markdownDrafts = new Map();
 let renderedResultTaskId = null;
 let renderedMarkdownKey = '';
 let renderedOfficialLayoutContext = '';
@@ -67,8 +82,8 @@ let renderedPPOCRVisualContext = '';
 let renderedJsonKey = '';
 let cachedJsonLines = [];
 let cachedJsonMaxLineLength = 0;
-let cachedMarkdownTableSource = null;
-let cachedMarkdownTables = [];
+let cachedTableSource = null;
+let cachedTableCount = 0;
 let jsonRenderToken = 0;
 let ppocrScrollSyncFrame = 0;
 const ppocrSourceHotspots = new WeakMap();
@@ -79,15 +94,45 @@ let splitScrollSyncLocked = false;
 let modelRuntime = null;
 let modelRuntimePollTimer = null;
 let modelRuntimeLoadInFlight = false;
+let modelRuntimeFailures = 0;
 let modelSwitchInFlight = false;
 let unlimitedOcrBackendSwitchInFlight = false;
 let selectedUnlimitedOcrBackend = 'transformers';
 let activeOcrAbortController = null;
+let tokenPromptDeclined = false;
+let taskListState = 'loading';
+// Tasks whose text contains what was searched for, with the place in the text.
+let taskTextMatches = { keyword: '', excerpts: new Map() };
+let taskSearchTimer = null;
+let filesBeingRead = 0;
+let queueInterrupted = false;
+// Task id -> version last seen on the server, and saves that are still running.
+const taskRevisions = new Map();
+const taskSaves = new Map();
+// Recognised documents that exist only in this window because saving failed.
+const unsavedTasks = new Set();
 let maxUploadBytes = DEFAULT_MAX_UPLOAD_BYTES;
 let appMetadata = { version: DEFAULT_APP_VERSION, commit: '' };
 let currentLanguage = normalizeLanguage(localStorage.getItem(LANGUAGE_STORAGE_KEY) || I18N_CONFIG.defaultLanguage);
 const sourcePdfCache = new Map();
 const sourceBytesCache = new Map();
+// Where each document was left, on both sides.
+const resultScrollByTask = new Map();
+const sourcePageByTask = new Map();
+const taskRows = new Map();
+// The text of rendered blocks as recognized, before formulas are drawn.
+const renderedBlockTexts = new WeakMap();
+const boundLinkedElements = new WeakSet();
+let resultImageRevision = 0;
+let renderedLinkContext = '';
+let renderedOfficialSourceContext = '';
+let streamingTaskId = null;
+let lastStreamPosition = null;
+let followPaused = false;
+let followedScrollTop = 0;
+const ppocrLayoutQueue = [];
+let ppocrLayoutTimer = null;
+let ppocrCorrectionQueue = Promise.resolve();
 const linkedLayoutBlockByElement = new WeakMap();
 let linkedLayoutEntries = [];
 const i18nTextSources = new WeakMap();
@@ -113,6 +158,8 @@ const els = {
     languageToggle: document.getElementById('language-toggle'),
     statusDot: document.getElementById('model-status-dot'),
     statusText: document.getElementById('model-status-text'),
+    notice: document.getElementById('notice'),
+    taskProblem: document.getElementById('task-problem'),
     gpuPreflightPanel: document.getElementById('gpu-preflight-panel'),
     modelSelect: document.getElementById('model-select'),
     unlimitedBackendWrap: document.getElementById('unlimited-backend-wrap'),
@@ -150,6 +197,9 @@ const els = {
     docOrientationSwitch: document.getElementById('doc-orientation-switch'),
     sealRecognitionSwitch: document.getElementById('seal-recognition-switch'),
     formulaNumberSwitch: document.getElementById('formula-number-switch'),
+    followBtn: document.getElementById('follow-btn'),
+    announcer: document.getElementById('announcer'),
+    parsingOptionsHint: document.getElementById('parsing-options-hint'),
     ignoreHeaderSwitch: document.getElementById('ignore-header-switch'),
     ignoreFooterSwitch: document.getElementById('ignore-footer-switch'),
     ignoreNumberSwitch: document.getElementById('ignore-number-switch'),
@@ -165,12 +215,13 @@ async function initializeApp() {
     initPdfBatchSizeSetting();
     setupEventListeners();
     renderModelSelect();
-    await checkBackendConnection();
+    // Checking a model that is not running takes seconds. The history does not need it.
+    const connecting = checkBackendConnection();
     await loadTasks();
-    renderTaskList();
-    if (tasks.length > 0) {
+    if (!activeTaskId && !filesBeingRead && tasks.length > 0) {
         await selectTask(tasks[0].id);
     }
+    await connecting;
     applyLanguage(document.body);
 }
 
@@ -188,8 +239,10 @@ function setupEventListeners() {
     });
 
     els.fileInput.addEventListener('change', async (event) => {
-        await handleFiles(event.target.files);
+        const files = Array.from(event.target.files);
+        // Cleared first, so the same file can be chosen again while this one is parsed.
         els.fileInput.value = '';
+        await handleFiles(files);
     });
 
     ['dragenter', 'dragover'].forEach((name) => {
@@ -215,24 +268,48 @@ function setupEventListeners() {
         els.sidebarToggle.setAttribute('aria-expanded', String(!collapsed));
     });
 
-    els.taskSearch.addEventListener('input', renderTaskList);
+    document.addEventListener('paste', async (event) => {
+        if (event.target.closest?.('input, textarea, [contenteditable="true"]')) return;
+        const files = pastedFiles(event.clipboardData);
+        if (files.length === 0) return;
+        event.preventDefault();
+        await handleFiles(files);
+    });
+
+    els.taskSearch.addEventListener('input', () => {
+        renderTaskList();
+        window.clearTimeout(taskSearchTimer);
+        taskSearchTimer = window.setTimeout(searchTaskText, 300);
+    });
     els.clearHistoryBtn.addEventListener('click', clearHistory);
     els.startBtn.addEventListener('click', () => {
         if (activeOcrAbortController) {
             activeOcrAbortController.abort();
+            updateActionState(getActiveTask());
             return;
         }
         processActiveTask();
     });
     els.retryBtn?.addEventListener('click', retryFailedBatches);
     els.editBtn?.addEventListener('click', startMarkdownEdit);
+    window.addEventListener('beforeunload', warnBeforeLeaving);
     els.copyBtn.addEventListener('click', copyActiveResult);
     els.downloadBtn.addEventListener('click', downloadActiveTask);
     els.docxExportBtn?.addEventListener('click', () => downloadTaskServerExport('docx', 'docx', els.docxExportBtn));
     els.xlsxExportBtn?.addEventListener('click', () => downloadTaskServerExport('xlsx', 'xlsx', els.xlsxExportBtn));
+    document.addEventListener('keydown', (event) => {
+        if (event.key !== 'Escape' || !els.exportMenu?.open) return;
+        els.exportMenu.open = false;
+        els.exportMenu.querySelector('summary').focus();
+    });
+    document.addEventListener('click', (event) => {
+        if (!els.exportMenu?.open) return;
+        const chosen = event.target.closest?.('.export-menu-popover button');
+        if (chosen || !els.exportMenu.contains(event.target)) els.exportMenu.open = false;
+    });
     els.searchPdfExportBtn?.addEventListener('click', () => downloadTaskServerExport('searchable-pdf', 'searchable.pdf', els.searchPdfExportBtn));
     els.htmlExportBtn?.addEventListener('click', downloadActiveTaskAsHtml);
-    els.csvExportBtn?.addEventListener('click', downloadActiveTaskTablesAsCsv);
+    els.csvExportBtn?.addEventListener('click', () => downloadTaskServerExport('csv', 'csv', els.csvExportBtn));
     els.prevPageBtn.addEventListener('click', () => changePdfPage(-1));
     els.nextPageBtn.addEventListener('click', () => changePdfPage(1));
     els.zoomInBtn.addEventListener('click', () => changeZoom(0.15));
@@ -240,22 +317,23 @@ function setupEventListeners() {
     els.resetZoomBtn?.addEventListener('click', resetZoom);
     els.sourceViewer.addEventListener('scroll', handleSourceViewerScroll);
     els.markdownView.addEventListener('scroll', handlePPOCRMarkdownScroll);
+    for (const type of ['wheel', 'touchmove', 'pointerdown', 'keydown']) {
+        els.sourceViewer.addEventListener(type, pauseFollowing, { passive: true });
+    }
+    els.followBtn.addEventListener('click', () => {
+        setFollowing(true);
+        followStreamingResult(lastStreamPosition);
+    });
     if (window.ResizeObserver) {
-        new ResizeObserver(resizePPOCRImage).observe(els.sourceViewer);
+        new ResizeObserver(() => {
+            resizePPOCRImage();
+            observePdfPages();
+        }).observe(els.sourceViewer);
     }
     els.jsonView.addEventListener('scroll', renderVisibleJsonLines);
     els.modelSelect?.addEventListener('change', handleModelSelectionChange);
     els.unlimitedBackendSelect?.addEventListener('change', handleUnlimitedOcrBackendChange);
     els.languageToggle?.addEventListener('click', toggleLanguage);
-    [els.ignoreHeaderSwitch, els.ignoreFooterSwitch, els.ignoreNumberSwitch,
-        els.ignoreFootnoteSwitch, els.ignoreAsideSwitch].forEach((control) => {
-        control?.addEventListener('change', () => {
-            const task = getActiveTask();
-            if (!task) return;
-            resetResultRenderCache(task.id);
-            renderResultPane(task, { preserveScroll: true });
-        });
-    });
     els.pdfBatchSizeInput?.addEventListener('input', handlePdfBatchSizeInput);
     ['change', 'blur'].forEach((eventName) => {
         els.pdfBatchSizeInput?.addEventListener(eventName, syncPdfBatchSizeSetting);
@@ -455,7 +533,8 @@ function interpolateI18n(text, params = {}) {
 }
 
 function translateDynamicText(text) {
-    if (currentLanguage === normalizeLanguage(I18N_CONFIG.defaultLanguage)) return text;
+    // Templates match their own pattern, which would look them up forever.
+    if (/\{\w+\}/.test(text)) return '';
     const dynamicPatterns = [
         [/^(.+) 状态检查中$/, (name) => `${name} ${t('状态检查中')}`],
         [/^(.+) 就绪$/, (name) => `${name} ${t('就绪')}`],
@@ -479,7 +558,7 @@ function translateDynamicText(text) {
         [/^清空本地任务失败：(.+)$/, (detail) => t('清空本地任务失败：{detail}', { detail })],
         [/^删除本地任务失败：(.+)$/, (detail) => t('删除本地任务失败：{detail}', { detail })],
         [/^保存源文件失败：(.+)$/, (detail) => t('保存源文件失败：{detail}', { detail })],
-        [/^Office 转 PDF 失败：(.+)$/, (detail) => t('Office 转 PDF 失败：{detail}', { detail })],
+        [/^转换为 PDF 失败：(.+)$/, (detail) => t('转换为 PDF 失败：{detail}', { detail })],
         [/^读取 PDF 分页失败：(.+)$/, (detail) => t('读取 PDF 分页失败：{detail}', { detail })],
         [/^读取源文件失败：(.+)$/, (detail) => t('读取源文件失败：{detail}', { detail })]
     ];
@@ -505,18 +584,16 @@ function isLocalApiUrl(url) {
 function authHeaders(headers = {}, url = '') {
     const merged = new Headers(headers);
     if (isLocalApiUrl(url)) {
-        const token = window.sessionStorage?.getItem(API_TOKEN_STORAGE_KEY);
+        const token = storedApiToken();
         if (token) merged.set('Authorization', `Bearer ${token}`);
     }
     return merged;
 }
 
 async function apiFetch(url, options = {}) {
-    const requestOptions = {
-        ...options,
-        headers: authHeaders(options.headers, url)
-    };
-    let response = await fetch(url, requestOptions);
+    const usedToken = storedApiToken();
+    const send = () => fetch(url, { ...options, headers: authHeaders(options.headers, url) });
+    const response = await send();
     if (response.status !== 401 || !isLocalApiUrl(url)) return response;
     let detail = '';
     try {
@@ -526,24 +603,81 @@ async function apiFetch(url, options = {}) {
     }
     if (detail && detail !== 'Missing or invalid API token') return response;
 
-    const token = window.prompt(t('请输入 PaddleOCR Local API Token'));
-    if (!token) return response;
-    window.sessionStorage?.setItem(API_TOKEN_STORAGE_KEY, token.trim());
-    response = await fetch(url, {
-        ...options,
-        headers: authHeaders(options.headers, url)
-    });
-    return response;
+    // Another request may have asked for the token while this one was waiting.
+    if (storedApiToken() !== usedToken) return send();
+    if (tokenPromptDeclined) return response;
+    // A copied token may carry invisible characters, which no header can hold.
+    const token = (window.prompt(t('请输入 PaddleOCR Local API Token')) || '').replace(/[^\x21-\x7e]/g, '');
+    if (!token) {
+        tokenPromptDeclined = true;
+        showNotice(t('需要 API Token 才能继续。'), {
+            label: t('输入 Token'),
+            run: () => {
+                tokenPromptDeclined = false;
+                checkBackendConnection();
+            }
+        });
+        return response;
+    }
+    window.sessionStorage?.setItem(API_TOKEN_STORAGE_KEY, token);
+    return send();
+}
+
+function storedApiToken() {
+    return window.sessionStorage?.getItem(API_TOKEN_STORAGE_KEY) || '';
 }
 
 async function responseErrorText(response) {
     const text = await response.text();
     try {
-        const data = JSON.parse(text);
-        return data.detail || text;
+        const { detail } = JSON.parse(text);
+        // FastAPI reports invalid fields as a list.
+        if (Array.isArray(detail)) return detail.map((item) => item?.msg || String(item)).join('; ');
+        return detail || text;
     } catch (error) {
-        return text;
+        return text || `HTTP ${response.status}`;
     }
+}
+
+async function requestError(response) {
+    return Object.assign(new Error(await responseErrorText(response)), { status: response.status });
+}
+
+// Problems stay visible until they are closed, whatever else is redrawn.
+function showNotice(message, action = null) {
+    const text = document.createElement('span');
+    text.textContent = message;
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'notice-close';
+    close.setAttribute('aria-label', t('关闭'));
+    close.textContent = '×';
+    close.addEventListener('click', hideNotice);
+    els.notice.replaceChildren(text);
+    if (action) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'secondary-button';
+        button.textContent = action.label;
+        button.addEventListener('click', () => {
+            hideNotice();
+            action.run();
+        });
+        els.notice.append(button);
+    }
+    els.notice.append(close);
+    els.notice.classList.remove('hidden');
+}
+
+// Tell people who use a screen reader what has changed elsewhere on the page.
+function announce(message) {
+    els.announcer.textContent = '';
+    window.setTimeout(() => { els.announcer.textContent = message; }, 50);
+}
+
+function hideNotice() {
+    els.notice.classList.add('hidden');
+    els.notice.replaceChildren();
 }
 
 async function checkBackendConnection() {
@@ -575,6 +709,10 @@ async function checkBackendConnection() {
         applyModelBatchSizeRecommendation();
         startModelRuntimePolling();
         updateActiveModelDisplay(getActiveTask());
+        if (taskListState === 'error') {
+            await loadTasks();
+            if (!activeTaskId && !filesBeingRead && tasks.length > 0) await selectTask(tasks[0].id);
+        }
     } catch (error) {
         els.statusDot.className = 'dot error';
         els.statusText.textContent = t('模型未连接');
@@ -598,6 +736,7 @@ async function loadModelRuntime({ silent = false } = {}) {
         const response = await apiFetch(`${API_BASE}/model-runtime`, { cache: 'no-store' });
         if (!response.ok) throw new Error(await response.text());
         modelRuntime = await response.json();
+        modelRuntimeFailures = 0;
         syncSelectedModelWithRuntime();
         syncUnlimitedOcrBackendWithRuntime();
         updateActiveModelDisplay(getActiveTask());
@@ -605,6 +744,7 @@ async function loadModelRuntime({ silent = false } = {}) {
         return modelRuntime;
     } catch (error) {
         if (!silent) console.warn('Model runtime status failed', error);
+        modelRuntimeFailures += 1;
         updateActiveModelDisplay(getActiveTask());
         return modelRuntime;
     } finally {
@@ -632,7 +772,8 @@ function normalizeModelList(data) {
             endpoint: model.endpoint || '/api/paddleocr-vl-1.8',
             kind: model.kind || 'document_parsing',
             managed: model.managed !== false,
-            capabilities: model.capabilities || null
+            capabilities: model.capabilities || null,
+            recommendedPdfBatchSize: Number(model.recommendedPdfBatchSize) || null
         };
     });
 }
@@ -929,7 +1070,8 @@ function modelRuntimeDotClass(modelId) {
     }
     if (status?.ready) return 'dot connected';
     if (operation?.state === 'error' && operation.targetModelId === modelId) return 'dot error';
-    if (status?.state === 'missing') return 'dot error';
+    if (['missing', 'error', 'unhealthy', 'generation-mismatch'].includes(status?.state)) return 'dot error';
+    if (status?.state === 'stopped') return 'dot idle';
     return 'dot connecting';
 }
 
@@ -956,6 +1098,8 @@ function modelRuntimeStatusText(model) {
     }
     if (status?.state === 'missing') return t('{modelName} 未部署', { modelName });
     if (status?.state === 'stopped') return t('{modelName} 待启动', { modelName });
+    if (status?.state === 'error' || status?.state === 'unhealthy') return t('{modelName} 运行异常', { modelName });
+    if (status?.state === 'generation-mismatch') return t('{modelName} 需要重新部署', { modelName });
     if (model?.managed === false && status?.state === 'unavailable') {
         return t('{modelName} 暂时无法连接，请稍后重试', { modelName });
     }
@@ -976,17 +1120,33 @@ function modelRuntimeFailureDetail(modelId = selectedModelId) {
     const diagnostics = operation.diagnostics || {};
     const commands = Array.isArray(diagnostics.logCommands) ? diagnostics.logCommands : [];
     const logs = Array.isArray(diagnostics.logs) ? diagnostics.logs : [];
-    const tail = logs.map((entry) => `${entry.container}:\n${entry.tail || ''}`).join('\n\n');
+    // A model can consist of several containers, and any of them may be the one that failed.
+    const tail = logs.map((entry) => `${entry.container}:\n${String(entry.tail || '').slice(-2000)}`).join('\n\n');
     return [operation.message, commands.length ? `${t('查看启动日志')}：${commands.join('；')}` : '', tail]
         .filter(Boolean)
-        .join('\n')
-        .slice(-5000);
+        .join('\n');
+}
+
+// What the controller is doing, or could not do, for the selected model.
+function modelRuntimeNotices() {
+    const operation = modelRuntime?.operation;
+    if (operation?.targetModelId !== selectedModelId) return [];
+    const { action, detail } = operation.progress || {};
+    const progress = detail
+        ? `${action === 'pull' ? t('正在下载模型镜像') : t('正在构建模型镜像')}：${detail}`
+        : '';
+    return [progress, operation.warning || ''].filter(Boolean);
 }
 
 function renderGpuPreflightPanel() {
     const panel = els.gpuPreflightPanel;
     if (!panel) return;
-    panel.classList.remove('hidden', 'warning', 'error');
+    const key = JSON.stringify([currentLanguage, selectedModelId, modelRuntime?.operation, modelRuntime?.gpuPreflight,
+        modelRuntime?.exclusivityViolation, isModelRuntimeReady(selectedModelId), availableModels.length]);
+    // The status is polled. Unchanged text must stay selectable and is not announced again.
+    if (panel.dataset.key === key) return;
+    panel.dataset.key = key;
+    panel.classList.remove('hidden', 'warning', 'error', 'problem');
 
     const failure = modelRuntimeFailureDetail();
     if (failure) {
@@ -995,15 +1155,17 @@ function renderGpuPreflightPanel() {
         return;
     }
 
+    const notices = modelRuntimeNotices();
+    if (notices.length) panel.classList.add('problem');
     const preflight = modelRuntime?.gpuPreflight;
     if (!preflight) {
-        panel.classList.add('hidden');
-        panel.textContent = '';
+        panel.classList.toggle('hidden', !notices.length);
+        panel.textContent = notices.join('  |  ');
         return;
     }
     if (preflight.status !== 'ready') {
         panel.classList.add('warning');
-        panel.textContent = `${t('GPU 显存预检不可用')}：${preflight.reason || t('未检测到 NVIDIA GPU')}`;
+        panel.textContent = [...notices, `${t('GPU 显存预检不可用')}：${preflight.reason || t('未检测到 NVIDIA GPU')}`].join('  |  ');
         return;
     }
 
@@ -1024,9 +1186,10 @@ function renderGpuPreflightPanel() {
     const recommendation = recommendedModel
         ? `${t('推荐模型')}：${modelDisplayName(recommendedModel)}`
         : '';
-    const unsupported = compatibility.supported === false
+    const tooSmall = !compatibility.reason || (gpu.totalMiB || 0) < (compatibility.minimumMiB || 0);
+    const unsupported = compatibility.supported !== false ? '' : tooSmall
         ? t('当前模型至少需要 {memory} MiB 显存，不能在此显卡启动', { memory: compatibility.minimumMiB || 0 })
-        : '';
+        : t('当前模型不能在此显卡启动：{reason}', { reason: compatibility.reason });
     const selectedModelReady = isModelRuntimeReady(selectedModelId);
     const insufficientFree = compatibility.supported !== false
         && compatibility.availableNow === false
@@ -1039,8 +1202,9 @@ function renderGpuPreflightPanel() {
         && compatibility.lowMemoryEnv.length
         ? `${t('低显存参数')}：${compatibility.lowMemoryEnv.join('；')}`
         : '';
+    panel.classList.toggle('problem', Boolean(notices.length || unsupported || insufficientFree));
     if (!compatibility.supported || insufficientFree || compatibility.level === 'low-memory') panel.classList.add('warning');
-    panel.textContent = [memory, hardware, runnable, recommendation, unsupported, insufficientFree, lowMemory].filter(Boolean).join('  |  ');
+    panel.textContent = [...notices, memory, hardware, runnable, recommendation, unsupported, insufficientFree, lowMemory].filter(Boolean).join('  |  ');
     if (recommendedModel && recommendedModel.id !== selectedModelId) {
         const button = document.createElement('button');
         button.type = 'button';
@@ -1055,11 +1219,19 @@ function renderGpuPreflightPanel() {
     }
 }
 
-function sleep(ms) {
-    return new Promise((resolve) => window.setTimeout(resolve, ms));
+function sleep(ms, signal = null) {
+    return new Promise((resolve) => {
+        const finish = () => {
+            window.clearTimeout(timer);
+            signal?.removeEventListener('abort', finish);
+            resolve();
+        };
+        const timer = window.setTimeout(finish, ms);
+        signal?.addEventListener('abort', finish);
+    });
 }
 
-async function switchModelRuntime(modelId, { wait = false } = {}) {
+async function switchModelRuntime(modelId, { wait = false, signal = null } = {}) {
     const model = availableModels.find((item) => item.id === modelId) || getSelectedModel();
     if (isModelRuntimeReady(modelId)) {
         updateActiveModelDisplay(getActiveTask());
@@ -1089,16 +1261,16 @@ async function switchModelRuntime(modelId, { wait = false } = {}) {
         syncSelectedModelWithRuntime();
         updateActiveModelDisplay(getActiveTask());
         updateActionState(getActiveTask());
-        if (wait) return await waitForModelRuntimeReady(modelId);
+        if (wait) return await waitForModelRuntimeReady(modelId, { signal });
         return true;
     } catch (error) {
         console.error(error);
         els.statusDot.className = 'dot error';
         els.statusText.textContent = t('{modelName} 启动失败', { modelName: modelDisplayName(model) });
-        const detail = modelRuntimeFailureDetail(modelId) || error.message || t('模型启动失败');
-        els.statusText.title = detail;
+        els.statusText.title = modelRuntimeFailureDetail(modelId) || error.message;
         renderGpuPreflightPanel();
-        alert(detail);
+        // The panel above the workspace shows the logs of a model that did not start.
+        showNotice(error.message || t('模型启动失败'));
         return false;
     } finally {
         modelSwitchInFlight = false;
@@ -1107,7 +1279,7 @@ async function switchModelRuntime(modelId, { wait = false } = {}) {
     }
 }
 
-async function deployModelRuntime(modelId, { wait = false, backend = null } = {}) {
+async function deployModelRuntime(modelId, { wait = false, backend = null, signal = null } = {}) {
     const model = availableModels.find((item) => item.id === modelId) || getSelectedModel();
     modelSwitchInFlight = true;
     updateActiveModelDisplay(getActiveTask());
@@ -1128,16 +1300,16 @@ async function deployModelRuntime(modelId, { wait = false, backend = null } = {}
         syncSelectedModelWithRuntime();
         updateActiveModelDisplay(getActiveTask());
         updateActionState(getActiveTask());
-        if (wait) return await waitForModelRuntimeReady(modelId, 60 * 60 * 1000);
+        if (wait) return await waitForModelRuntimeReady(modelId, { timeoutMs: 60 * 60 * 1000, signal });
         return true;
     } catch (error) {
         console.error(error);
         els.statusDot.className = 'dot error';
         els.statusText.textContent = t('{modelName} 下载/部署失败', { modelName: modelDisplayName(model) });
-        const detail = modelRuntimeFailureDetail(modelId) || error.message || t('模型启动失败');
-        els.statusText.title = detail;
+        els.statusText.title = modelRuntimeFailureDetail(modelId) || error.message;
         renderGpuPreflightPanel();
-        alert(detail);
+        // The panel above the workspace shows the logs of a model that did not start.
+        showNotice(error.message || t('模型启动失败'));
         return false;
     } finally {
         modelSwitchInFlight = false;
@@ -1167,6 +1339,7 @@ async function switchUnlimitedOcrBackend(backend) {
         console.error(error);
         els.statusDot.className = 'dot error';
         els.statusText.textContent = t('Unlimited-OCR-2 后端切换失败');
+        showNotice(`${t('Unlimited-OCR-2 后端切换失败')}：${error.message}`);
         return false;
     } finally {
         unlimitedOcrBackendSwitchInFlight = false;
@@ -1175,38 +1348,59 @@ async function switchUnlimitedOcrBackend(backend) {
     }
 }
 
-async function waitForModelRuntimeReady(modelId, timeoutMs = 20 * 60 * 1000) {
+async function waitForModelRuntimeReady(modelId, { timeoutMs = 20 * 60 * 1000, signal = null } = {}) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
         await loadModelRuntime({ silent: true });
+        if (signal?.aborted) return false;
         if (isModelRuntimeReady(modelId)) return true;
         const operation = modelRuntime?.operation;
         if (operation?.targetModelId === modelId && operation.state === 'error') {
             throw new Error(operation.message || t('模型启动失败'));
         }
-        await sleep(2500);
+        await sleep(2500, signal);
     }
     throw new Error(t('模型启动超时'));
 }
 
-async function ensureModelRuntimeReadyForTask(task, model) {
+async function ensureModelRuntimeReadyForTask(task, model, signal = null) {
     if (isModelRuntimeReady(model.id)) return true;
     if (isModelRuntimeMissing(model.id)) {
         const deployOptions = requestModelDeploymentOptions(model);
         if (deployOptions) {
-            const deployed = await deployModelRuntime(model.id, { wait: true, ...deployOptions });
+            const deployed = await deployModelRuntime(model.id, { wait: true, signal, ...deployOptions });
             if (deployed && isModelRuntimeReady(model.id)) return true;
+            if (signal?.aborted) showNotice(t('已停止解析。模型会继续在后台启动。'));
         }
         updateActionState(task);
         return false;
     }
-    const switched = await switchModelRuntime(model.id, { wait: true });
+    const switched = await switchModelRuntime(model.id, { wait: true, signal });
     if (switched && isModelRuntimeReady(model.id)) return true;
-    if (!modelRuntimeFailureDetail(model.id)) {
+    if (signal?.aborted) {
+        showNotice(t('已停止解析。模型会继续在后台启动。'));
+    } else if (!modelRuntimeFailureDetail(model.id)) {
         alert(t('{name} 还没有就绪，请稍后再试。', { name: modelDisplayName(model) }));
     }
     updateActionState(task);
     return false;
+}
+
+// Show only the options that the selected model takes into account.
+function updateParsingOptions(model) {
+    const { parsingOptions, layoutOptions } = model.capabilities || {};
+    let hiddenCount = 0;
+    document.querySelectorAll('.settings-grid [data-option]').forEach((label) => {
+        const supported = Array.isArray(parsingOptions)
+            ? parsingOptions.includes(label.dataset.option)
+            : layoutOptions !== false;
+        label.hidden = !supported;
+        if (!supported) hiddenCount += 1;
+    });
+    els.parsingOptionsHint.textContent = [
+        hiddenCount ? t('这里只列出 {name} 会用到的选项。', { name: modelDisplayName(model) }) : '',
+        t('修改后，下次解析时生效。')
+    ].join('');
 }
 
 function updateActiveModelDisplay(task = null) {
@@ -1225,14 +1419,16 @@ function updateActiveModelDisplay(task = null) {
     // runtime model through getTaskActionModel().
     const resultModel = task ? getTaskModel(task) : selectedModel;
     renderUnlimitedOcrBackendSelect();
-    els.statusDot.className = modelRuntimeDotClass(selectedModel.id);
-    els.statusText.textContent = modelRuntimeStatusText(selectedModel);
+    // One failed poll can be a hiccup. After two, the last known state is stale.
+    const disconnected = modelRuntimeFailures >= 2;
+    els.statusDot.className = disconnected ? 'dot error' : modelRuntimeDotClass(selectedModel.id);
+    els.statusText.textContent = disconnected ? t('与服务断开，正在重连') : modelRuntimeStatusText(selectedModel);
     els.statusText.title = modelRuntimeFailureDetail(selectedModel.id);
     els.activeModelName.textContent = modelShortName(resultModel);
     renderGpuPreflightPanel();
     const ovisPanel = document.getElementById('ovis-document-hint');
     if (ovisPanel) ovisPanel.hidden = selectedModel.id !== OVIS_OCR_MODEL_ID || selectedModel.managed === false;
-    els.sidebar?.classList.toggle('ovis-document-mode', selectedModel.id === OVIS_OCR_MODEL_ID && selectedModel.managed !== false);
+    updateParsingOptions(selectedModel);
 }
 
 function applySelectedModelToTask(task, model = getSelectedModel()) {
@@ -1242,9 +1438,16 @@ function applySelectedModelToTask(task, model = getSelectedModel()) {
     return model;
 }
 
-async function saveTask(task, { includeResults = true } = {}) {
+function saveTask(task, { includeResults = true } = {}) {
     syncTaskCompletedPages(task);
-    await saveTaskToServer(task, { includeResults });
+    // One at a time: two saves of this window must not look like two windows.
+    const saving = (taskSaves.get(task.id) || Promise.resolve())
+        .then(() => saveTaskToServer(task, { includeResults }));
+    const settled = saving.catch(() => {}).then(() => {
+        if (taskSaves.get(task.id) === settled) taskSaves.delete(task.id);
+    });
+    taskSaves.set(task.id, settled);
+    return saving;
 }
 
 function completedPagesFromBatches(task) {
@@ -1264,19 +1467,74 @@ function syncTaskCompletedPages(task) {
 }
 
 async function saveTaskToServer(task, { includeResults = true } = {}) {
-    const response = await apiFetch(`${API_BASE}/tasks/${encodeURIComponent(task.id)}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(taskForPersistence(task, { includeResults }))
-    });
-    if (!response.ok) {
-        throw new Error(t('保存本地任务失败：{detail}', { detail: await responseErrorText(response) }));
+    let overwrite = false;
+    for (let attempt = 0; ; attempt += 1) {
+        const payload = taskForPersistence(task, { includeResults });
+        payload.revision = overwrite ? undefined : taskRevisions.get(task.id) || 0;
+        let detail;
+        let temporary = true;
+        try {
+            const response = await apiFetch(`${API_BASE}/tasks/${encodeURIComponent(task.id)}`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            if (response.ok) {
+                const saved = await response.json?.().catch(() => null);
+                taskRevisions.set(task.id, saved?.task?.revision || 0);
+                if (includeResults) unsavedTasks.delete(task.id);
+                return;
+            }
+            if (response.status === 409 && !overwrite) {
+                if (confirm(t('“{name}”已在其他窗口修改。要用这个窗口的内容覆盖吗？取消会保留那边的内容。', {
+                    name: taskDisplayName(task)
+                }))) {
+                    overwrite = true;
+                    continue;
+                }
+                throw Object.assign(new Error(t('没有保存。请刷新页面，查看其他窗口的修改。')), { rejected: true });
+            }
+            if (response.status === 410) {
+                throw Object.assign(new Error(t('这个任务已在其他窗口删除。')), { rejected: true });
+            }
+            detail = await responseErrorText(response);
+            temporary = response.status >= 500 && response.status !== 507;
+        } catch (error) {
+            if (error.rejected) throw error;
+            detail = error.message;
+        }
+        if (!temporary || attempt >= SAVE_RETRY_DELAYS_MS.length) {
+            throw new Error(t('保存本地任务失败：{detail}', { detail }));
+        }
+        await sleep(SAVE_RETRY_DELAYS_MS[attempt]);
     }
 }
 
+function reportUnsavedTask(task, error) {
+    unsavedTasks.add(task.id);
+    showNotice(t('“{name}”的识别结果还没有保存，请不要关闭页面。{detail}', {
+        name: taskDisplayName(task), detail: error.message
+    }), {
+        label: t('重新保存'),
+        run: () => saveTask(task).catch((failure) => reportUnsavedTask(task, failure))
+    });
+}
+
 async function loadTasks() {
-    const localTasks = await loadServerTasks();
-    tasks = dedupeTasks(localTasks.map(reconcileTaskStatus));
+    taskListState = 'loading';
+    renderTaskList();
+    try {
+        const stored = await loadServerTasks();
+        // Files added while the list was loading are already here and newer.
+        const added = stored.filter((task) => !tasks.some((item) => item.id === task.id));
+        added.forEach((task) => taskRevisions.set(task.id, task.revision || 0));
+        tasks = dedupeTasks([...tasks, ...added.map(reconcileTaskStatus)]);
+        taskListState = 'ready';
+    } catch (error) {
+        console.warn('读取本地任务目录失败', error);
+        taskListState = 'error';
+    }
+    renderTaskList();
 }
 
 function reconcileTaskStatus(task) {
@@ -1323,16 +1581,11 @@ function dedupeTasks(taskItems) {
     return Array.from(byId.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 }
 
-async function loadServerTasks() {
-    try {
-        const response = await apiFetch(`${API_BASE}/tasks`);
-        if (!response.ok) throw new Error(await response.text());
-        const data = await response.json();
-        return data.tasks || [];
-    } catch (error) {
-        console.warn('读取本地任务目录失败', error);
-        return [];
-    }
+async function loadServerTasks(keyword = '') {
+    const response = await apiFetch(`${API_BASE}/tasks${keyword ? `?q=${encodeURIComponent(keyword)}` : ''}`);
+    if (!response.ok) throw await requestError(response);
+    const data = await response.json();
+    return data.tasks || [];
 }
 
 async function loadTaskFromServer(taskId) {
@@ -1340,7 +1593,9 @@ async function loadTaskFromServer(taskId) {
     if (!response.ok) {
         throw new Error(t('读取本地任务失败：{detail}', { detail: await responseErrorText(response) }));
     }
-    return reconcileTaskStatus(await response.json());
+    const task = await response.json();
+    taskRevisions.set(taskId, task.revision || 0);
+    return reconcileTaskStatus(task);
 }
 
 function isTaskDetailLoaded(task) {
@@ -1378,6 +1633,7 @@ async function deleteAllTasks() {
     if (!response.ok) {
         throw new Error(t('清空本地任务失败：{detail}', { detail: await responseErrorText(response) }));
     }
+    return (await response.json?.().catch(() => null))?.kept || [];
 }
 
 async function deleteTaskById(taskId) {
@@ -1387,26 +1643,41 @@ async function deleteTaskById(taskId) {
     }
 }
 
+// Every screenshot is called image.png. The time tells them apart in the history.
+function pastedFiles(clipboard) {
+    return Array.from(clipboard?.files || [], (file) => {
+        if (!/^image\.\w+$/i.test(file.name)) return file;
+        const time = new Date().toLocaleString(currentLanguage, { hour12: false }).replace(/[/:]/g, '-');
+        return new File([file], `${t('粘贴的图片')} ${time}${file.name.slice(5)}`, { type: file.type });
+    });
+}
+
 async function handleFiles(files) {
     if (!files || files.length === 0) return [];
 
     const previousActiveTaskId = activeTaskId;
     const fileList = Array.from(files);
+    hideNotice();
     showIncomingFileState(fileList);
-    const results = await settleUploads(fileList, createTaskFromFile);
+    filesBeingRead += 1;
+    let results;
+    try {
+        results = await settleUploads(fileList, createTaskFromFile);
+    } finally {
+        filesBeingRead -= 1;
+    }
     const newTasks = results
         .filter((result) => result.status === 'fulfilled')
         .map((result) => result.value);
-    const failed = results.filter((result) => result.status === 'rejected');
-
-    if (failed.length > 0) {
-        console.warn('Some files could not be added', failed.map((result) => result.reason));
-        const message = failed
-            .map((result) => result.reason?.message || String(result.reason || t('文件读取失败')))
-            .join('\n');
-        els.markdownView.innerHTML = `<div class="empty-result">${escapeHtml(message)}</div>`;
+    const problems = results.flatMap((result, index) => (
+        result.status === 'rejected' ? [`${fileList[index].name}：${uploadErrorText(result.reason)}`] : []
+    ));
+    if (problems.length > 0) {
+        console.warn('Some files could not be added', problems);
+        showNotice(`${t('这些文件没有添加：')}\n${problems.join('\n')}`);
     }
     if (newTasks.length === 0) {
+        if (activeTaskId) return;
         if (previousActiveTaskId && tasks.some((task) => task.id === previousActiveTaskId)) {
             await selectTask(previousActiveTaskId);
         } else {
@@ -1416,20 +1687,42 @@ async function handleFiles(files) {
     }
 
     tasks = [...newTasks, ...tasks];
-    renderTaskList();
-    await selectTask(newTasks[0].id);
-    const saveResults = await settleUploads(newTasks, saveTask);
-    const saveFailures = saveResults.filter((result) => result.status === 'rejected');
-    if (saveFailures.length > 0) {
-        console.warn('Some tasks could not be saved before processing', saveFailures.map((result) => result.reason));
-    }
+    // The preview may take a while, and stands still in a background tab.
+    const preview = activeTaskId ? renderTaskList() : selectTask(newTasks[0].id);
+    // A task that was deleted in the meantime must not be written again.
+    const saveResults = await settleUploads(newTasks, (task) => tasks.includes(task) ? saveTask(task) : null);
+    saveResults.forEach((result, index) => {
+        if (result.status === 'rejected') reportUnsavedTask(newTasks[index], result.reason);
+    });
 
-    for (const task of newTasks) {
+    await processQueue(newTasks);
+    await preview;
+}
+
+// Parse uploaded files one after another. Stopping one, or having no model to
+// parse it with, holds back the rest instead of asking again for every file.
+async function processQueue(queue) {
+    const waiting = () => queue.filter((task) => tasks.includes(task) && task.status === 'pending');
+    while (waiting().length > 0) {
         // Uploads remain enabled during OCR, including a manually started reparse.
         while (processingDone) await processingDone;
-        if (!tasks.includes(task) || task.status !== 'pending') continue;
+        const [task] = waiting();
+        if (!task) return;
+        queue = queue.filter((item) => item !== task);
+        queueInterrupted = false;
         await processTask(task, { confirmCompleted: false });
+        const count = waiting().length;
+        if (queueInterrupted && count > 0) {
+            showNotice(t('还有 {count} 个文件没有解析。', { count }), { label: t('继续解析'), run: () => processQueue(queue) });
+            return;
+        }
     }
+}
+
+function uploadErrorText(error) {
+    if (error?.name === 'PasswordException') return t('文件需要打开密码，请先去除密码。');
+    if (error?.name === 'InvalidPDFException') return t('PDF 文件已损坏。');
+    return error?.message || String(error || t('文件读取失败'));
 }
 
 async function settleUploads(items, operation) {
@@ -1449,7 +1742,7 @@ function showIncomingFileState(fileList) {
 
     activeTaskId = null;
     sourceRenderToken += 1;
-    currentPdf = null;
+    releaseSourcePreview();
     currentPage = 1;
     renderTaskList();
     resetResultRenderCache();
@@ -1483,11 +1776,12 @@ function assertUploadWithinLimit(fileOrBlob, filename = '') {
 async function createTaskFromFile(file) {
     assertUploadWithinLimit(file);
     const ext = getExtension(file.name);
-    const officeExts = ['ppt', 'pptx', 'doc', 'docx'];
-    const imageExts = ['png', 'jpg', 'jpeg', 'bmp', 'webp', 'tiff', 'tif', 'gif'];
+    // Browsers cannot show TIFF, and a scan often has several pages.
+    const convertedExts = ['ppt', 'pptx', 'doc', 'docx', 'tif', 'tiff'];
+    const imageExts = ['png', 'jpg', 'jpeg', 'bmp', 'webp', 'gif'];
 
-    if (officeExts.includes(ext)) {
-        const converted = await convertOfficeToPdf(file);
+    if (convertedExts.includes(ext)) {
+        const converted = await convertToPdf(file);
         return createPdfTask(converted.blob, file.name.replace(/\.[^.]+$/, '.pdf'), {
             originalName: file.name,
             sourceKind: 'office'
@@ -1502,8 +1796,7 @@ async function createTaskFromFile(file) {
         return createImageTask(file);
     }
 
-    alert(t('不支持的文件格式：{name}', { name: file.name }));
-    throw new Error(`Unsupported file type: ${file.name}`);
+    throw new Error(t('不支持的文件格式'));
 }
 
 async function createImageTask(file) {
@@ -1523,7 +1816,6 @@ async function createImageTask(file) {
         pageCount: 1,
         sourceUrl,
         sourceDataUrl: dataUrl,
-        thumbnail: dataUrl,
         batches: [{
             id: createId(),
             label: formatPageLabel(1),
@@ -1540,13 +1832,38 @@ async function createImageTask(file) {
     return task;
 }
 
+// Without these files PDF.js leaves JPEG 2000, JBIG2 and fax scans, and text in
+// fonts that are not embedded, blank and only logs a console warning.
+function openPdfDocument(source) {
+    const assets = '/static/vendor/pdfjs/';
+    return pdfjsLib.getDocument({
+        ...source,
+        cMapUrl: `${assets}cmaps/`,
+        cMapPacked: true,
+        standardFontDataUrl: `${assets}standard_fonts/`,
+        wasmUrl: `${assets}wasm/`,
+        iccUrl: `${assets}iccs/`
+    });
+}
+
+// Dropping the reference is not enough: PDF.js keeps a worker, the whole file
+// and its decoded images for every document until its loading task is destroyed.
+function closePdfDocument(loadingTask) {
+    // Destroying a document that failed or is still loading can reject.
+    Promise.resolve(loadingTask?.destroy?.()).catch(() => {});
+}
+
 async function createPdfTask(fileOrBlob, name, extra = {}) {
     const id = createId();
-    const arrayBuffer = await fileOrBlob.arrayBuffer();
+    const loadingTask = openPdfDocument({ data: await fileOrBlob.arrayBuffer() });
+    let pageCount;
+    try {
+        pageCount = (await loadingTask.promise).numPages;
+    } finally {
+        closePdfDocument(loadingTask);
+    }
+    // Only documents that can be opened are stored.
     const sourceUrl = await uploadTaskSource(id, fileOrBlob, name, 'application/pdf');
-    const pdf = await pdfjsLib.getDocument({ data: arrayBuffer.slice(0), isEvalSupported: false }).promise;
-    const pageCount = pdf.numPages;
-    const thumbnail = await renderPDFPageDataUrl(pdf, 1, 0.35);
     const pdfBatchSize = getPdfBatchSizeForModel(selectedModelId);
     const batches = createPdfBatchDescriptors(pageCount, pdfBatchSize);
 
@@ -1557,14 +1874,13 @@ async function createPdfTask(fileOrBlob, name, extra = {}) {
         sourceKind: extra.sourceKind || 'pdf',
         originalName: extra.originalName || name,
         mimeType: 'application/pdf',
-        size: fileOrBlob.size || arrayBuffer.byteLength,
+        size: fileOrBlob.size,
         createdAt: now,
         updatedAt: now,
         status: 'pending',
         pageCount,
         pdfBatchSize,
         sourceUrl,
-        thumbnail,
         batches,
         markdown: '',
         images: {},
@@ -1592,7 +1908,7 @@ async function uploadTaskSource(taskId, fileOrBlob, filename, mimeType) {
     return data.url;
 }
 
-async function convertOfficeToPdf(file) {
+async function convertToPdf(file) {
     assertUploadWithinLimit(file);
     const formData = new FormData();
     formData.append('file', file);
@@ -1602,7 +1918,7 @@ async function convertOfficeToPdf(file) {
     });
     if (!response.ok) {
         const detail = await responseErrorText(response);
-        throw new Error(t('Office 转 PDF 失败：{detail}', { detail }));
+        throw new Error(t('转换为 PDF 失败：{detail}', { detail }));
     }
     return { blob: await response.blob() };
 }
@@ -1611,57 +1927,110 @@ function taskDisplayName(task) {
     return String(task.name || task.originalName || task.id || '');
 }
 
+async function searchTaskText() {
+    const keyword = els.taskSearch.value.trim().toLowerCase();
+    if (keyword === taskTextMatches.keyword) return;
+    // One letter is found in nearly every document.
+    const wanted = keyword.length > 1 || /[^\x00-\x7f]/.test(keyword);
+    let found = [];
+    try {
+        if (wanted) found = (await loadServerTasks(keyword)).filter((task) => task.excerpt);
+    } catch (error) {
+        console.warn('The text of the tasks could not be searched', error);
+        return;
+    }
+    // The answer to an earlier keyword may arrive late.
+    if (keyword !== els.taskSearch.value.trim().toLowerCase()) return;
+    taskTextMatches = { keyword, excerpts: new Map(found.map((task) => [task.id, task.excerpt])) };
+    renderTaskList();
+}
+
 function renderTaskList() {
     const keyword = els.taskSearch.value.trim().toLowerCase();
+    const excerpts = taskTextMatches.keyword === keyword ? taskTextMatches.excerpts : new Map();
     const focused = document.activeElement;
     const priorRow = focused?.closest('.task-item');
-    els.taskList.innerHTML = '';
     const visibleTasks = tasks.filter((task) => {
         if (activeFilter === 'done' && task.status !== 'completed') return false;
-        return !keyword || taskDisplayName(task).toLowerCase().includes(keyword);
+        return !keyword || excerpts.has(task.id) || taskDisplayName(task).toLowerCase().includes(keyword);
     });
 
     if (visibleTasks.length === 0) {
-        els.taskList.innerHTML = `<div class="task-empty">${escapeHtml(t('暂无任务'))}</div>`;
+        const empty = document.createElement('div');
+        empty.className = 'task-empty';
+        empty.textContent = taskListState === 'loading' ? t('正在加载历史任务...')
+            : taskListState === 'error' ? t('历史任务加载失败') : t('暂无任务');
+        if (taskListState === 'error') {
+            const retry = document.createElement('button');
+            retry.type = 'button';
+            retry.className = 'secondary-button';
+            retry.textContent = t('重试');
+            retry.addEventListener('click', loadTasks);
+            empty.append(retry);
+        }
+        els.taskList.replaceChildren(empty);
         if (priorRow) els.taskSearch.focus();
         return;
     }
 
-    let restoreFocus;
-    for (const task of visibleTasks) {
-        const clone = els.taskTemplate.content.cloneNode(true);
-        const item = clone.querySelector('.task-item');
-        item.dataset.taskId = task.id;
-        item.classList.toggle('active', task.id === activeTaskId);
-        item.classList.add(`status-${taskVisualStatus(task)}`);
-        item.querySelector('.task-icon').innerHTML = taskIcon(task);
-        item.querySelector('.task-name').textContent = taskDisplayName(task);
-        item.querySelector('.task-meta').textContent = `${formatDate(task.updatedAt)} · ${formatPageCount(task.pageCount || 1)}`;
-        item.querySelector('.task-state').textContent = statusText(task);
-        const openButton = item.querySelector('.task-open');
-        if (task.id === activeTaskId) openButton.setAttribute('aria-current', 'true');
-        openButton.addEventListener('click', () => selectTask(task.id));
-        const deleteButton = item.querySelector('.task-delete');
-        deleteButton.setAttribute('title', t('删除任务'));
-        deleteButton.setAttribute('aria-label', t('删除任务') + ' ' + taskDisplayName(task));
-        deleteButton.disabled = historyMutationsLocked();
-        deleteButton.addEventListener('click', () => deleteTask(task.id));
-        if (priorRow?.dataset.taskId === task.id) {
-            restoreFocus = focused.matches('.task-delete') && !deleteButton.disabled ? deleteButton : openButton;
-        }
-        els.taskList.appendChild(item);
+    for (const id of taskRows.keys()) {
+        if (!tasks.some((task) => task.id === id)) taskRows.delete(id);
     }
-    if (priorRow) (restoreFocus || els.taskList.querySelector('.task-open')).focus();
+    const rows = visibleTasks.map((task) => {
+        if (!taskRows.has(task.id)) taskRows.set(task.id, createTaskRow(task.id));
+        return updateTaskRow(taskRows.get(task.id), task, excerpts.get(task.id));
+    });
+    // Rows that stay in place keep their focus and pointer state.
+    rows.forEach((row, index) => {
+        if (els.taskList.children[index] !== row) els.taskList.insertBefore(row, els.taskList.children[index] || null);
+    });
+    while (els.taskList.children.length > rows.length) els.taskList.lastElementChild.remove();
+    if (priorRow && document.activeElement !== focused) {
+        (focused.isConnected ? focused : els.taskList.querySelector('.task-open')).focus();
+    }
+}
+
+function createTaskRow(taskId) {
+    const row = els.taskTemplate.content.cloneNode(true).querySelector('.task-item');
+    row.dataset.taskId = taskId;
+    row.querySelector('.task-open').addEventListener('click', () => selectTask(taskId));
+    row.querySelector('.task-delete').addEventListener('click', () => deleteTask(taskId));
+    return row;
+}
+
+function updateTaskRow(row, task, excerpt = '') {
+    const name = taskDisplayName(task);
+    const state = {
+        className: `task-item status-${taskVisualStatus(task)}${task.id === activeTaskId ? ' active' : ''}`,
+        icon: task.sourceKind === 'image' ? 'image' : 'document',
+        name,
+        meta: excerpt || `${formatDate(task.updatedAt)} · ${formatPageCount(task.pageCount || 1)}`,
+        state: statusText(task),
+        deleteLabel: `${t('删除任务')} ${name}`,
+        locked: task.id === processingTaskId
+    };
+    const signature = JSON.stringify(state);
+    if (row.signature === signature) return row;
+    row.signature = signature;
+    row.className = state.className;
+    row.querySelector('.task-icon').innerHTML = taskIcon(task);
+    row.querySelector('.task-name').textContent = state.name;
+    row.querySelector('.task-meta').textContent = state.meta;
+    row.querySelector('.task-state').textContent = state.state;
+    const openButton = row.querySelector('.task-open');
+    if (task.id === activeTaskId) openButton.setAttribute('aria-current', 'true');
+    else openButton.removeAttribute('aria-current');
+    const deleteButton = row.querySelector('.task-delete');
+    deleteButton.title = t('删除任务');
+    deleteButton.setAttribute('aria-label', state.deleteLabel);
+    deleteButton.disabled = state.locked;
+    return row;
 }
 
 async function deleteTask(taskId) {
     const task = tasks.find((item) => item.id === taskId);
     if (!task) return;
-    if (historyMutationsLocked()) {
-        alert(t('当前正在解析或切换模型，完成后再删除任务。'));
-        return;
-    }
-    if (task.status === 'processing' && !shouldResumeTask(task)) {
+    if (processingTaskId === taskId || (task.status === 'processing' && !shouldResumeTask(task))) {
         alert(t('当前文件正在解析中，完成后再删除。'));
         return;
     }
@@ -1669,6 +2038,8 @@ async function deleteTask(taskId) {
 
     const wasActive = activeTaskId === taskId;
     try {
+        // A save that is still running would otherwise write the task again.
+        await taskSaves.get(taskId);
         await deleteTaskById(taskId);
     } catch (error) {
         console.error(error);
@@ -1676,6 +2047,7 @@ async function deleteTask(taskId) {
         return;
     }
     tasks = tasks.filter((item) => item.id !== taskId);
+    forgetTask(taskId);
 
     if (!wasActive) {
         renderTaskList();
@@ -1690,6 +2062,20 @@ async function deleteTask(taskId) {
     }
 }
 
+function forgetTask(taskId) {
+    markdownDrafts.delete(taskId);
+    taskRevisions.delete(taskId);
+    unsavedTasks.delete(taskId);
+    sourcePageByTask.delete(taskId);
+    resultScrollByTask.delete(taskId);
+    releaseTaskSource(taskId);
+}
+
+function releaseTaskSource(taskId) {
+    sourcePdfCache.delete(taskId);
+    sourceBytesCache.delete(taskId);
+}
+
 async function selectTask(taskId) {
     activeTaskId = taskId;
     renderTaskList();
@@ -1698,6 +2084,7 @@ async function selectTask(taskId) {
         task = await ensureTaskLoaded(taskId);
     } catch (error) {
         console.error(error);
+        if (activeTaskId !== taskId) return;
         els.sourceTitle.textContent = t('任务加载失败');
         els.sourceMeta.textContent = '';
         els.resultTitle.textContent = t('加载失败');
@@ -1721,9 +2108,17 @@ async function selectTask(taskId) {
         updateResultViewLabels(task);
         syncResultMode(task);
         showResultView('markdown');
+        els.markdownView.innerHTML = `<div class="empty-result">${escapeHtml(t('正在加载原文件...'))}</div>`;
     }
     updateActionState(task);
-    await renderSource(task);
+    try {
+        await renderSource(task);
+    } catch (error) {
+        // A preview problem must not stop an upload from being saved and parsed.
+        console.error(error);
+        if (activeTaskId !== taskId) return;
+        els.sourceViewer.innerHTML = `<div class="empty-result">${escapeHtml(t('源文件预览失败：{detail}', { detail: error?.message || String(error) }))}</div>`;
+    }
     if (activeTaskId !== taskId) return;
     if (deferPPOCRVisualResult) {
         invalidatePPOCRVisualRender();
@@ -1736,9 +2131,27 @@ function getActiveTask() {
     return tasks.find((task) => task.id === activeTaskId);
 }
 
+function releaseSourcePreview() {
+    if (sourceObjectUrl) URL.revokeObjectURL(sourceObjectUrl);
+    sourceObjectUrl = '';
+    stopPdfPageFlow();
+    closePdfDocument(sourcePdfLoadingTask);
+    sourcePdfLoadingTask = null;
+    currentPdf = null;
+}
+
+// An <img> cannot send the API token, so protected images are fetched first.
+async function sourceImageUrl(task) {
+    if (task.sourceDataUrl) return task.sourceDataUrl;
+    if (!authHeaders({}, task.sourceUrl).has('Authorization')) return task.sourceUrl;
+    const response = await apiFetch(task.sourceUrl);
+    if (!response.ok) throw new Error(await responseErrorText(response));
+    return URL.createObjectURL(await response.blob());
+}
+
 async function renderSource(task) {
     const renderToken = ++sourceRenderToken;
-    currentPdf = null;
+    releaseSourcePreview();
     els.pdfControls.classList.add('hidden');
     els.sourceViewer.innerHTML = '';
     els.sourceViewer.scrollTop = 0;
@@ -1746,6 +2159,13 @@ async function renderSource(task) {
     els.markdownView.scrollLeft = 0;
 
     if (task.sourceKind === 'image') {
+        const imageUrl = await sourceImageUrl(task);
+        const isObjectUrl = imageUrl.startsWith('blob:');
+        if (renderToken !== sourceRenderToken) {
+            if (isObjectUrl) URL.revokeObjectURL(imageUrl);
+            return;
+        }
+        if (isObjectUrl) sourceObjectUrl = imageUrl;
         const wrap = document.createElement('div');
         wrap.className = 'source-image-wrap';
         wrap.dataset.page = '1';
@@ -1754,7 +2174,7 @@ async function renderSource(task) {
         const img = document.createElement('img');
         img.className = 'source-image';
         img.alt = task.name || t('源文件');
-        img.src = task.sourceDataUrl || task.sourceUrl;
+        img.src = imageUrl;
         imageBox.appendChild(img);
         const highlightLayer = document.createElement('div');
         highlightLayer.className = 'pdf-highlight-layer';
@@ -1765,58 +2185,62 @@ async function renderSource(task) {
         return;
     }
 
-    currentPage = Math.min(Math.max(currentPage, 1), task.pageCount || 1);
+    // The page belongs to the document. Come back to where it was left.
+    currentPage = Math.min(Math.max(sourcePageByTask.get(task.id) || 1, 1), task.pageCount || 1);
     els.pdfControls.classList.remove('hidden');
-    const pdf = task.sourceDataUrl
-        ? await pdfjsLib.getDocument({ data: dataUrlToUint8Array(task.sourceDataUrl), isEvalSupported: false }).promise
-        : await pdfjsLib.getDocument({ url: task.sourceUrl, isEvalSupported: false }).promise;
-    if (renderToken !== sourceRenderToken) return;
-    const firstPage = await pdf.getPage(1);
-    if (renderToken !== sourceRenderToken) return;
-    pdfDefaultPageWidth = firstPage.getViewport({ scale: 1 }).width || PDF_DEFAULT_PAGE_WIDTH;
-    currentZoom = getDefaultPdfZoom();
-    currentPdf = pdf;
+    const loadingTask = openPdfDocument(task.sourceDataUrl
+        ? { data: dataUrlToUint8Array(task.sourceDataUrl) }
+        : { url: task.sourceUrl, httpHeaders: Object.fromEntries(authHeaders({}, task.sourceUrl)) });
+    sourcePdfLoadingTask = loadingTask;
+    try {
+        const pdf = await loadingTask.promise;
+        if (renderToken !== sourceRenderToken) return;
+        const firstPage = await pdf.getPage(1);
+        if (renderToken !== sourceRenderToken) return;
+        pdfDefaultPageWidth = firstPage.getViewport({ scale: 1 }).width || PDF_DEFAULT_PAGE_WIDTH;
+        currentZoom = getDefaultPdfZoom();
+        currentPdf = pdf;
+    } catch (error) {
+        // Switching tasks closes the document, which aborts a load in progress.
+        if (renderToken !== sourceRenderToken) return;
+        releaseSourcePreview();
+        throw error;
+    }
     await renderPdfDocument(renderToken);
 }
 
 async function renderPdfDocument(renderToken = sourceRenderToken, scrollAnchor = null) {
     if (renderToken !== sourceRenderToken) return;
     if (!currentPdf) return;
+    try {
+        await renderPdfPages(renderToken, scrollAnchor);
+    } catch (error) {
+        // The document may be closed, or the pages drawn again, during rendering.
+        if (renderToken === sourceRenderToken) throw error;
+    }
+}
+
+async function renderPdfPages(renderToken, scrollAnchor) {
     const pdf = currentPdf;
     currentPage = Math.min(Math.max(currentPage, 1), pdf.numPages);
     updatePdfControls();
+    // Every page gets its real size before any is drawn, so scrolling, links and
+    // highlights work for the whole document at once.
+    const pages = await Promise.all(Array.from({ length: pdf.numPages }, (_, index) => pdf.getPage(index + 1)));
+    if (renderToken !== sourceRenderToken) return;
+    const previousPages = pdfPageFlow?.pdf === pdf ? pdfPageFlow.pages : [];
+    stopPdfPageFlow();
     const flow = document.createElement('div');
     flow.className = 'pdf-document-flow';
-
-    for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber += 1) {
-        if (renderToken !== sourceRenderToken) return;
-
-        const page = await pdf.getPage(pageNumber);
-        if (renderToken !== sourceRenderToken) return;
+    const pageFlow = { pdf, observer: null, drawing: null, pages: pages.map((page, index) => {
         const viewport = page.getViewport({ scale: currentZoom });
-        if (typeof page.getTextContent === 'function') {
-            let indexes = pdfSourceTextIndexes.get(pdf);
-            if (!indexes) pdfSourceTextIndexes.set(pdf, indexes = new Map());
-            if (!indexes.has(pageNumber)) {
-                try {
-                    const content = await page.getTextContent();
-                    if (renderToken !== sourceRenderToken) return;
-                    indexes.set(pageNumber, buildPdfTextIndex(content, page.getViewport({ scale: 1 })));
-                } catch {
-                    // Scanned or damaged text layers still use the parser's coordinates.
-                    indexes.set(pageNumber, null);
-                }
-            }
-            if (renderToken !== sourceRenderToken) return;
-        }
-        const canvas = document.createElement('canvas');
-        const context = canvas.getContext('2d');
-        canvas.width = viewport.width;
-        canvas.height = viewport.height;
-
+        // While zooming, the previous bitmap is stretched until the new one is ready.
+        const canvas = previousPages[index]?.canvas || document.createElement('canvas');
+        if (!previousPages[index]) canvas.width = canvas.height = 0;
+        sizePdfCanvas(canvas, viewport);
         const wrap = document.createElement('div');
         wrap.className = 'pdf-page-wrap';
-        wrap.dataset.page = String(pageNumber);
+        wrap.dataset.page = String(index + 1);
         const canvasBox = document.createElement('div');
         canvasBox.className = 'pdf-canvas-box';
         canvasBox.appendChild(canvas);
@@ -1825,12 +2249,10 @@ async function renderPdfDocument(renderToken = sourceRenderToken, scrollAnchor =
         canvasBox.appendChild(highlightLayer);
         wrap.appendChild(canvasBox);
         flow.appendChild(wrap);
+        return { page, viewport, canvas, wrap, number: index + 1, visible: false, drawn: false, renderTask: null };
+    }) };
+    pdfPageFlow = pageFlow;
 
-        await page.render({ canvasContext: context, viewport }).promise;
-    }
-
-    // Render off-screen first so zooming a later page never flashes the
-    // live viewer back to page 1 while the replacement canvases are built.
     const previousFlow = els.sourceViewer.querySelector('.pdf-document-flow');
     if (previousFlow) {
         previousFlow.replaceWith(flow);
@@ -1845,6 +2267,125 @@ async function renderPdfDocument(renderToken = sourceRenderToken, scrollAnchor =
         resetSplitHorizontalScroll();
     }
     updateCurrentPageFromScroll();
+
+    if (!window.IntersectionObserver) {
+        pageFlow.pages.forEach((view) => { view.visible = true; });
+        await drawVisiblePdfPages(pageFlow);
+        return;
+    }
+    observePdfPages();
+}
+
+// Draw the pages on screen and one screen above and below, and free the rest.
+function observePdfPages() {
+    const pageFlow = pdfPageFlow;
+    if (!pageFlow || !window.IntersectionObserver) return;
+    // On narrow screens the viewer is as tall as the document and the window scrolls.
+    const root = els.sourceViewer.clientHeight > window.innerHeight ? null : els.sourceViewer;
+    if (pageFlow.observer && pageFlow.observedRoot === root) return;
+    pageFlow.observer?.disconnect();
+    pageFlow.observedRoot = root;
+    pageFlow.observer = new IntersectionObserver((entries) => {
+        entries.forEach((entry) => {
+            const view = pageFlow.pages[Number(entry.target.dataset.page) - 1];
+            view.visible = entry.isIntersecting;
+            if (!view.visible) releasePdfPage(view);
+        });
+        drawVisiblePdfPages(pageFlow);
+    }, { root, rootMargin: '100% 0px' });
+    pageFlow.pages.forEach((view) => pageFlow.observer.observe(view.wrap));
+}
+
+function sizePdfCanvas(canvas, viewport) {
+    canvas.style.width = `${Math.floor(viewport.width)}px`;
+    canvas.style.height = `${Math.floor(viewport.height)}px`;
+}
+
+// Draw as many pixels as the screen shows, within the size browsers can hold.
+function canvasPixelRatio({ width, height }) {
+    return Math.min(window.devicePixelRatio || 1, Math.sqrt(MAX_CANVAS_PIXELS / Math.max(width * height, 1)));
+}
+
+function releasePdfPage(view) {
+    view.renderTask?.cancel?.();
+    view.drawn = false;
+    view.canvas.width = view.canvas.height = 0;
+}
+
+function stopPdfPageFlow() {
+    pdfPageFlow?.observer?.disconnect();
+    pdfPageFlow?.pages.forEach((view) => view.renderTask?.cancel?.());
+    pdfPageFlow = null;
+}
+
+// One page is drawn at a time, the one nearest to the current page first.
+function drawVisiblePdfPages(pageFlow) {
+    pageFlow.drawing ||= (async () => {
+        while (pageFlow === pdfPageFlow) {
+            const view = pageFlow.pages.filter((item) => item.visible && !item.drawn)
+                .sort((a, b) => Math.abs(a.number - currentPage) - Math.abs(b.number - currentPage))[0];
+            if (!view) break;
+            await drawPdfPage(view, pageFlow);
+        }
+    })().finally(() => { pageFlow.drawing = null; });
+    return pageFlow.drawing;
+}
+
+async function drawPdfPage(view, pageFlow) {
+    const canvas = document.createElement('canvas');
+    const { page, viewport } = view;
+    const ratio = canvasPixelRatio(viewport);
+    canvas.width = Math.floor(viewport.width * ratio);
+    canvas.height = Math.floor(viewport.height * ratio);
+    sizePdfCanvas(canvas, viewport);
+    let failure = null;
+    try {
+        view.renderTask = page.render({
+            canvasContext: canvas.getContext('2d'),
+            viewport,
+            transform: ratio === 1 ? null : [ratio, 0, 0, ratio, 0, 0]
+        });
+        await view.renderTask.promise;
+    } catch (error) {
+        failure = error;
+    }
+    view.renderTask = null;
+    page.cleanup?.();
+    // The page was scrolled away, or the document was closed or zoomed.
+    if (pageFlow !== pdfPageFlow || !view.visible) return;
+    view.wrap.querySelector('.pdf-page-error')?.remove();
+    if (failure) {
+        console.error(failure);
+        const message = document.createElement('div');
+        message.className = 'pdf-page-error';
+        message.textContent = t('源文件预览失败：{detail}', { detail: failure.message || String(failure) });
+        view.canvas.after(message);
+    } else {
+        view.canvas.replaceWith(canvas);
+        view.canvas = canvas;
+    }
+    view.drawn = true;
+}
+
+// Text positions are only read for OvisOCR3 links, so they are collected on demand.
+function indexPdfSourceText(pdf) {
+    const pageCount = pdf.numPages;
+    if (!pdfSourceTextJobs.has(pdf)) {
+        pdfSourceTextJobs.set(pdf, (async () => {
+            const indexes = new Map();
+            for (let pageNumber = 1; pageNumber <= pageCount && pdf === currentPdf; pageNumber += 1) {
+                try {
+                    const page = await pdf.getPage(pageNumber);
+                    indexes.set(pageNumber, buildPdfTextIndex(await page.getTextContent(), page.getViewport({ scale: 1 })));
+                } catch {
+                    // Scanned or damaged text layers still use the parser's coordinates.
+                    indexes.set(pageNumber, null);
+                }
+            }
+            if (pdf === currentPdf) pdfSourceTextIndexes.set(pdf, indexes);
+        })());
+    }
+    return pdfSourceTextJobs.get(pdf);
 }
 
 function setActiveResultView(view) {
@@ -1862,8 +2403,7 @@ function resultDataKey(task) {
         task.status,
         task.updatedAt || 0,
         visibleMarkdown.length,
-        task.ocrResults?.length || 0,
-        taskProgressSeconds(task)
+        task.ocrResults?.length || 0
     ].join(':');
 }
 
@@ -1876,6 +2416,7 @@ function resetResultRenderCache(taskId = null) {
     renderedMarkdownKey = '';
     renderedOfficialLayoutContext = '';
     renderedPPOCRVisualContext = '';
+    renderedLinkContext = '';
     renderedJsonKey = '';
     linkedLayoutEntries = [];
     cachedJsonLines = [];
@@ -1910,13 +2451,17 @@ function captureResultScrollState() {
 function restoreResultScrollState(state) {
     if (!state?.element) return;
 
+    let restored = null;
     const restore = () => {
+        // The user has scrolled since. Leave them where they went.
+        if (restored !== null && Math.abs(state.element.scrollTop - restored) > 2) return;
         const maxScrollTop = Math.max(0, state.element.scrollHeight - state.element.clientHeight);
         state.element.scrollTop = state.stickToBottom
             ? maxScrollTop
             : Math.min(state.scrollTop, maxScrollTop);
         const maxScrollLeft = Math.max(0, state.element.scrollWidth - state.element.clientWidth);
         state.element.scrollLeft = Math.min(state.scrollLeft || 0, maxScrollLeft);
+        restored = state.element.scrollTop;
     };
 
     restore();
@@ -1935,6 +2480,7 @@ function showResultView(view) {
 }
 
 function renderResultPane(task, { deferJson = false, preserveScroll = true } = {}) {
+    updateFollowButton();
     if (!task) {
         resetResultRenderCache();
         resetResultScrollPositions();
@@ -1948,14 +2494,20 @@ function renderResultPane(task, { deferJson = false, preserveScroll = true } = {
         return;
     }
 
+    if (activeResultView === 'markdown' && keepMarkdownEditorOpen(task)) return;
+
     const isSameRenderedTask = renderedResultTaskId === task.id;
-    const scrollState = preserveScroll && isSameRenderedTask
+    let scrollState = preserveScroll && isSameRenderedTask
         ? captureResultScrollState()
         : null;
 
     if (!isSameRenderedTask) {
         resetResultRenderCache(task.id);
         resetResultScrollPositions();
+        const scrollTop = resultScrollByTask.get(task.id);
+        if (scrollTop && activeResultView === 'markdown') {
+            scrollState = { element: els.markdownView, scrollTop, scrollLeft: 0, stickToBottom: false };
+        }
     }
 
     els.resultTitle.textContent = resultPaneTitle(task);
@@ -1999,8 +2551,8 @@ function renderResultPane(task, { deferJson = false, preserveScroll = true } = {
         return;
     }
 
-    const markdown = prepareMarkdownForRender(visibleTaskMarkdown(task), task);
-    if (!markdown) {
+    const parts = markdownParts(task);
+    if (!parts.length) {
         renderedOfficialLayoutContext = '';
         clearSourceHighlight();
         clearSourceHotspots();
@@ -2012,14 +2564,88 @@ function renderResultPane(task, { deferJson = false, preserveScroll = true } = {
     }
 
     renderedOfficialLayoutContext = '';
-    const renderMarkdown = embedTaskImagesInMarkdown(task, markdown);
-    const html = renderMarkdownHtml(renderMarkdown);
-    els.markdownView.innerHTML = html;
-    linkMarkdownToSourceBlocks(task);
+    const fresh = renderMarkdownParts(task, parts);
+    // Text that is still arriving has no positions yet.
+    const linkContext = [
+        task.id, sourceRenderToken, currentZoom, currentLanguage, task.ocrResults?.length || 0,
+        ...parts.filter((part) => !part.streaming).map((part) => part.key)
+    ].join(':');
+    if (renderedLinkContext !== linkContext) {
+        linkMarkdownToSourceBlocks(task);
+        renderedLinkContext = linkContext;
+    }
     renderedMarkdownKey = markdownKey;
-    renderMathWhenReady(els.markdownView);
+    if (!isPlainTextTask(task)) fresh.forEach((part) => renderMathWhenReady(part));
     warmJsonResultCache(task);
     restoreResultScrollState(scrollState);
+}
+
+// While a document is being parsed, every batch is a part of its own. Text that
+// arrives for one batch then leaves the others as they are. The finished
+// document is rendered as a whole, because a list may span two batches.
+function markdownParts(task) {
+    const whole = { markdown: visibleTaskMarkdown(task), streaming: streamingTaskId === task.id };
+    let parts = [whole];
+    if (task.status === 'processing' && !task.manualEditedAt) {
+        const batches = (task.batches || []).filter((batch) => batch.markdown);
+        const joined = joinTaskBatchMarkdown(task, batches.map((batch) => batch.markdown));
+        if (joined.trim() === whole.markdown.trim()) {
+            parts = batches.map((batch) => ({
+                markdown: stripStreamStatusMarkdown(batch.markdown),
+                streaming: batch.status === 'processing'
+            }));
+        }
+    }
+    return parts.filter((part) => normalizeOCRMarkdown(part.markdown, task).trim()).map((part) => ({
+        ...part,
+        key: [
+            part.markdown.length, hashString(part.markdown), currentLanguage,
+            part.streaming || parts.length === 1 ? resultImageRevision : ''
+        ].join(':')
+    }));
+}
+
+function renderMarkdownParts(task, parts) {
+    let existing = Array.from(els.markdownView.children);
+    if (!existing.every((element) => element.classList.contains('markdown-part'))) {
+        clearSourceHighlight();
+        clearSourceHotspots();
+        els.markdownView.replaceChildren();
+        renderedLinkContext = '';
+        existing = [];
+    }
+    const fresh = [];
+    parts.forEach(({ markdown, key }, index) => {
+        if (existing[index]?.dataset.partKey === key) return;
+        const element = document.createElement('div');
+        element.className = 'markdown-part';
+        element.dataset.partKey = key;
+        element.innerHTML = renderTaskHtml(task, markdown);
+        if (existing[index]) existing[index].replaceWith(element);
+        else els.markdownView.append(element);
+        for (const block of collectMarkdownBlockElements(element)) renderedBlockTexts.set(block, readBlockText(block));
+        fresh.push(element);
+    });
+    existing.slice(parts.length).forEach((element) => element.remove());
+    return fresh;
+}
+
+const TEXT_BREAKS = new Set(['BR', 'TD', 'TH', 'TR', 'LI', 'P', 'DIV', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
+
+// Like innerText, without making the browser lay out the whole document.
+function readBlockText(node) {
+    let text = '';
+    for (const child of node.childNodes) {
+        if (child.nodeType === Node.TEXT_NODE) text += child.data;
+        else if (child.nodeType === Node.ELEMENT_NODE) {
+            text += readBlockText(child) + (TEXT_BREAKS.has(child.tagName) ? ' ' : '');
+        }
+    }
+    return text;
+}
+
+function blockText(element) {
+    return renderedBlockTexts.get(element) ?? readBlockText(element);
 }
 
 function renderJsonResult(task, { defer = false, scrollState = null } = {}) {
@@ -2097,9 +2723,15 @@ function isUnlimitedOCRTask(task) {
         || Boolean(task?.ocrResults?.some((pageResult) => pageResult?.parser === 'unlimited-ocr'));
 }
 
+// The service calls itself "ovisocr3". The model id kept its earlier name.
+function parserId(value) {
+    const name = String(value || '').toLowerCase();
+    return name === 'ovisocr3' ? OVIS_OCR_MODEL_ID : name;
+}
+
 function isOvisOCR3Task(task) {
-    return task?.modelId === OVIS_OCR_MODEL_ID
-        || Boolean(task?.ocrResults?.some((pageResult) => pageResult?.parser === OVIS_OCR_MODEL_ID));
+    return parserId(task?.modelId) === OVIS_OCR_MODEL_ID
+        || Boolean(task?.ocrResults?.some((pageResult) => parserId(pageResult?.parser) === OVIS_OCR_MODEL_ID));
 }
 
 function isHPDParsingTask(task) {
@@ -2161,12 +2793,53 @@ function renderPPOCRVisualResult(task, markdownKey, scrollState = null) {
     }
 
     const startIndex = canAppend ? existingKeys.length : 0;
+    updatePPOCRNotes(flow, pages);
     pages.slice(startIndex).forEach((page, offset) => {
         const pageIndex = startIndex + offset;
-        flow.appendChild(createPPOCRVisualPage(page, pageIndex, expectedKeys[pageIndex]));
+        const element = createPPOCRVisualPage(page, pageIndex, expectedKeys[pageIndex]);
+        flow.appendChild(element);
+        if (element.pendingLayout) ppocrLayoutQueue.push(element);
     });
+    layoutPendingPPOCRPages();
     renderedMarkdownKey = markdownKey;
     restoreResultScrollState(visualScrollState);
+}
+
+// Fitting thousands of lines takes seconds. Work in short turns, so that the
+// first pages appear at once and the window keeps responding.
+function layoutPendingPPOCRPages() {
+    const deadline = performance.now() + 30;
+    while (ppocrLayoutQueue.length > 0 && performance.now() < deadline) {
+        const element = ppocrLayoutQueue.shift();
+        if (element.isConnected) element.pendingLayout();
+        element.pendingLayout = null;
+    }
+    if (ppocrLayoutQueue.length > 0) {
+        window.clearTimeout(ppocrLayoutTimer);
+        ppocrLayoutTimer = window.setTimeout(layoutPendingPPOCRPages, 0);
+    }
+}
+
+function updatePPOCRNotes(flow, pages) {
+    const notes = [];
+    const uncertain = pages.reduce((count, page) => count + page.lines.filter(isLowConfidenceLine).length, 0);
+    if (uncertain > 0) {
+        notes.push(t('有 {count} 行文字的识别置信度低于 80%，已用黄色标出，请对照原件核对。', { count: uncertain }));
+    }
+    if (pages.some((page) => page.angle === null)) {
+        notes.push(t('页面做过文档矫正，文字位置和原件不同，所以不在原件上标出对应位置。'));
+    }
+    flow.querySelectorAll(':scope > .ocr-visual-note').forEach((note) => note.remove());
+    flow.prepend(...notes.map((text) => {
+        const note = document.createElement('p');
+        note.className = 'ocr-visual-note';
+        note.textContent = text;
+        return note;
+    }));
+}
+
+function isLowConfidenceLine(line) {
+    return !line.corrected && typeof line.score === 'number' && line.score < LOW_CONFIDENCE;
 }
 
 function freezeVisualScrollState(scrollState) {
@@ -2199,6 +2872,8 @@ function ppocrVisualPageKey(page) {
         page.pageNumber || '',
         page.index,
         page.pageImage ? String(page.pageImage).length : 0,
+        page.width || '',
+        String(page.angle),
         page.lines.length,
         hashString(signature)
     ].join(':');
@@ -2223,11 +2898,26 @@ function collectPPOCRVisualPages(task) {
                 index,
                 pageNumber: Number(pageResult?.sourcePage || pageResult?.page_index || index + 1),
                 pageImage,
+                width: Number(pageResult?.width) || 0,
+                height: Number(pageResult?.height) || 0,
+                angle: ppocrPageAngle(pageResult),
                 lines
             };
         })
-        .filter((page) => page.pageImage || page.lines.length > 0)
+        .filter((page) => page.pageImage || page.width || page.lines.length > 0)
         .sort((a, b) => (a.pageNumber - b.pageNumber) || (a.index - b.index));
+}
+
+// The counter-clockwise turn applied before reading, as in ocr_text_layer.py.
+// null means the page was flattened, which has no inverse.
+function ppocrPageAngle(pageResult) {
+    const info = pageResult?.prunedResult?.doc_preprocessor_res || pageResult?.doc_preprocessor_res;
+    if (info?.model_settings?.use_doc_unwarping) return null;
+    return [90, 180, 270].includes(info?.angle) ? info.angle : 0;
+}
+
+function isSidewaysPage(page) {
+    return page?.angle === 90 || page?.angle === 270;
 }
 
 function collectPPOCRLines(pageResult) {
@@ -2259,6 +2949,7 @@ function normalizePPOCRLine(line, index) {
         index,
         text,
         score: line.score,
+        corrected: line.originalText !== undefined,
         box
     };
 }
@@ -2302,7 +2993,8 @@ function createPPOCRVisualPage(page, pageIndex, pageKey = '') {
     const toolbar = createPPOCRFloatingToolbar();
     stage.appendChild(toolbar);
 
-    if (page.pageImage) {
+    // Pictures of older tasks show the page before it was turned.
+    if (page.pageImage && !isSidewaysPage(page) && !page.width) {
         const img = document.createElement('img');
         img.className = 'ocr-page-image';
         img.alt = `OCR page ${page.pageNumber || pageIndex + 1}`;
@@ -2315,25 +3007,33 @@ function createPPOCRVisualPage(page, pageIndex, pageKey = '') {
         }, { once: true });
         img.addEventListener('error', () => {
             stage.classList.remove('loading');
-            createPPOCRTextOnlyLayer(stage, page.lines, toolbar);
+            createPPOCRTextOnlyLayer(stage, page.lines, toolbar, page);
         }, { once: true });
         if (displaySize) {
             applyPPOCRStageDisplaySize(stage, displaySize.width, displaySize.height, img);
         }
         stage.appendChild(img);
         img.src = imageValueToSrc(page.pageImage);
+    } else if (page.width && page.height) {
+        // Lines can only be fitted once the page is part of the document.
+        pageElement.pendingLayout = () => {
+            stage.classList.remove('loading');
+            layoutPPOCRTextLayer(stage, page, page.width, page.height, toolbar);
+        };
     } else {
         stage.classList.remove('loading');
-        createPPOCRTextOnlyLayer(stage, page.lines, toolbar);
+        createPPOCRTextOnlyLayer(stage, page.lines, toolbar, page);
     }
 
     return pageElement;
 }
 
 function getPPOCRPageDisplaySize(page) {
-    const sourceSize = getSourcePageDisplaySize(page.pageNumber);
-    if (sourceSize?.width && sourceSize?.height) return sourceSize;
-    return null;
+    const { width, height } = getSourcePageDisplaySize(page.pageNumber) || {};
+    if (width && height) return isSidewaysPage(page) ? { width: height, height: width } : { width, height };
+    if (!page.width || !page.height) return null;
+    const scale = Math.min(1, (els.markdownView.clientWidth || page.width) / page.width);
+    return { width: page.width * scale, height: page.height * scale };
 }
 
 function applyPPOCRStageDisplaySize(stage, width, height, imageElement = null) {
@@ -2398,6 +3098,7 @@ async function copyPPOCRToolbarText(toolbar, button) {
     try {
         await writeClipboardText(text);
         flashToolbarButtonLabel(button, t('已复制'), t('复制'));
+        announce(t('已复制'));
     } catch (error) {
         console.error(error);
         flashToolbarButtonLabel(button, t('复制失败'), t('复制'));
@@ -2458,10 +3159,23 @@ function openPPOCRCorrectionEditor(toolbar) {
         const submit = popover.querySelector('[type="submit"]');
         if (submit.disabled) return;
         submit.disabled = true;
-        if (await applyPPOCRCorrection(active.element, active.line, nextText, toolbar)) popover.remove();
-        else submit.disabled = false;
+        if (await applyPPOCRCorrection(active.element, active.line, nextText, toolbar)) {
+            // Another line may have been opened while this one was being saved.
+            if (popover.isConnected) close();
+        } else {
+            submit.disabled = false;
+        }
     });
-    popover.querySelector('[data-action="cancel"]').addEventListener('click', () => popover.remove());
+    const close = () => {
+        popover.remove();
+        active.element.focus({ preventScroll: true });
+    };
+    popover.querySelector('[data-action="cancel"]').addEventListener('click', close);
+    popover.addEventListener('keydown', (event) => {
+        if (event.key !== 'Escape') return;
+        event.stopPropagation();
+        close();
+    });
     stage.appendChild(popover);
 
     const toolbarRect = toolbar.getBoundingClientRect();
@@ -2485,11 +3199,27 @@ function openPPOCRCorrectionEditor(toolbar) {
     input.select();
 }
 
-async function applyPPOCRCorrection(element, line, nextText, toolbar) {
-    if (nextText === line.text) return true;
+function applyPPOCRCorrection(element, line, nextText, toolbar) {
     const task = getActiveTask();
+    // Saving a long document takes seconds. Each correction has to start from
+    // the result of the one before, or it would undo it.
+    const correction = ppocrCorrectionQueue.then(() => storePPOCRCorrection(task, element, line, nextText, toolbar));
+    ppocrCorrectionQueue = correction.catch(() => {});
+    return correction;
+}
+
+async function storePPOCRCorrection(task, element, line, nextText, toolbar) {
+    if (nextText === line.text) return true;
     const page = task?.ocrResults?.[line.pageResultIndex];
-    if (!page || task.manualEditedAt || isTaskActivelyProcessing(task)) return false;
+    if (!page) return false;
+    if (task.manualEditedAt) {
+        showNotice(t('这份文档已经整体编辑过，请在“编辑”里修改文字。'));
+        return false;
+    }
+    if (isTaskActivelyProcessing(task)) {
+        showNotice(t('解析完成后才能纠正文字。'));
+        return false;
+    }
 
     // Only publish the correction after persistence succeeds. Copy the edited
     // page and batch descriptors, never duplicate the document's image data.
@@ -2504,11 +3234,17 @@ async function applyPPOCRCorrection(element, line, nextText, toolbar) {
     if (!await saveCorrectedPPOCRTask(draft)) return false;
     Object.assign(task, draft);
     line.text = nextText;
+    line.corrected = true;
     updatePPOCRLineElementText(element, nextText);
+    element.classList.remove('low-confidence');
+    element.removeAttribute('aria-describedby');
+    element.querySelector('.visually-hidden')?.remove();
     element.classList.toggle('ocr-text-line-code', isPPOCRCodeToken(nextText));
-    toolbar.dataset.text = nextText;
+    if (toolbar._activePPOCR?.element === element) toolbar.dataset.text = nextText;
     fitPPOCRLineElement(element, line);
     if (getActiveTask() === task) {
+        const flow = element.closest('.ocr-visual-flow');
+        if (flow) updatePPOCRNotes(flow, collectPPOCRVisualPages(task));
         renderedJsonKey = '';
         warmJsonResultCache(task);
     }
@@ -2517,7 +3253,7 @@ async function applyPPOCRCorrection(element, line, nextText, toolbar) {
 
 function updatePPOCRLineElementText(element, text) {
     const label = element.querySelector('.ocr-text-line-label');
-    if (label) label.textContent = text;
+    (label || element).textContent = text;
     element.title = text;
     element.setAttribute('aria-label', text);
     ppocrSourceHotspots.get(element)?.setAttribute('aria-label', text);
@@ -2562,12 +3298,13 @@ async function saveCorrectedPPOCRTask(task = getActiveTask()) {
         return true;
     } catch (error) {
         console.error(error);
-        alert(error.message || '\u4fdd\u5b58\u7ea0\u6b63\u5931\u8d25');
+        alert(error.message || t('保存纠正失败'));
         return false;
     }
 }
 
 function layoutPPOCRTextLayer(stage, page, width, height, toolbar, imageElement = null) {
+    stage.append(toolbar);
     stage.querySelector('.ocr-text-layer')?.remove();
     const layer = document.createElement('div');
     layer.className = 'ocr-text-layer';
@@ -2576,18 +3313,17 @@ function layoutPPOCRTextLayer(stage, page, width, height, toolbar, imageElement 
     const lines = page.lines || [];
     let renderWidth = width || 1;
     let renderHeight = height || 1;
-    const sourceSize = getSourcePageDisplaySize(page.pageNumber);
-    if (sourceSize) {
-        renderWidth = sourceSize.width;
-        renderHeight = sourceSize.height;
+    const displaySize = getPPOCRPageDisplaySize(page);
+    if (displaySize) {
+        renderWidth = displaySize.width;
+        renderHeight = displaySize.height;
     }
-    if (imageElement) {
-        renderWidth = renderWidth || imageElement.clientWidth || imageElement.naturalWidth || width || 1;
-        renderHeight = renderHeight || imageElement.clientHeight || imageElement.naturalHeight || height || 1;
-        applyPPOCRStageDisplaySize(stage, renderWidth, renderHeight, imageElement);
-    }
+    if (isSidewaysPage(page)) stage.dataset.sideways = 'true';
+    applyPPOCRStageDisplaySize(stage, renderWidth, renderHeight, imageElement);
 
-    const bounds = inferPPOCRCoordinateBounds(lines, width, height);
+    const bounds = page.width && page.height
+        ? { width: page.width, height: page.height }
+        : inferPPOCRCoordinateBounds(lines, width, height);
     lines.forEach((line) => {
         hydratePPOCRLineGeometry(line, page, bounds);
         const element = document.createElement('button');
@@ -2595,6 +3331,7 @@ function layoutPPOCRTextLayer(stage, page, width, height, toolbar, imageElement 
         element.className = 'ocr-text-line';
         element.appendChild(createPPOCRLineLabel(line.text));
         element.title = line.text;
+        markLowConfidence(element, line);
         element.setAttribute('aria-label', line.text);
         element.dataset.page = String(line.sourcePage || page.pageNumber || '');
         element.dataset.pageResultIndex = String(line.pageResultIndex ?? '');
@@ -2605,6 +3342,17 @@ function layoutPPOCRTextLayer(stage, page, width, height, toolbar, imageElement 
         addPPOCRSourceHotspot(line, element, toolbar);
         fitPPOCRLineElement(element, line);
     });
+}
+
+function markLowConfidence(element, line) {
+    if (!isLowConfidenceLine(line)) return;
+    element.classList.add('low-confidence');
+    const hint = document.createElement('span');
+    hint.className = 'visually-hidden';
+    hint.textContent = t('置信度 {score}%', { score: Math.round(line.score * 100) });
+    hint.id = `ocr-score-${line.pageResultIndex}-${line.index}`;
+    element.append(hint);
+    element.setAttribute('aria-describedby', hint.id);
 }
 
 function getSourcePageDisplaySize(pageNumber) {
@@ -2622,14 +3370,16 @@ function resizePPOCRImage() {
     const source = els.sourceViewer.querySelector('.source-image');
     if (!source?.clientWidth || !source.clientHeight) return;
     const stage = els.markdownView.querySelector('.ocr-page-stage');
-    const image = stage?.querySelector('.ocr-page-image');
-    if (!image || (stage.style.width === `${source.clientWidth}px`
-        && stage.style.height === `${source.clientHeight}px`)) return;
-    applyPPOCRStageDisplaySize(stage, source.clientWidth, source.clientHeight, image);
+    if (!stage) return;
+    const [stageWidth, stageHeight] = stage.dataset.sideways
+        ? [source.clientHeight, source.clientWidth]
+        : [source.clientWidth, source.clientHeight];
+    if (stage.style.width === `${stageWidth}px` && stage.style.height === `${stageHeight}px`) return;
+    applyPPOCRStageDisplaySize(stage, stageWidth, stageHeight, stage.querySelector('.ocr-page-image'));
     // Preserve the focused line and any pending correction during a resize.
     stage.querySelectorAll('.ocr-text-line').forEach((element) => {
-        const width = parseFloat(element.style.width) * source.clientWidth / 100;
-        const height = parseFloat(element.style.height) * source.clientHeight / 100;
+        const width = parseFloat(element.style.width) * stageWidth / 100;
+        const height = parseFloat(element.style.height) * stageHeight / 100;
         element.style.fontSize = `${fittedPPOCRFontSize(element.title, width, height)}px`;
         fitPPOCRLineElement(element, { text: element.title });
     });
@@ -2640,6 +3390,23 @@ function hydratePPOCRLineGeometry(line, page, bounds) {
     line.pageResultIndex = page.index;
     line.pageWidth = bounds.width;
     line.pageHeight = bounds.height;
+    line.angle = page.angle;
+}
+
+// Where a line is on the uploaded page, or null when that is not known.
+function ppocrSourceBlock(line) {
+    if (!line?.box || !line.pageWidth || !line.pageHeight || line.angle === null) return null;
+    const { box: [x1, y1, x2, y2], pageWidth, pageHeight } = line;
+    if (line.angle === 90) {
+        return { bbox: [pageHeight - y2, x1, pageHeight - y1, x2], pageWidth: pageHeight, pageHeight: pageWidth };
+    }
+    if (line.angle === 180) {
+        return { bbox: [pageWidth - x2, pageHeight - y2, pageWidth - x1, pageHeight - y1], pageWidth, pageHeight };
+    }
+    if (line.angle === 270) {
+        return { bbox: [y1, pageWidth - x2, y2, pageWidth - x1], pageWidth: pageHeight, pageHeight: pageWidth };
+    }
+    return { bbox: line.box, pageWidth, pageHeight };
 }
 
 function createPPOCRLineLabel(text) {
@@ -2649,7 +3416,7 @@ function createPPOCRLineLabel(text) {
     return label;
 }
 
-function createPPOCRTextOnlyLayer(stage, lines, toolbar) {
+function createPPOCRTextOnlyLayer(stage, lines, toolbar, page = {}) {
     const fallback = document.createElement('div');
     fallback.className = 'ocr-text-only';
     lines.forEach((line) => {
@@ -2657,6 +3424,9 @@ function createPPOCRTextOnlyLayer(stage, lines, toolbar) {
         element.type = 'button';
         element.className = 'ocr-text-only-line';
         element.textContent = line.text;
+        line.sourcePage = Number(page.pageNumber || line.sourcePage || 1);
+        line.pageResultIndex = page.index ?? line.pageResultIndex;
+        markLowConfidence(element, line);
         bindPPOCRLineEvents(element, toolbar, line);
         fallback.appendChild(element);
     });
@@ -2696,7 +3466,8 @@ function positionPPOCRLine(element, line, bounds, renderWidth, renderHeight) {
 
 function fittedPPOCRFontSize(text, boxWidth, boxHeight) {
     const availableHeight = Math.max(1, boxHeight - 2);
-    const byHeight = availableHeight * 0.92;
+    // Room for letters such as g and y, which reach below the line.
+    const byHeight = availableHeight * 0.84;
     if (isPPOCRCodeToken(text)) {
         return Math.round(Math.max(4.2, Math.min(12, byHeight)) * 10) / 10;
     }
@@ -2754,23 +3525,35 @@ function roundPPOCRScale(value) {
 }
 
 function bindPPOCRLineEvents(element, toolbar, line) {
-    const activate = () => activatePPOCRLine(element, toolbar, line);
-    element.addEventListener('mouseenter', activate);
-    element.addEventListener('focus', activate);
-    element.addEventListener('click', activate);
+    // Pointing at a line only shows where it is. The toolbar stays with the line
+    // that was chosen, so that other lines can be crossed on the way to it.
+    element.addEventListener('mouseenter', () => previewPPOCRLine(element, line));
+    element.addEventListener('focus', () => activatePPOCRLine(element, toolbar, line));
+    element.addEventListener('click', () => activatePPOCRLine(element, toolbar, line));
+}
+
+function previewPPOCRLine(element, line) {
+    els.markdownView.querySelectorAll('.ocr-text-line.active, .ocr-text-only-line.active').forEach((item) => {
+        item.classList.remove('active');
+    });
+    element.classList.add('active');
+    showPPOCRSourceHighlight(line);
 }
 
 function activatePPOCRLine(element, toolbar, line, { scrollSource = false } = {}) {
     const stage = element.closest('.ocr-page-stage');
     if (!stage) return;
-    stage.querySelectorAll('.ocr-text-line.active, .ocr-text-only-line.active').forEach((item) => {
-        item.classList.remove('active');
+    previewPPOCRLine(element, line);
+    els.markdownView.querySelectorAll('.ocr-floating-toolbar').forEach((item) => {
+        if (item !== toolbar) item.classList.add('hidden');
     });
-    element.classList.add('active');
+    els.markdownView.querySelectorAll('.selected').forEach((item) => item.classList.remove('selected'));
+    element.classList.add('selected');
+    // Tab leads from the line to its own toolbar.
+    if (element.nextSibling !== toolbar) element.after(toolbar);
     toolbar.dataset.text = line.text;
     toolbar._activePPOCR = { element, line };
     toolbar.classList.remove('hidden');
-    showPPOCRSourceHighlight(line);
     if (scrollSource) {
         const page = els.sourceViewer.querySelector(`.pdf-page-wrap[data-page="${line.sourcePage}"]`);
         if (page && !isElementMostlyVisible(page, els.sourceViewer)) {
@@ -2806,6 +3589,8 @@ function schedulePPOCRSourceScrollSync() {
 }
 
 function handlePPOCRMarkdownScroll() {
+    if (renderedResultTaskId) resultScrollByTask.set(renderedResultTaskId, els.markdownView.scrollTop);
+    updateFollowingFromScroll();
     const task = getActiveTask();
     if (shouldSyncPPOCRVisualScroll(task)) {
         schedulePPOCRSourceScrollSync();
@@ -2833,7 +3618,7 @@ function shouldSyncPPOCRVisualScroll(task) {
     return Boolean(currentPdf && activeResultView === 'markdown' && isPPOCRVisualTask(task)
         && !task.manualEditedAt && Array.isArray(task.ocrResults) && task.ocrResults.length
         && task.ocrResults.length === currentPdf.numPages
-        && task.ocrResults.every((page, index) => (page?.pageImage || page?.inputImage)
+        && task.ocrResults.every((page, index) => (page?.pageImage || page?.inputImage || Number(page?.width) > 0)
             && Number(page.sourcePage || page.page_index || index + 1) === index + 1));
 }
 
@@ -2941,12 +3726,67 @@ async function processActiveTask() {
 
 function startMarkdownEdit() {
     const task = getActiveTask();
-    if (!task || isProcessing || !visibleTaskMarkdown(task) || activeResultView !== 'markdown') return;
+    if (!task || isProcessing || processingTaskId === task.id
+        || !visibleTaskMarkdown(task) || activeResultView !== 'markdown') return;
+    if (!markdownDrafts.has(task.id)) {
+        const text = normalizeOCRMarkdown(visibleTaskMarkdown(task), task);
+        markdownDrafts.set(task.id, { text, original: text });
+    }
+    if (!markdownEditorIsMounted(task)) mountMarkdownEditor(task);
+    els.markdownView.querySelector('.markdown-editor').focus();
+}
+
+function hasUnsavedMarkdownEdit(taskId) {
+    const draft = markdownDrafts.get(taskId);
+    return Boolean(draft && draft.text !== draft.original);
+}
+
+function markdownEditorIsMounted(task) {
+    return els.markdownView.querySelector('.markdown-editor-shell')?.dataset.taskId === String(task.id);
+}
+
+// Zooming, switching language or task, and changing display options all redraw
+// the result pane. An open editor survives them; its text lives in the draft.
+function keepMarkdownEditorOpen(task) {
+    for (const id of [...markdownDrafts.keys()]) {
+        if (id !== task.id && !hasUnsavedMarkdownEdit(id)) markdownDrafts.delete(id);
+    }
+    if (!markdownDrafts.has(task.id)) return false;
+    els.resultTitle.textContent = resultPaneTitle(task);
+    updateResultViewLabels(task);
+    syncResultMode(task);
+    showResultView('markdown');
+    if (!markdownEditorIsMounted(task)) mountMarkdownEditor(task);
+    const [cancel, save] = els.markdownView.querySelectorAll('.markdown-editor-actions button');
+    cancel.textContent = t('取消');
+    save.textContent = t('保存');
+    return true;
+}
+
+function closeMarkdownEditor(task) {
+    markdownDrafts.delete(task.id);
+    if (!markdownEditorIsMounted(task)) return;
+    resetResultRenderCache(task.id);
+    renderResultPane(task, { preserveScroll: false });
+}
+
+function warnBeforeLeaving(event) {
+    if (!isProcessing && unsavedTasks.size === 0
+        && ![...markdownDrafts.keys()].some(hasUnsavedMarkdownEdit)) return;
+    event.preventDefault();
+    event.returnValue = '';
+}
+
+function mountMarkdownEditor(task) {
+    const draft = markdownDrafts.get(task.id);
     const editor = document.createElement('textarea');
     editor.className = 'markdown-editor';
-    editor.value = normalizeOCRMarkdown(visibleTaskMarkdown(task), task);
+    editor.setAttribute('aria-label', t('编辑识别结果'));
+    editor.value = draft.text;
+    editor.addEventListener('input', () => { draft.text = editor.value; });
     const shell = document.createElement('div');
     shell.className = 'markdown-editor-shell';
+    shell.dataset.taskId = task.id;
     const actions = document.createElement('div');
     actions.className = 'markdown-editor-actions';
     const cancel = document.createElement('button');
@@ -2957,23 +3797,24 @@ function startMarkdownEdit() {
     save.type = 'button';
     save.className = 'primary-button';
     save.textContent = t('保存');
-    cancel.addEventListener('click', () => {
-        resetResultRenderCache(task.id);
-        renderResultPane(task, { preserveScroll: false });
-    });
+    cancel.addEventListener('click', () => closeMarkdownEditor(task));
     save.addEventListener('click', async () => {
         const now = Date.now();
-        const draft = {...task, markdown: editor.value, manualEditedAt: now, updatedAt: now};
+        const savedText = draft.text = editor.value;
+        const edited = {...task, markdown: savedText, manualEditedAt: now, updatedAt: now};
         save.disabled = cancel.disabled = editor.disabled = true;
         try {
-            await saveTask(draft);
+            await saveTask(edited);
         } catch (error) {
             alert(error.message);
             save.disabled = cancel.disabled = editor.disabled = false;
             editor.focus();
             return;
         }
-        Object.assign(task, draft);
+        Object.assign(task, edited);
+        draft.original = savedText;
+        // Leaving and returning during the save opens a second, editable copy.
+        if (draft.text === savedText) markdownDrafts.delete(task.id);
         resetResultRenderCache(task.id);
         if (getActiveTask() !== task) return;
         renderResultPane(task, { preserveScroll: false });
@@ -2981,8 +3822,8 @@ function startMarkdownEdit() {
     });
     actions.append(cancel, save);
     shell.append(editor, actions);
+    resetResultRenderCache(task.id);
     els.markdownView.replaceChildren(shell);
-    editor.focus();
 }
 
 function currentParsingSettingsSnapshot() {
@@ -3035,9 +3876,18 @@ function createBenchmarkSnapshot(task, model, startedAt = Date.now()) {
     };
 }
 
-async function processTask(task, { confirmCompleted = true } = {}) {
+function confirmManualEditLoss(task) {
+    return (!task.manualEditedAt && !hasUnsavedMarkdownEdit(task.id))
+        || confirm(t('这个任务有人工修改，解析后会被识别结果覆盖。要继续吗？'));
+}
+
+async function processTask(task, { confirmCompleted = true, keepOptions = false } = {}) {
     if (!task || isProcessing || processingTaskId) return false;
-    if (confirmCompleted && task.status === 'completed' && !confirm(t('这个任务已经解析完成，要重新解析吗？'))) return;
+    const unsavedDraft = hasUnsavedMarkdownEdit(task.id) ? markdownDrafts.get(task.id) : null;
+    if (task.manualEditedAt || unsavedDraft) {
+        if (!confirmManualEditLoss(task)) return;
+    } else if (confirmCompleted && task.status === 'completed' && !confirm(t('这个任务已经解析完成，要重新解析吗？'))) return;
+    closeMarkdownEditor(task);
 
     const abortController = new AbortController();
     activeOcrAbortController = abortController;
@@ -3045,28 +3895,45 @@ async function processTask(task, { confirmCompleted = true } = {}) {
     const targetModel = !hasPartialResult && (confirmCompleted || !task.modelId)
         ? getSelectedModel() : getTaskExecutionModel(task);
     const resumeExistingResults = hasPartialResult && targetModel.id === task.modelId;
-    const preserveAttemptSnapshot = resumeExistingResults || Boolean(
-        targetModel.id === task.modelId && (task.ovisOptions || task.benchmark)
-        && ['pending', 'error'].includes(task.status)
-    );
+    // Pages of one result belong together, and a retry repeats what was asked for.
+    // Otherwise the options on screen apply.
+    const keepAttemptOptions = resumeExistingResults || (keepOptions && targetModel.id === task.modelId);
     processingTaskId = task.id;
+    followPaused = false;
+    let started = false;
     let finishProcessing;
     processingDone = new Promise(resolve => { finishProcessing = resolve; });
     updateActionState(getActiveTask());
     try {
-        const modelReady = await ensureModelRuntimeReadyForTask(task, targetModel);
-        if (!modelReady) return;
-        if (abortController.signal.aborted) return false;
+        const modelReady = await ensureModelRuntimeReadyForTask(task, targetModel, abortController.signal);
+        if (!modelReady || abortController.signal.aborted) {
+            queueInterrupted = true;
+            return false;
+        }
 
         isProcessing = true;
+        started = true;
         // A reparse must leave the last completed document available until its
         // replacement is fully built and saved, including Ovis enhancement.
         const previous = task.status === 'completed' ? {...task} : null;
         if (previous) task.batches = task.batches.map(batch => ({...batch}));
-        const checkpoint = previous ? async () => {} : saveTask;
         let checkpointSaved = false;
+        let resultsSaved = false;
+        let lastSaved = 0;
+        let saveDuration = 0;
+        const checkpoint = previous ? async () => {} : async () => {
+            // Every save sends the whole document. Saving a long one after each
+            // page would take longer than recognising it.
+            resultsSaved = false;
+            if (Date.now() - lastSaved < Math.min(MAX_SAVE_INTERVAL_MS, saveDuration * 10)) return;
+            const startedAt = Date.now();
+            await saveTask(task);
+            resultsSaved = true;
+            lastSaved = Date.now();
+            saveDuration = lastSaved - startedAt;
+        };
         const benchmarkStartedAt = Date.now();
-        const frozenParsingSettings = preserveAttemptSnapshot ? task.benchmark?.parsingSettings : null;
+        const frozenParsingSettings = keepAttemptOptions ? task.benchmark?.parsingSettings : null;
         task.benchmark = {
             ...(task.benchmark || {}),
             ...createBenchmarkSnapshot(task, targetModel, benchmarkStartedAt)
@@ -3074,7 +3941,7 @@ async function processTask(task, { confirmCompleted = true } = {}) {
         if (frozenParsingSettings) task.benchmark.parsingSettings = frozenParsingSettings;
         try {
             if (targetModel.id === OVIS_OCR_MODEL_ID && targetModel.managed !== false
-                && (!preserveAttemptSnapshot || !task.ovisOptions)) {
+                && (!keepAttemptOptions || !task.ovisOptions)) {
                 // Old partial tasks lack raw outputs/source hashes for whole-document enhancement.
                 // Resume their original page format; a full reparse adopts automatic parsing.
                 const legacyPartial = resumeExistingResults && !task.ovisOptions;
@@ -3093,17 +3960,24 @@ async function processTask(task, { confirmCompleted = true } = {}) {
             } else if (task.ovisOptions?.crossPageTables) {
                 const maxPages = Number(targetModel.capabilities?.maxDocumentPages || 400);
                 if (Number(task.pageCount || 1) > maxPages) {
-                    throw new Error(`跨页表格重建最多支持 ${maxPages} 页。请拆分文档后解析。`);
+                    throw new Error(t('跨页表格重建最多支持 {count} 页。请拆分文档后解析。', { count: maxPages }));
                 }
             }
             if (shouldRebuildPdfBatchPlan(task)) {
                 rebuildPdfBatchPlan(task);
             }
             if (resumeExistingResults) {
+                splitUnfinishedBatches(task);
                 task.batches.forEach((batch) => {
                     if (batch.status === 'processing' || batch.status === 'error') batch.status = 'pending';
                 });
                 rebuildTaskResultFromCompletedBatches(task);
+                if (task.manualEditedAt) {
+                    // Confirmed above. Continue from the recognised text so the
+                    // document is not labelled as a manual edit it no longer has.
+                    delete task.manualEditedAt;
+                    if (task.batches.some((batch) => batch.markdown)) rebuildTaskMarkdownFromBatches(task);
+                }
             } else {
                 applySelectedModelToTask(task, targetModel);
                 delete task.manualEditedAt;
@@ -3124,105 +3998,56 @@ async function processTask(task, { confirmCompleted = true } = {}) {
             task.status = 'processing';
             task.error = null;
             task.updatedAt = Date.now();
-            await checkpoint(task);
+            await checkpoint();
             checkpointSaved = true;
             refreshTaskUi(task);
+            announce(t('开始解析 {name}', { name: taskDisplayName(task) }));
 
-            for (const batch of task.batches) {
-                if (batch.status === 'completed') continue;
-                batch.status = 'processing';
-                task.updatedAt = Date.now();
-                await checkpoint(task, { includeResults: false });
-                refreshTaskUi(task);
-
-                let result;
-                const showOvisProgress = isOvisOCR3Task(task);
-                if (showOvisProgress) batch._progressStartedAt = Date.now();
-                const progressTimer = showOvisProgress
-                    ? window.setInterval(() => {
-                        if (batch.status === 'processing') refreshTaskUi(task);
-                    }, 1000)
-                    : null;
-                try {
-                    await ensureBatchPayload(task, batch);
-                    result = await callOCR(batch, task, abortController.signal);
-                } finally {
-                    if (progressTimer) window.clearInterval(progressTimer);
-                    delete batch._progressStartedAt;
-                    releaseBatchPayload(batch);
-                }
-                const pageResults = normalizeOCRJsonResults(result);
-                if (batch.fileType === 0 && Number(batch.pageCount) > 0 &&
-                    pageResults.length !== Number(batch.pageCount)) {
-                    throw new Error(t('本批应有 {expected} 页，实际收到 {actual} 页。请重试或减小批次。', {
-                        expected: batch.pageCount, actual: pageResults.length
-                    }));
-                }
-                const prepared = prepareBatchResult(result, batch.id, {}, task);
-                const completed = {...batch, status:'completed', markdown:prepared.markdown};
-                const pages = pageResults.map((pageResult, pageIndex) => (
-                    compactOCRJsonResult(pageResult, batch, pageIndex, prepared.imagePathMap)
-                ));
-                const draft = {
-                    ...task,
-                    batches: task.batches.map(item => item === batch ? completed : item),
-                    images: {...task.images, ...prepared.images},
-                    ocrResults: [...task.ocrResults, ...pages],
-                    updatedAt: Date.now()
-                };
-                rebuildTaskMarkdownFromBatches(draft);
-                archiveOvisOriginalResult(draft, result, batch.id);
-                await checkpoint(draft);
-                Object.assign(batch, completed);
-                Object.assign(task, draft, {batches:task.batches});
-                refreshTaskUi(task);
-            }
+            await recognizeBatches(task, abortController.signal, checkpoint);
             if (needsOvisDocumentEnhancement(task)) {
                 await enhanceOvisDocument(task, abortController.signal, checkpoint);
             }
             task.status = 'completed';
         } catch (error) {
             console.error(error);
-            const failedBatch = task.batches?.find((batch) => batch.status === 'processing');
-            if (abortController.signal.aborted || error?.name === 'AbortError') {
-                task.status = 'pending';
-                task.error = null;
-                if (failedBatch) {
-                    failedBatch.status = 'pending';
-                    failedBatch.error = null;
-                }
-            } else {
-                task.status = 'error';
-                task.error = error.message;
-                if (failedBatch) {
-                    failedBatch.status = 'error';
-                    failedBatch.error = error.message;
-                }
-            }
+            const stopped = abortController.signal.aborted || error?.name === 'AbortError';
+            queueInterrupted = stopped;
+            task.status = stopped ? 'pending' : 'error';
+            task.error = stopped ? null : error.message;
+            const interrupted = task.batches?.find((batch) => batch.status === 'processing');
+            if (interrupted) interrupted.status = 'pending';
         }
         task.benchmark.completedAt = Date.now();
         task.benchmark.durationMs = task.benchmark.completedAt - benchmarkStartedAt;
         task.updatedAt = Date.now();
-        try {
-            if (previous) {
-                if (task.status === 'completed') await saveTask(task);
-            } else if (checkpointSaved) {
-                await saveTask(task, { includeResults: false });
-            }
-        } catch (error) {
-            task.status = 'error';
-            task.error = error.message;
-        }
+        const missingPages = task.batches
+            .filter((batch) => batch.status !== 'completed')
+            .reduce((total, batch) => total + Number(batch.pageCount || 1), 0);
+        const keepNewResult = !previous || missingPages === 0 || (
+            !abortController.signal.aborted
+            && task.batches.some((batch) => batch.status === 'completed')
+            && confirm(t('重新解析后有 {count} 页没有识别成功：{detail}\n\n保留新结果并稍后重试这些页吗？取消会恢复原来的结果。', {
+                count: missingPages, detail: task.error
+            }))
+        );
         isProcessing = false;
-        if (previous && task.status !== 'completed') {
-            const message = task.error;
+        if (!keepNewResult) {
+            const message = task.batches.some((batch) => batch.status === 'completed') ? '' : task.error;
             for (const key of Object.keys(task)) delete task[key];
             Object.assign(task, previous);
             refreshTaskUi(task);
             if (message) alert(message);
             return false;
         }
+        if (previous || checkpointSaved) {
+            try {
+                await saveTask(task, { includeResults: !resultsSaved });
+            } catch (error) {
+                reportUnsavedTask(task, error);
+            }
+        }
         refreshTaskUi(task);
+        announce(`${taskDisplayName(task)}：${task.status === 'error' ? emptyResultText(task) : statusText(task)}`);
         return task.status === 'completed';
     } finally {
         if (activeOcrAbortController === abortController) {
@@ -3233,9 +4058,106 @@ async function processTask(task, { confirmCompleted = true } = {}) {
             processingTaskId = null;
         }
         processingDone = null;
+        releaseTaskSource(task.id);
         finishProcessing();
+        if (!started && unsavedDraft) {
+            // Nothing was parsed, so the unsaved text is still wanted.
+            markdownDrafts.set(task.id, unsavedDraft);
+            if (activeTaskId === task.id) renderResultPane(task);
+        }
         updateActionState(getActiveTask());
     }
+}
+
+async function recognizeBatches(task, signal, checkpoint) {
+    let consecutiveFailures = 0;
+    for (const batch of task.batches) {
+        if (batch.status === 'completed') continue;
+        batch.status = 'processing';
+        batch.error = null;
+        task.updatedAt = Date.now();
+        refreshTaskUi(task);
+        try {
+            addBatchResult(task, batch, await recognizeBatch(task, batch, signal));
+            consecutiveFailures = 0;
+        } catch (error) {
+            if (signal.aborted || error?.name === 'AbortError') throw error;
+            console.error(error);
+            batch.status = 'error';
+            batch.error = error.message;
+            consecutiveFailures += 1;
+            // One unreadable page must not hold back the rest of the document.
+            if (SERVICE_ERROR_STATUSES.has(error.status) || error instanceof TypeError
+                || consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) throw error;
+        }
+        try {
+            await checkpoint();
+        } catch (error) {
+            if (error.rejected) throw error;
+            // The result stays in this window and is saved again after the next batch.
+            reportUnsavedTask(task, error);
+        }
+        refreshTaskUi(task);
+    }
+    const failed = task.batches.filter((batch) => batch.status === 'error');
+    if (failed.length > 0) throw new Error(failed[0].error);
+}
+
+async function recognizeBatch(task, batch, signal) {
+    const showProgress = isOvisOCR3Task(task);
+    if (showProgress) batch._progressStartedAt = Date.now();
+    const progressTimer = showProgress
+        ? window.setInterval(() => updateElapsedTime(task), 1000)
+        : null;
+    let result;
+    try {
+        await ensureBatchPayload(task, batch);
+        result = await callOCR(batch, task, signal);
+    } finally {
+        if (progressTimer) window.clearInterval(progressTimer);
+        delete batch._progressStartedAt;
+        releaseBatchPayload(batch);
+    }
+    const pages = normalizeOCRJsonResults(result);
+    if (batch.fileType === 0 && Number(batch.pageCount) > 0 && pages.length !== Number(batch.pageCount)) {
+        throw new Error(t('本批应有 {expected} 页，实际收到 {actual} 页。请重试或减小批次。', {
+            expected: batch.pageCount, actual: pages.length
+        }));
+    }
+    const prepared = prepareBatchResult(result, batch.id, {}, task);
+    return {
+        result,
+        markdown: prepared.markdown,
+        images: prepared.images,
+        pages: pages.map((page, index) => compactOCRJsonResult(page, batch, index, prepared.imagePathMap))
+    };
+}
+
+function addBatchResult(task, batch, { result, markdown, images, pages }) {
+    batch.status = 'completed';
+    batch.markdown = markdown;
+    task.images = { ...task.images, ...images };
+    task.ocrResults = [...task.ocrResults, ...pages];
+    const order = new Map(task.batches.map((item, index) => [item.id, index]));
+    // A page that is retried later still belongs between its neighbours.
+    if (task.ocrResults.every((page) => order.has(page.batchId))) {
+        task.ocrResults.sort((left, right) => order.get(left.batchId) - order.get(right.batchId));
+    }
+    task.updatedAt = Date.now();
+    rebuildTaskMarkdownFromBatches(task);
+    archiveOvisOriginalResult(task, result, batch.id);
+}
+
+// Follow a smaller 每批页数 for the pages that are left, and retry a failed
+// batch in halves until only the page that causes the failure remains.
+function splitUnfinishedBatches(task) {
+    const limit = getPdfBatchSizeForModel(getTaskModel(task)?.id);
+    task.batches = task.batches.flatMap((batch) => {
+        const pages = Number(batch.pageCount || 1);
+        const size = batch.status === 'error' ? Math.min(limit, Math.ceil(pages / 2)) : limit;
+        if (batch.status === 'completed' || batch.fileType !== 0 || pages <= size) return [batch];
+        return createPdfBatchDescriptors(pages, size, '', Number(batch.startPage || 1));
+    });
 }
 
 function shouldResumeTask(task) {
@@ -3318,15 +4240,6 @@ function rebuildTaskResultFromCompletedBatches(task) {
     }
 }
 
-function appendTaskMarkdown(task, markdown) {
-    const text = String(markdown || '');
-    if (!text) return;
-    if (task.markdown && !task.markdown.endsWith('\n\n')) {
-        task.markdown += '\n\n';
-    }
-    task.markdown += `${text}\n\n`;
-}
-
 function isStreamStatusMarkdown(markdown) {
     return STREAM_STATUS_MARKDOWN_RE.test(String(markdown || ''));
 }
@@ -3372,7 +4285,7 @@ function refreshTaskUi(task, { autoFollow = false, streamPosition = null } = {})
     renderTaskList();
     const activeTask = getActiveTask();
     if (task?.id === activeTaskId) {
-        const shouldAutoFollow = autoFollow && isUnlimitedOCRTask(task);
+        const shouldAutoFollow = autoFollow && isUnlimitedOCRTask(task) && !followPaused;
         updateActiveModelDisplay(task);
         renderResultPane(task, { preserveScroll: !shouldAutoFollow });
         if (shouldAutoFollow) followStreamingResult(streamPosition);
@@ -3381,14 +4294,39 @@ function refreshTaskUi(task, { autoFollow = false, streamPosition = null } = {})
 }
 
 function followStreamingResult(streamPosition = null) {
-    requestAnimationFrame(() => {
-        const resultMax = Math.max(0, els.markdownView.scrollHeight - els.markdownView.clientHeight);
-        els.markdownView.scrollTop = resultMax;
-        if (streamPosition) {
-            showStreamingSourceHighlight(streamPosition);
-            scrollSourceToStreamingPosition(streamPosition);
-        }
-    });
+    els.markdownView.scrollTop = Math.max(0, els.markdownView.scrollHeight - els.markdownView.clientHeight);
+    followedScrollTop = els.markdownView.scrollTop;
+    if (streamPosition) {
+        showStreamingSourceHighlight(streamPosition);
+        scrollSourceToStreamingPosition(streamPosition);
+    }
+}
+
+// Follow new text until the user scrolls away from it, and again once they
+// return to the end.
+function setFollowing(following) {
+    followPaused = !following;
+    updateFollowButton();
+}
+
+function updateFollowButton() {
+    els.followBtn.classList.toggle('hidden',
+        !followPaused || !streamingTaskId || streamingTaskId !== activeTaskId || activeResultView !== 'markdown');
+}
+
+function updateFollowingFromScroll() {
+    if (!streamingTaskId || streamingTaskId !== activeTaskId) return;
+    const { scrollTop, scrollHeight, clientHeight } = els.markdownView;
+    if (scrollHeight - clientHeight - scrollTop <= 32) setFollowing(true);
+    else if (scrollTop < followedScrollTop - 4) setFollowing(false);
+}
+
+function pauseFollowing(event) {
+    if (!streamingTaskId || streamingTaskId !== activeTaskId) return;
+    if (event.type === 'keydown' && !['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) return;
+    // On the pane itself, the pointer is on the scroll bar.
+    if (event.type === 'pointerdown' && event.target !== els.sourceViewer) return;
+    setFollowing(false);
 }
 
 function scrollSourceToStreamingPosition(position) {
@@ -3475,9 +4413,7 @@ async function callOCR(batch, task, signal = activeOcrAbortController?.signal) {
         body: formData,
         signal
     });
-    if (!response.ok) {
-        throw new Error(await responseErrorText(response));
-    }
+    if (!response.ok) throw await requestError(response);
     const text = await response.text();
     if (!text.trim()) {
         throw new Error(t('OCR 服务返回了空响应，请降低每批页数后重试：{label}', { label: batch.label || '' }));
@@ -3503,9 +4439,7 @@ async function callStreamingUnlimitedOCR(batch, task, formData, model, signal = 
         body: formData,
         signal
     });
-    if (!response.ok) {
-        throw new Error(await responseErrorText(response));
-    }
+    if (!response.ok) throw await requestError(response);
     if (!response.body) {
         return callOCRWithoutStreaming(formData, model, signal);
     }
@@ -3518,6 +4452,8 @@ async function callStreamingUnlimitedOCR(batch, task, formData, model, signal = 
     let pendingStreamPosition = null;
     let streamRenderTimer = null;
     let lastStreamRenderAt = 0;
+    let streamRenderInterval = STREAM_RENDER_MIN_INTERVAL_MS;
+    streamingTaskId = task.id;
 
     const flushStreamRender = () => {
         if (streamRenderTimer) {
@@ -3525,13 +4461,18 @@ async function callStreamingUnlimitedOCR(batch, task, formData, model, signal = 
             streamRenderTimer = null;
         }
         if (!batch.markdown && !pendingStreamPosition) return;
+        const startedAt = performance.now();
         rebuildTaskMarkdownFromBatches(task);
         task.updatedAt = Date.now();
+        lastStreamPosition = pendingStreamPosition || lastStreamPosition;
         refreshTaskUi(task, {
             autoFollow: true,
             streamPosition: pendingStreamPosition
         });
         pendingStreamPosition = null;
+        // Rendering takes at most a fifth of the time, however long the text is.
+        const cost = performance.now() - startedAt;
+        streamRenderInterval = Math.min(Math.max(STREAM_RENDER_MIN_INTERVAL_MS, cost * 5), 2000);
         lastStreamRenderAt = Date.now();
     };
 
@@ -3539,7 +4480,7 @@ async function callStreamingUnlimitedOCR(batch, task, formData, model, signal = 
         if (streamPosition) pendingStreamPosition = streamPosition;
         if (streamRenderTimer) return;
         const elapsed = Date.now() - lastStreamRenderAt;
-        const delay = Math.max(0, STREAM_RENDER_MIN_INTERVAL_MS - elapsed);
+        const delay = Math.max(0, streamRenderInterval - elapsed);
         streamRenderTimer = window.setTimeout(flushStreamRender, delay);
     };
 
@@ -3559,7 +4500,10 @@ async function callStreamingUnlimitedOCR(batch, task, formData, model, signal = 
         const prepared = prepareBatchResult(event, batch.id, previewPaths, task);
         previewPaths = prepared.imagePathMap;
         const hasNewImages = Object.entries(prepared.images).some(([path, data]) => task.images?.[path] !== data);
-        if (hasNewImages) task.images = {...task.images, ...prepared.images};
+        if (hasNewImages) {
+            task.images = {...task.images, ...prepared.images};
+            resultImageRevision += 1;
+        }
         if (prepared.markdown && (prepared.markdown !== lastMarkdown || hasNewImages)) {
             lastMarkdown = batch.markdown = prepared.markdown;
             scheduleStreamRender(streamingSourcePosition(event, batch));
@@ -3586,6 +4530,8 @@ async function callStreamingUnlimitedOCR(batch, task, formData, model, signal = 
     } finally {
         if (streamRenderTimer) window.clearTimeout(streamRenderTimer);
         reader.releaseLock();
+        streamingTaskId = lastStreamPosition = null;
+        updateFollowButton();
         delete batch._streamStatus;
         batch.markdown = previous.batchMarkdown;
         task.markdown = previous.markdown;
@@ -3621,9 +4567,7 @@ async function callOCRWithoutStreaming(formData, model, signal) {
         body: formData,
         signal
     });
-    if (!response.ok) {
-        throw new Error(await responseErrorText(response));
-    }
+    if (!response.ok) throw await requestError(response);
     return response.json();
 }
 
@@ -3638,10 +4582,11 @@ function parseStreamingOCREvent(line) {
     }
 }
 
-function createPdfBatchDescriptors(pageCount, pdfBatchSize, sourceDataUrl = '') {
+function createPdfBatchDescriptors(pageCount, pdfBatchSize, sourceDataUrl = '', firstPage = 1) {
     const batches = [];
-    for (let startPage = 1; startPage <= pageCount; startPage += pdfBatchSize) {
-        const endPage = Math.min(startPage + pdfBatchSize - 1, pageCount);
+    const lastPage = firstPage + pageCount - 1;
+    for (let startPage = firstPage; startPage <= lastPage; startPage += pdfBatchSize) {
+        const endPage = Math.min(startPage + pdfBatchSize - 1, lastPage);
         const batch = {
             id: createId(),
             label: formatPageLabel(startPage, endPage),
@@ -3761,9 +4706,10 @@ function updateActionState(task) {
     }
     if (els.taskList) {
         els.taskList.querySelectorAll('.task-delete').forEach((button) => {
-            button.disabled = historyMutationsLocked();
+            button.disabled = button.closest('.task-item').dataset.taskId === processingTaskId;
         });
     }
+    renderTaskProblem(task, hasResult);
     updateCopyButtonState(task);
     els.downloadBtn.disabled = !hasResult;
     const hasMarkdown = Boolean(visibleTaskMarkdown(task));
@@ -3774,7 +4720,7 @@ function updateActionState(task) {
     }
     if (els.htmlExportBtn) els.htmlExportBtn.disabled = !hasMarkdown;
     if (els.csvExportBtn) {
-        const tableCount = cachedExtractMarkdownTables(visibleTaskMarkdown(task), task).length;
+        const tableCount = cachedDocumentTableCount(task);
         els.csvExportBtn.classList.toggle('hidden', tableCount === 0);
         els.csvExportBtn.disabled = tableCount === 0;
         els.csvExportBtn.title = tableCount > 0
@@ -3798,7 +4744,11 @@ function updateActionState(task) {
     }
     const startLabel = startButtonLabel(task);
     const showProcessing = (isProcessing && task?.status === 'processing') || modelStarting;
-    const startButtonHtml = canCancel
+    const stopping = canCancel && activeOcrAbortController.signal.aborted;
+    if (stopping) els.startBtn.disabled = true;
+    const startButtonHtml = stopping
+        ? `<span class="spinner"></span>${t('正在停止')}`
+        : canCancel
         ? `<span class="stop-icon">■</span>${t('停止解析')}`
         : showProcessing
         ? `<span class="spinner"></span>${modelStarting ? t('模型启动中') : t('解析中')}`
@@ -3807,6 +4757,86 @@ function updateActionState(task) {
         els.startBtn.innerHTML = startButtonHtml;
         els.startBtn.dataset.renderedHtml = startButtonHtml;
     }
+}
+
+function taskProblemText(task) {
+    if (!task || isTaskActivelyProcessing(task) || !isTaskDetailLoaded(task)) return '';
+    const failures = new Map();
+    task.batches.filter((batch) => batch.status === 'error').forEach((batch) => {
+        const pages = formatPageLabel(Number(batch.startPage || 1), Number(batch.endPage || batch.startPage || 1));
+        failures.set(batch.error, [...(failures.get(batch.error) || []), pages]);
+    });
+    const lines = [...failures].map(([reason, pages]) => t('{pages}没有识别成功：{reason}', {
+        pages: pages.join(currentLanguage === 'en' ? ', ' : '、'), reason: reason || t('未知原因')
+    }));
+    if (lines.length === 0 && task.status === 'error' && task.error) lines.push(task.error);
+    if (lines.length === 0 && shouldResumeTask(task)) {
+        lines.push(t('还有页面没有解析，结果不完整。已完成 {done}/{total} 页。', {
+            done: completedPagesFromBatches(task), total: task.pageCount || 1
+        }));
+    }
+    return lines.join('\n');
+}
+
+const OVIS_SUPPLEMENT_LABELS = {
+    word_spotting: '图内文字', plain_ocr: '图内文字', chart_parsing: '图表数据', kie_open: '结构化字段', source_figures: '原图'
+};
+
+// What a finished result lacks. Parsing the same page again would not change it.
+function taskNoticeText(task) {
+    if (!task || isTaskActivelyProcessing(task) || !isTaskDetailLoaded(task)) return '';
+    const lowResolution = new Set();
+    const repeated = new Set();
+    const supplements = new Map();
+    const list = (value) => Array.isArray(value) ? value : [];
+    list(task.ocrResults).forEach((page) => {
+        const number = Number(page?.sourcePage || 1);
+        list(page?.warnings).forEach((warning) => {
+            if (warning?.code === 'reduced-resolution') lowResolution.add(number);
+            if (warning?.code === 'repeated-output') repeated.add(number);
+        });
+        list(page?.documentExtras?.warnings).forEach((warning) => {
+            const label = OVIS_SUPPLEMENT_LABELS[warning?.task];
+            if (label) supplements.set(label, (supplements.get(label) || new Set()).add(number));
+        });
+    });
+    const pages = (numbers) => [...numbers].sort((a, b) => a - b).map((number) => formatPageLabel(number))
+        .join(currentLanguage === 'en' ? ', ' : '、');
+    const lines = [];
+    if (lowResolution.size) lines.push(t('显存不足，{pages}用较低分辨率识别，请核对。', { pages: pages(lowResolution) }));
+    if (repeated.size) lines.push(t('模型在{pages}反复输出同一段内容，重复部分已去掉，请核对是否缺字。', { pages: pages(repeated) }));
+    supplements.forEach((numbers, label) => lines.push(t('{pages}没有得到{label}，正文不受影响。', { pages: pages(numbers), label: t(label) })));
+    list(task.ovisResult?.enhancement?.failedPairs).filter((pair) => list(pair).length === 2).forEach(([start, end]) => {
+        lines.push(t('{pages}之间的表格没有合并，请核对。', { pages: formatPageLabel(Number(start), Number(end)) }));
+    });
+    return lines.join('\n');
+}
+
+function renderTaskProblem(task, hasResult) {
+    // Without a result, the same reason fills the result pane.
+    const problem = hasResult ? taskProblemText(task) : '';
+    const message = hasResult ? [problem, taskNoticeText(task)].filter(Boolean).join('\n') : '';
+    const key = message && `${task.id}:${currentLanguage}:${message}`;
+    if ((els.taskProblem.dataset.key || '') !== key) {
+        els.taskProblem.dataset.key = key;
+        els.taskProblem.replaceChildren();
+        els.taskProblem.classList.toggle('hidden', !message);
+        if (message) {
+            const text = document.createElement('span');
+            text.textContent = message;
+            els.taskProblem.append(text);
+            if (problem) {
+                const restart = document.createElement('button');
+                restart.type = 'button';
+                restart.className = 'secondary-button';
+                restart.textContent = t('全部重新解析');
+                restart.addEventListener('click', () => restartTask(getActiveTask()));
+                els.taskProblem.append(restart);
+            }
+        }
+    }
+    const button = els.taskProblem.querySelector('button');
+    if (button) button.disabled = historyMutationsLocked();
 }
 
 function countFailedBatches(task) {
@@ -3819,6 +4849,7 @@ function countFailedBatches(task) {
 function prepareFailedBatchesForRetry(task) {
     if (!task || !Array.isArray(task.batches)) return 0;
     const failed = task.batches.filter((batch) => batch?.status === 'error');
+    splitUnfinishedBatches(task);
     failed.forEach((batch) => {
         batch.status = 'pending';
         batch.error = null;
@@ -3835,13 +4866,22 @@ function prepareFailedBatchesForRetry(task) {
 async function retryFailedBatches() {
     const task = getActiveTask();
     if (!task || historyMutationsLocked()) return false;
-    if (task.ovisResult?.enhancement?.status === 'partial') return processTask(task, { confirmCompleted: false });
+    if (task.ovisResult?.enhancement?.status === 'partial') return processTask(task, { confirmCompleted: false, keepOptions: true });
+    if (!confirmManualEditLoss(task)) return false;
     const count = prepareFailedBatchesForRetry(task);
     if (count === 0) return false;
+    markdownDrafts.delete(task.id);
+    delete task.manualEditedAt;
     rebuildTaskMarkdownFromBatches(task);
-    await saveTask(task);
     refreshTaskUi(task);
-    return processTask(task, { confirmCompleted: false });
+    return processTask(task, { confirmCompleted: false, keepOptions: true });
+}
+
+// Continuing keeps the model and options of the finished pages. This starts over.
+async function restartTask(task) {
+    if (historyMutationsLocked() || !confirm(t('所有页面都会用当前选择的模型和设置重新识别。要继续吗？'))) return false;
+    task.batches.forEach((batch) => { batch.status = 'pending'; });
+    return processTask(task, { confirmCompleted: true });
 }
 
 
@@ -3894,7 +4934,12 @@ async function copyActiveResult() {
     try {
         await writeClipboardText(text);
         els.copyBtn.classList.add('success');
-        setTimeout(() => els.copyBtn.classList.remove('success'), 900);
+        els.copyBtn.title = t('已复制');
+        announce(t('已复制'));
+        setTimeout(() => {
+            els.copyBtn.classList.remove('success');
+            updateCopyButtonState(getActiveTask());
+        }, 1500);
     } catch (error) {
         console.error(error);
         alert(error.message || t('复制失败'));
@@ -3954,11 +4999,20 @@ function rewriteImageReferences(markdown, paths) {
     if (!paths.size) return markdown;
     // Replace a complete destination in one pass. An image path is not a
     // global text substitution, and may be a suffix of another image name.
-    return markdown.replace(/(\[[^\[\]\n]*\]\(<?)((?:[^()<>\n]|\([^()\n]*\))+)(>?\))|(<img\b[^<>]*?\ssrc\s*=\s*)(["'])([^<>]*?)\5/gi,
-        (match, prefix, destination, suffix, tag, quote, src) => {
-            const mapped = paths.get(destination?.trim() ?? src);
-            if (!mapped) return match;
-            return tag ? tag + quote + mapped + quote : prefix + mapped + suffix;
+    // ocr_assets.py follows the same rules; both read the examples in
+    // tests/fixtures/image_references.json.
+    return markdown.replace(/(\[(?:[^\[\]\n]|\[[^\[\]\n]*\])*\]\(<?)((?:[^()<>\n]|\([^()\n]*\))+)(>?(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\))|(<img\b[^<>]*?\ssrc\s*=\s*)(?:(["'])([^<>]*?)\5|([^\s"'<>=`]+))/gi,
+        (match, prefix, destination, suffix, tag, quote, src, bare) => {
+            if (tag) {
+                const source = bare ?? src;
+                const mapped = paths.get(source) || paths.get(unescapeHtml(source));
+                return mapped ? `${tag}${quote || '"'}${escapeHtml(mapped)}${quote || '"'}` : match;
+            }
+            const target = destination.trim();
+            if (paths.get(target)) return prefix + paths.get(target) + suffix;
+            const titled = target.match(/^(.*?)(\s+(?:"[^"]*"|'[^']*'))$/);
+            const mapped = titled && paths.get(titled[1]);
+            return mapped ? prefix + mapped + titled[2] + suffix : match;
         });
 }
 
@@ -3974,18 +5028,36 @@ function embedTaskImagesInMarkdown(task, markdown = visibleTaskMarkdown(task)) {
     return rewriteImageReferences(normalizeOCRMarkdown(markdown || '', task), paths);
 }
 
+// PP-OCRv6 returns lines of text, not Markdown. Exports treat it the same way.
+function isPlainTextTask(task) {
+    const pages = (task?.ocrResults || []).filter((page) => page && typeof page === 'object');
+    return task?.modelId === 'pp-ocrv6' || (pages.length > 0 && pages.every((page) => page.parser === 'pp-ocrv6'));
+}
+
+function renderTaskHtml(task, markdown = visibleTaskMarkdown(task)) {
+    if (!isPlainTextTask(task)) return renderMarkdownHtml(embedTaskImagesInMarkdown(task, markdown));
+    return markdown.trim().split(/\n{2,}/)
+        .map((paragraph) => `<p>${escapeHtml(paragraph).replaceAll('\n', '<br>')}</p>`).join('\n');
+}
+
 function standaloneHtmlForTask(task) {
     const title = escapeHtml(task?.name || 'PaddleOCR Local export');
     const model = escapeHtml(task?.modelName || task?.modelId || 'PaddleOCR Local');
-    const body = renderMarkdownHtml(embedTaskImagesInMarkdown(task));
+    // Formulas become MathML, which browsers show without further files. The
+    // content is prepared in a document of its own, where nothing is loaded.
+    const content = document.implementation.createHTMLDocument('').createElement('div');
+    content.innerHTML = renderTaskHtml(task);
+    if (!isPlainTextTask(task) && window.renderMathInElement) renderMath(content, { output: 'mathml' });
+    const body = content.innerHTML;
     return `<!doctype html>
 <html lang="${currentLanguage === 'en' ? 'en' : 'zh-CN'}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <title>${title}</title>
 <style>
-:root{color-scheme:light}*{box-sizing:border-box}body{max-width:980px;margin:0 auto;padding:40px 24px;color:#172033;background:#fff;font:16px/1.72 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}header{padding-bottom:18px;margin-bottom:28px;border-bottom:1px solid #d9e1ee}header h1{margin:0 0 6px;font-size:24px}header p{margin:0;color:#667085;font-size:13px}img{max-width:100%;height:auto}table{display:block;max-width:100%;overflow-x:auto;border-collapse:collapse}th,td{padding:8px 10px;border:1px solid #cfd8e6;text-align:left}pre{overflow:auto;padding:14px;border-radius:8px;background:#f5f7fb}code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}blockquote{margin-left:0;padding-left:16px;border-left:4px solid #b8c7dd;color:#526076}a{color:#0b6ee8}hr{border:0;border-top:1px solid #d9e1ee}
+:root{color-scheme:light}*{box-sizing:border-box}body{max-width:980px;margin:0 auto;padding:40px 24px;color:#172033;background:#fff;font:16px/1.72 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}header{padding-bottom:18px;margin-bottom:28px;border-bottom:1px solid #d9e1ee}header h1{margin:0 0 6px;font-size:24px}header p{margin:0;color:#667085;font-size:13px}img{max-width:100%;height:auto}table{display:block;max-width:100%;overflow-x:auto;border-collapse:collapse}th,td{padding:8px 10px;border:1px solid #cfd8e6;text-align:left}pre{overflow:auto;padding:14px;border-radius:8px;background:#f5f7fb}code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}blockquote{margin-left:0;padding-left:16px;border-left:4px solid #b8c7dd;color:#526076}a{color:#0b6ee8}hr{border:0;border-top:1px solid #d9e1ee}math[display=block]{display:block;max-width:100%;padding:6px 0;overflow-x:auto}
 </style>
 </head>
 <body>
@@ -4008,11 +5080,15 @@ async function downloadTaskServerExport(format, extension, button = null) {
     const previousDisabled = Boolean(button?.disabled);
     if (button) button.disabled = true;
     try {
+        // The server exports what it has stored.
+        if (unsavedTasks.has(task.id)) await saveTask(task);
         const response = await apiFetch(`${API_BASE}/tasks/${encodeURIComponent(task.id)}/export/${format}`);
         if (!response.ok) {
             throw new Error(t('导出失败：{detail}', { detail: await responseErrorText(response) }));
         }
-        downloadBlob(await response.blob(), safeDownloadName(task.name, extension));
+        const blob = await response.blob();
+        // Several tables arrive as one archive of CSV files.
+        downloadBlob(blob, safeDownloadName(task.name, blob.type === 'application/zip' ? `${extension}.zip` : extension));
         if (els.exportMenu) els.exportMenu.open = false;
     } catch (error) {
         console.error(error);
@@ -4058,69 +5134,95 @@ function pipeIsEscaped(text, index) {
 }
 
 function isMarkdownTableSeparator(line) {
+    // A line of dashes alone separates pages, also below text with a "|" in it.
+    if (!line.includes('|') || !line.includes('-')) return false;
     const cells = splitMarkdownTableRow(line);
     return cells.length > 0 && cells.every((cell) => /^:?-{3,}:?$/.test(cell.replace(/\s+/g, '')));
 }
 
-function extractMarkdownTables(markdown, context = null) {
-    const lines = normalizeOCRMarkdown(markdown || '', context).split('\n');
-    const tables = [];
-    let inFence = false;
+function fencedCodeRanges(text) {
+    const ranges = [];
+    let opened = null;
+    for (const line of text.matchAll(/^ {0,3}(`{3,}(?!.*`)|~{3,})(.*)$/gm)) {
+        const [whole, marks, tail] = line;
+        if (!opened) {
+            opened = { marks, start: line.index };
+        } else if (marks[0] === opened.marks[0] && marks.length >= opened.marks.length && !tail.trim()) {
+            ranges.push([opened.start, line.index + whole.length]);
+            opened = null;
+        }
+    }
+    if (opened) ranges.push([opened.start, text.length]);
+    return ranges;
+}
+
+// The outermost HTML tables outside code. The last cells of a table that the
+// model could not finish are kept, but not the pages after it.
+function htmlTableRanges(text) {
+    if (!/<table\b/i.test(text)) return [];
+    const fences = fencedCodeRanges(text);
+    const openTags = [];
+    let ranges = [];
+    let fence = 0;
+    for (const tag of text.matchAll(/<(\/?)table\b[^<>]*>/gi)) {
+        while (fences[fence]?.[1] <= tag.index) fence += 1;
+        if (fences[fence]?.[0] <= tag.index) continue;
+        if (!tag[1]) {
+            openTags.push(tag.index);
+        } else if (openTags.length) {
+            const start = openTags.pop();
+            while (ranges.length && ranges[ranges.length - 1][0] > start) ranges.pop();
+            ranges.push([start, tag.index + tag[0].length]);
+        }
+    }
+    let limit = text.length;
+    let next = ranges.length;
+    const unfinished = [];
+    for (const start of openTags.reverse()) {
+        while (next > 0 && ranges[next - 1][0] > start) next -= 1;
+        if (next > 0 && start < ranges[next - 1][1]) continue;
+        let stop = Math.min(limit, ranges[next]?.[0] ?? limit);
+        const paragraph = text.slice(start, stop).indexOf('\n\n');
+        if (paragraph >= 0) stop = start + paragraph;
+        const cells = [...text.slice(start, stop).matchAll(/<\/t[dhr]\s*>/gi)];
+        if (cells.length) {
+            const last = cells[cells.length - 1];
+            unfinished.push([start, start + last.index + last[0].length]);
+        }
+        limit = start;
+    }
+    return [...ranges, ...unfinished].sort((a, b) => a[0] - b[0]);
+}
+
+function countDocumentTables(markdown) {
+    const ranges = htmlTableRanges(markdown);
+    let count = ranges.filter(([start, end]) => /<t[dh]\b/i.test(markdown.slice(start, end))).length;
+    let text = '';
+    let copied = 0;
+    for (const [start, end] of [...ranges, ...fencedCodeRanges(markdown)].sort((a, b) => a[0] - b[0])) {
+        if (start < copied) continue;
+        text += `${markdown.slice(copied, start)}\n`;
+        copied = end;
+    }
+    const lines = (text + markdown.slice(copied)).split('\n');
     for (let index = 0; index < lines.length - 1; index += 1) {
-        if (/^\s*(```|~~~)/.test(lines[index])) {
-            inFence = !inFence;
-            continue;
-        }
-        if (inFence || !lines[index].includes('|') || !isMarkdownTableSeparator(lines[index + 1])) continue;
-        const header = splitMarkdownTableRow(lines[index]);
-        if (header.length < 2) continue;
-        const rows = [header];
+        if (!lines[index].includes('|') || !isMarkdownTableSeparator(lines[index + 1])) continue;
+        if (splitMarkdownTableRow(lines[index]).length < 2) continue;
+        count += 1;
         index += 2;
-        while (index < lines.length && lines[index].includes('|') && !/^\s*(```|~~~)/.test(lines[index])) {
-            const row = splitMarkdownTableRow(lines[index]);
-            if (row.length < 2) break;
-            while (row.length < header.length) row.push('');
-            rows.push(row.slice(0, header.length));
-            index += 1;
-        }
+        while (index < lines.length && lines[index].includes('|')) index += 1;
         index -= 1;
-        tables.push(rows);
     }
-    return tables;
+    return count;
 }
 
-function cachedExtractMarkdownTables(markdown, context = null) {
-    const source = normalizeOCRMarkdown(markdown || '', context);
-    if (source === cachedMarkdownTableSource) return cachedMarkdownTables;
-    cachedMarkdownTableSource = source;
-    cachedMarkdownTables = extractMarkdownTables(source, context);
-    return cachedMarkdownTables;
-}
-
-function markdownTableToCsv(rows) {
-    return rows.map((row) => row.map((cell) => {
-        let value = String(cell ?? '').replace(/<br\s*\/?>/gi, '\n');
-        if (/^[=+\-@]/.test(value)) value = `'${value}`;
-        return `"${value.replace(/"/g, '""')}"`;
-    }).join(',')).join('\r\n');
-}
-
-async function downloadActiveTaskTablesAsCsv() {
-    const task = getActiveTask();
-    if (!task) return;
-    const tables = cachedExtractMarkdownTables(visibleTaskMarkdown(task), task);
-    if (tables.length === 0) return;
-    if (tables.length === 1) {
-        const csv = `\ufeff${markdownTableToCsv(tables[0])}`;
-        downloadBlob(new Blob([csv], { type: 'text/csv;charset=utf-8' }), safeDownloadName(task.name, 'csv'));
-        return;
+function cachedDocumentTableCount(task) {
+    const source = normalizeOCRMarkdown(visibleTaskMarkdown(task), task);
+    if (source !== cachedTableSource) {
+        cachedTableSource = source;
+        cachedTableCount = countDocumentTables(source);
     }
-    const zip = new JSZip();
-    tables.forEach((table, index) => {
-        zip.file(`table-${index + 1}.csv`, `\ufeff${markdownTableToCsv(table)}`);
-    });
-    const blob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE', compressionOptions: { level: 6 } });
-    downloadBlob(blob, safeDownloadName(task.name, 'tables.zip'));
+    return cachedTableCount;
 }
 
 async function clearHistory() {
@@ -4129,14 +5231,18 @@ async function clearHistory() {
         return;
     }
     if (!confirm(t('确认清空所有本地任务历史吗？'))) return;
+    let kept;
     try {
-        await deleteAllTasks();
+        await Promise.all(taskSaves.values());
+        kept = await deleteAllTasks();
     } catch (error) {
         console.error(error);
         alert(error.message || t('清空失败，请稍后重试。'));
         return;
     }
-    tasks = [];
+    tasks.filter((task) => !kept.includes(task.id)).forEach((task) => forgetTask(task.id));
+    tasks = tasks.filter((task) => kept.includes(task.id));
+    if (kept.length > 0) showNotice(t('{count} 个任务的文件正在使用，没有删除。请稍后再试。', { count: kept.length }));
     activeTaskId = null;
     resetWorkbench();
 }
@@ -4144,7 +5250,7 @@ async function clearHistory() {
 function resetWorkbench() {
     renderTaskList();
     sourceRenderToken += 1;
-    currentPdf = null;
+    releaseSourcePreview();
     els.sourceTitle.textContent = t('等待上传文件');
     els.sourceMeta.textContent = t('PDF、图片、Office 文档');
     els.pdfControls.classList.add('hidden');
@@ -4168,25 +5274,22 @@ function changePdfPage(delta) {
 
 async function changeZoom(delta) {
     if (!currentPdf) return;
-    const scrollAnchor = captureSourceScrollAnchor();
     const minimumZoom = Math.min(0.1, currentZoom, getDefaultPdfZoom());
-    currentZoom = Math.min(2.2, Math.max(minimumZoom, roundPdfZoom(currentZoom + delta)));
-    await renderPdfDocument(++sourceRenderToken, scrollAnchor);
-    const task = getActiveTask();
-    if (task && activeResultView === 'markdown') {
-        if (isPPOCRVisualTask(task)) {
-            invalidatePPOCRVisualRender();
-        }
-        renderResultPane(task);
-        queueSyncedScrollRestore(scrollAnchor);
-    }
+    const zoom = Math.min(2.2, Math.max(minimumZoom, roundPdfZoom(currentZoom + delta)));
+    await applyZoom(zoom, captureSourceScrollAnchor());
 }
 
 async function resetZoom() {
     if (!currentPdf) return;
-    const scrollAnchor = resetAnchorHorizontal(captureSourceScrollAnchor());
-    currentZoom = getDefaultPdfZoom();
-    await renderPdfDocument(++sourceRenderToken, scrollAnchor);
+    await applyZoom(getDefaultPdfZoom(), resetAnchorHorizontal(captureSourceScrollAnchor()));
+}
+
+async function applyZoom(zoom, scrollAnchor) {
+    currentZoom = zoom;
+    const renderToken = ++sourceRenderToken;
+    await renderPdfDocument(renderToken, scrollAnchor);
+    // A second click has replaced these pages, and links them itself.
+    if (renderToken !== sourceRenderToken) return;
     const task = getActiveTask();
     if (task && activeResultView === 'markdown') {
         if (isPPOCRVisualTask(task)) {
@@ -4201,7 +5304,7 @@ function scrollPdfPageIntoView(pageNumber, behavior = 'smooth') {
     const page = sourcePageSurface(pageNumber)?.container;
     if (!page) return;
     const top = Number(pageNumber) <= 1 ? 0 : page.offsetTop - els.sourceViewer.offsetTop - 12;
-    els.sourceViewer.scrollTo({ top: Math.max(top, 0), behavior });
+    els.sourceViewer.scrollTo({ top: Math.max(top, 0), behavior: scrollBehavior(behavior) });
 }
 
 function handleSourceViewerScroll() {
@@ -4238,6 +5341,7 @@ function updateCurrentPageFromScroll() {
 }
 
 function updatePdfControls() {
+    if (activeTaskId) sourcePageByTask.set(activeTaskId, currentPage);
     if (!currentPdf) return;
     els.pageIndicator.textContent = `${currentPage} / ${currentPdf.numPages}`;
     els.prevPageBtn.disabled = currentPage <= 1;
@@ -4379,17 +5483,6 @@ function scheduleSourceToPPOCRScrollSync() {
     });
 }
 
-async function renderPDFPageDataUrl(pdf, pageNumber, scale) {
-    const page = await pdf.getPage(pageNumber);
-    const viewport = page.getViewport({ scale });
-    const canvas = document.createElement('canvas');
-    const context = canvas.getContext('2d');
-    canvas.width = viewport.width;
-    canvas.height = viewport.height;
-    await page.render({ canvasContext: context, viewport }).promise;
-    return canvas.toDataURL('image/jpeg', 0.78);
-}
-
 async function createPDFBatchBlob(sourcePdf, startPage, endPage) {
     return new Blob([await createPDFBatchBytes(sourcePdf, startPage, endPage)], { type: 'application/pdf' });
 }
@@ -4459,6 +5552,13 @@ async function getTaskSourceBytes(task) {
         sourceBytesCache.set(task.id, bytes);
         return bytes;
     }
+    const response = await fetchTaskSource(task);
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    sourceBytesCache.set(task.id, bytes);
+    return bytes;
+}
+
+async function fetchTaskSource(task) {
     if (!task.sourceUrl) {
         throw new Error(t('缺少源文件，无法继续解析'));
     }
@@ -4466,22 +5566,14 @@ async function getTaskSourceBytes(task) {
     if (!response.ok) {
         throw new Error(t('读取源文件失败：{detail}', { detail: await responseErrorText(response) }));
     }
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    sourceBytesCache.set(task.id, bytes);
-    return bytes;
+    return response;
 }
 
 async function getTaskSourceBlob(task, mimeType) {
     if (task.sourceDataUrl) {
         return dataUrlToBlob(task.sourceDataUrl);
     }
-    if (!task.sourceUrl) {
-        throw new Error(t('缺少源文件，无法继续解析'));
-    }
-    const response = await apiFetch(task.sourceUrl);
-    if (!response.ok) {
-        throw new Error(t('读取源文件失败：{detail}', { detail: await responseErrorText(response) }));
-    }
+    const response = await fetchTaskSource(task);
     const blob = await response.blob();
     if (mimeType && blob.type !== mimeType) {
         return new Blob([blob], { type: mimeType });
@@ -4566,38 +5658,316 @@ function escapeHtml(value) {
         .replace(/'/g, '&#39;');
 }
 
+function unescapeHtml(value) {
+    return String(value).replace(/&(amp|lt|gt|quot|#39);/g, (_, name) => ({ amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'" })[name]);
+}
+
+// The HTML a document may contain, as in HTML_TAG_RE of exporters.py. Any other
+// angle bracket belongs to the recognized text: "<int>", "Map<K, V>", "a<b".
+const HTML_TAG_SOURCE = '</?(?:a|abbr|address|article|aside|b|big|blockquote|br|caption|center|cite|code|col|colgroup|dd|del|details|'
+    + 'dfn|div|dl|dt|em|figcaption|figure|font|footer|h[1-6]|header|hr|i|ins|kbd|label|li|main|mark|nav|nobr|ol|p|pre|'
+    + 'q|s|samp|section|small|span|strike|strong|sub|summary|sup|table|tbody|td|tfoot|th|thead|tr|tt|u|ul|var|wbr)'
+    + '(?:\\s+(?:[a-z_:][\\w:.-]*\\s*=\\s*(?:"[^"<>]*"|\'[^\'<>]*\'|[^\\s"\'=<>`]+)|open|nowrap|noshade|reversed|hidden|compact)(?=[\\s/>]))*'
+    + '\\s*/?>|<img\\b[^<>]*>';
+const HTML_TAG_AT_START = new RegExp(`^(?:${HTML_TAG_SOURCE})`, 'i');
+const TEXT_STYLE_TAG = /^<(a|b|big|cite|code|del|em|font|i|ins|kbd|mark|nobr|s|samp|small|span|strike|strong|sub|sup|tt|u|var)\b/i;
+const MARKDOWN_LINK_TARGET = /^(?:[a-z][a-z0-9+.-]*:\S+|[#/]\S*|\.{1,2}\/\S*|\S+\/\S*|(?:[\w-]+\.)+[a-z]{2,}(?:#\S*)?)$/i;
+// Pattern, length of its marks, and the characters that may not stand before it.
+// A mark only counts where it touches the text it encloses and no word outside:
+// "10*20*30 mm" and "*p<0.05, **p<0.01" contain no emphasis.
+const EMPHASIS_RULES = [
+    [/^\*\*\*(?=[^\s*])([^*]+)\*\*\*(?!\*)/, 3, null],
+    [/^\*\*(?=\S)((?:[^*]|\*(?!\*))+?)\*\*(?!\*)/, 2, null],
+    [/^__(?=[^\s_])((?:[^_]|_(?!_))+?)__(?![\p{L}\p{N}_])/u, 2, /[\p{L}\p{N}_]/u],
+    [/^\*(?=[^\s*])([^*]+)\*(?![\p{L}\p{N}_*])/u, 1, /[\p{L}\p{N}_*]/u],
+    [/^_(?=[^\s_])([^_]+)_(?![\p{L}\p{N}_])/u, 1, /[\p{L}\p{N}_]/u]
+];
+const WIDE_CHARACTERS = '\u2e80-\ud7ff\uf900-\ufaff\ufe30-\ufe4f\uff00-\uffef';
+const WIDE_LINE_BREAK = new RegExp(`([${WIDE_CHARACTERS}])[ \\t]*\\n[ \\t]*(?=[${WIDE_CHARACTERS}])`, 'g');
+const URL_BEFORE_WIDE_TEXT = new RegExp(`^(?:https?://|ftp://|www\\.)[^\\s<${WIDE_CHARACTERS}]+(?=[${WIDE_CHARACTERS}])`, 'i');
+// Noncharacters stand for a formula or a table while the Markdown is parsed.
+const PLACEHOLDER_CHARACTERS = /[\ufdd0-\ufdd2]/g;
+let markdownParser = null;
+
+function htmlToken(lexer, raw, text = raw) {
+    return { type: 'html', raw, text, block: false, inLink: lexer.state.inLink, inRawBlock: false };
+}
+
+// Read Markdown as exporters.py does, so that a document looks the same in the
+// preview and in Word. tests/fixtures/inline_text.json checks both.
+function createMarkdownParser() {
+    const tokenizer = {
+        // Indented text is a paragraph, a line of dashes separates pages, and
+        // "[1]: https://..." is a reference to show.
+        code: () => undefined,
+        lheading: () => undefined,
+        def: () => undefined,
+        html(source) {
+            const table = /^\ufdd1(\d+)\ufdd2\n*/.exec(source);
+            if (table) return { ...htmlToken(this.lexer, table[0]), block: true };
+            const start = /^ {0,3}(?=<)/.exec(source);
+            if (!start) return undefined;
+            const body = source.slice(start[0].length);
+            if (body.startsWith('<!--')) return body.includes('-->') ? false : undefined;
+            return HTML_TAG_AT_START.test(body) ? false : undefined;
+        },
+        tag(source) {
+            if (source.startsWith('<!--')) {
+                const end = source.indexOf('-->', 4);
+                return end < 0 ? undefined : htmlToken(this.lexer, source.slice(0, end + 3), '');
+            }
+            const code = /^<code(?:\s[^<>]*)?>([^<\n]*)<\/code\s*>/i.exec(source);
+            if (code) return htmlToken(this.lexer, code[0], `<code>${code[1]}</code>`);
+            const raw = HTML_TAG_AT_START.exec(source)?.[0];
+            if (!raw) return undefined;
+            const name = TEXT_STYLE_TAG.exec(raw)?.[1].toLowerCase();
+            if (name && !new RegExp(`</${name}\\s*>`, 'i').test(source)) {
+                // "a<b>c" is a comparison. A longer name is a tag that was cut off.
+                return name.length === 1 ? undefined : htmlToken(this.lexer, raw, '');
+            }
+            if (/^<\/?a\b/i.test(raw)) this.lexer.state.inLink = raw[1] !== '/';
+            return htmlToken(this.lexer, raw);
+        },
+        link(source) {
+            // "f[n](x)" and "[1](2)" are not links.
+            const target = /^\[(?:[^\[\]\n]|\[[^\[\]\n]*\])*\]\(\s*<?([^\s()<>]*)/.exec(source);
+            return target && !MARKDOWN_LINK_TARGET.test(target[1]) ? undefined : false;
+        },
+        url(source) {
+            const address = URL_BEFORE_WIDE_TEXT.exec(source);
+            return address ? marked.Tokenizer.prototype.url.call(this, address[0]) : false;
+        },
+        del(source) {
+            const match = /^~~(?=\S)([^~]+)~~/.exec(source);
+            if (!match || /\s$/.test(match[1])) return undefined;
+            return { type: 'del', raw: match[0], text: match[1], tokens: this.lexer.inlineTokens(match[1]) };
+        },
+        emStrong(source, maskedSource) {
+            // Links and code are masked, so a mark inside them does not count.
+            const masked = maskedSource.slice(-source.length);
+            const before = maskedSource.charAt(maskedSource.length - source.length - 1);
+            for (const [pattern, marks, blocked] of EMPHASIS_RULES) {
+                if (blocked?.test(before)) continue;
+                const match = pattern.exec(masked);
+                if (!match || /\s$/.test(match[1])) continue;
+                const raw = source.slice(0, match[0].length);
+                const text = raw.slice(marks, -marks);
+                const tokens = this.lexer.inlineTokens(text);
+                if (marks === 1) return { type: 'em', raw, text, tokens };
+                const strong = { type: 'strong', raw, text, tokens };
+                return marks === 2 ? strong : { type: 'em', raw, text, tokens: [strong] };
+            }
+            return undefined;
+        }
+    };
+    const renderer = {
+        html: token => token.block ? keepDocumentHtml(token.text) : token.text,
+        checkbox: ({ checked }) => checked ? '\u2611 ' : '\u2610 '
+    };
+    return new marked.Marked({
+        tokenizer,
+        renderer,
+        walkTokens(token) {
+            // Chinese has no space where a line was broken.
+            if (token.type === 'text' && !token.tokens) token.text = token.text.replace(WIDE_LINE_BREAK, '$1');
+        }
+    });
+}
+
+function keepDocumentHtml(source) {
+    const scanner = new RegExp(`<!--|${HTML_TAG_SOURCE}|<`, 'gi');
+    const closers = new Map();
+    let output = '';
+    let copied = 0;
+    for (let match = scanner.exec(source); match; match = scanner.exec(source)) {
+        let [kept] = match;
+        const name = TEXT_STYLE_TAG.exec(kept)?.[1].toLowerCase();
+        if (kept === '<!--') {
+            const end = closers.get(kept) === -1 ? -1 : source.indexOf('-->', match.index + 4);
+            closers.set(kept, end);
+            if (end >= 0) scanner.lastIndex = end + 3;
+            kept = end < 0 ? '&lt;!--' : '';
+        } else if (kept === '<') {
+            kept = '&lt;';
+        } else if (name) {
+            if ((closers.get(name) ?? 0) >= 0 && (closers.get(name) ?? 0) <= match.index) {
+                const closer = new RegExp(`</${name}\\s*>`, 'gi');
+                closer.lastIndex = scanner.lastIndex;
+                closers.set(name, closer.exec(source)?.index ?? -1);
+            }
+            if (closers.get(name) === -1) kept = name.length === 1 ? `&lt;${kept.slice(1)}` : '';
+        }
+        output += source.slice(copied, match.index) + kept;
+        copied = scanner.lastIndex;
+    }
+    output += source.slice(copied);
+    // A table that was cut off must not swallow the rest of the document.
+    const open = (output.match(/<table\b/gi)?.length || 0) - (output.match(/<\/table\s*>/gi)?.length || 0);
+    return output + '</table>'.repeat(Math.max(0, open));
+}
+
+const ALLOWED_HTML = {
+    ALLOWED_TAGS: ('a abbr address article aside b big blockquote br caption center cite code col colgroup dd del details dfn div dl dt '
+        + 'em figcaption figure font footer h1 h2 h3 h4 h5 h6 header hr i img ins kbd label li main mark nav nobr ol p pre q s samp '
+        + 'section small span strike strong sub summary sup table tbody td tfoot th thead tr tt u ul var wbr').split(' '),
+    ALLOWED_ATTR: ('align alt border class colspan dir height href lang open rel reversed rowspan src start style target title type '
+        + 'valign value width').split(' '),
+    ALLOW_ARIA_ATTR: false,
+    ALLOW_DATA_ATTR: false
+};
+const ALLOWED_STYLE = /^\s*(?:text-align|vertical-align|width|height|max-width)\s*:\s*[\w.%\s-]+$/i;
+let configuredPurifier = null;
+
+// Recognized text comes from a document that somebody else wrote. It may use
+// tables and emphasis, but not cover the page, collect input, or leave the app.
+function sanitizeDocumentHtml(html) {
+    if (configuredPurifier !== DOMPurify) {
+        configuredPurifier = DOMPurify;
+        DOMPurify.addHook('uponSanitizeAttribute', (node, data) => {
+            if (data.attrName === 'style') {
+                data.attrValue = data.attrValue.split(';').filter(rule => ALLOWED_STYLE.test(rule)).join(';');
+                data.keepAttr = Boolean(data.attrValue);
+            } else if (data.attrName === 'class') {
+                data.keepAttr = /^language-[\w+#.-]+$/.test(data.attrValue);
+            }
+        });
+        DOMPurify.addHook('afterSanitizeAttributes', (node) => {
+            if (node.nodeName !== 'A') return;
+            node.removeAttribute('target');
+            node.removeAttribute('rel');
+            const address = node.getAttribute('href');
+            if (/^(?:https?|ftp|mailto|tel):/i.test(address || '')) {
+                node.setAttribute('target', '_blank');
+                node.setAttribute('rel', 'noopener noreferrer');
+            } else if (address !== null) {
+                // An address inside the source document leads nowhere here.
+                node.removeAttribute('href');
+                node.setAttribute('title', address);
+            }
+        });
+    }
+    return DOMPurify.sanitize(html, ALLOWED_HTML);
+}
+
 function renderMarkdownHtml(markdown) {
     if (!window.DOMPurify || typeof window.DOMPurify.sanitize !== 'function') {
         return `<pre class="sanitizer-unavailable">${escapeHtml(markdown)}</pre>`;
     }
-    const { text, math } = stashMathSegments(markdown);
-    let html = marked.parse(text);
-    math.forEach((value, index) => {
-        html = html.split(mathToken(index)).join(escapeHtml(value));
-    });
-    return DOMPurify.sanitize(html);
+    const { text, math } = stashMathSegments(String(markdown || '').replace(PLACEHOLDER_CHARACTERS, ''));
+    const tables = [];
+    let source = '';
+    let copied = 0;
+    for (const [start, end] of htmlTableRanges(text)) {
+        source += `${text.slice(copied, start)}\n\n\ufdd1${tables.length}\ufdd2\n\n`;
+        tables.push(keepDocumentHtml(text.slice(start, end)));
+        copied = end;
+    }
+    source += text.slice(copied);
+    markdownParser ??= createMarkdownParser();
+    let parsed;
+    try {
+        parsed = markdownParser.parse(source);
+    } catch (error) {
+        // A model that keeps repeating a mark can nest deeper than the parser goes.
+        console.warn('Showing unparsed text', error);
+        parsed = `<p>${escapeHtml(source).replaceAll('\n', '<br>')}</p>`;
+    }
+    const html = parsed
+        .replace(/\ufdd1(\d+)\ufdd2/g, (token, index) => tables[index])
+        .replace(/\ufdd0(\d+)\ufdd2/g, (token, index) => escapeHtml(math[index]));
+    return sanitizeDocumentHtml(html);
 }
 
 function stashMathSegments(markdown) {
     const math = [];
     const store = (value) => {
-        const token = mathToken(math.length);
         math.push(value);
-        return token;
+        return `\ufdd0${math.length - 1}\ufdd2`;
     };
-    let text = markdown.replace(/\$\$[\s\S]*?\$\$/g, store);
-    text = text.replace(/\\\[[\s\S]*?\\\]/g, store);
-    text = text.replace(/\\\([\s\S]*?\\\)/g, store);
-    text = text.replace(/\$([^$\n]|\\.)+?\$/g, store);
-    return { text, math };
+    return { text: replaceMathSegments(markdown, store), math };
 }
 
-function mathToken(index) {
-    return `PANDOCRMATHTOKEN${index}X`;
+const MATH_CLOSERS = { '$$': '$$', '\\[': '\\]', '\\(': '\\)' };
+
+// Replace every formula, in one left-to-right pass so that formulas never nest
+// and an unclosed delimiter costs no rescanning.
+function replaceMathSegments(text, replace) {
+    const scanner = /\\[^\n]|\$|\n/g;
+    const unclosed = new Set();
+    let output = '';
+    let copied = 0;
+    let opener = -1;
+    const take = (start, end) => {
+        output += text.slice(copied, start) + replace(text.slice(start, end));
+        copied = end;
+        scanner.lastIndex = end;
+        opener = -1;
+    };
+    for (let match = scanner.exec(text); match; match = scanner.exec(text)) {
+        const at = match.index;
+        const closer = MATH_CLOSERS[text.slice(at, at + 2)];
+        if (closer && !unclosed.has(closer)) {
+            const end = text.indexOf(closer, at + 2);
+            if (end >= 0) {
+                take(at, end + 2);
+                continue;
+            }
+            unclosed.add(closer);
+        }
+        if (match[0] === '\n') opener = -1;
+        else if (match[0] === '$') {
+            if (opener >= 0 && isInlineMath(text, opener, at)) take(opener, at + 1);
+            else opener = at;
+        }
+    }
+    return output + text.slice(copied);
 }
 
-function prepareMarkdownForRender(markdown, context = null) {
-    return normalizeOCRMarkdown(markdown, context);
+const HTML_TAG_IN_MATH = /<\/[a-z][a-z0-9]*\s*>|<(?:t[dhr]|table|thead|tbody|tfoot|colgroup|col|caption|br|hr|p|div|span|img|a|ul|ol|li|h[1-6]|su[pb]|strong|em|code)\b[^<>]*>/i;
+const PROSE_IN_MATH = /[\u3400-\u9fff]|(?:^|\s)(?!(?:sin|cos|tan|cot|sec|csc|log|exp|lim|max|min|sup|inf|det|mod|gcd|dim|arcsin|arccos|arctan)\b)[A-Za-z]{3,}/;
+
+const MATH_OPERATOR = /[_^=+\-*/<>()[\]{}|≤≥≠≈×÷±∑∏∫√∈→←]/;
+
+// Two dollar signs on a line are often two prices. Decide whether the text
+// between the signs at start and end is a formula. Keep in step with
+// _is_inline_math in exporters.py; tests/fixtures/inline_math.json checks both.
+function isInlineMath(text, start, end) {
+    const content = text.slice(start + 1, end);
+    if (!content.trim() || HTML_TAG_IN_MATH.test(content)) return false;
+    const before = text.slice(Math.max(0, start - 8), start);
+    const amount = /^\s*[-+]?\.?\d/.test(content);
+    // Signs in different cells of a Markdown table row.
+    if (amount && /\s\|(?:\s|$)/.test(content)) return false;
+    if (/\|\s*$/.test(before) && /^\s*\|\s|\s\|\s*$/.test(content)) return false;
+    if (/\\[A-Za-z]/.test(content)) return true;
+    // Inline code, a list of prices, "US$ ... HK$" and "5$ ...".
+    if (/`|^\s*[,;:，。、；：)）]/.test(content)) return false;
+    if (/(?:^|[^A-Za-z])(?:US|HK|NT|AU|CA|SG|NZ|MX)$/.test(before)) return false;
+    if (/[A-Za-z0-9]$/.test(before) && /^\s/.test(content)) return false;
+    const lopsided = /^\s/.test(content) !== /\s$/.test(content);
+    const prose = PROSE_IN_MATH.test(content);
+    if ((amount && (lopsided || prose)) || (lopsided && prose)) return false;
+    if (prose && !MATH_OPERATOR.test(content) && /[\u3400-\u9fff]|\S\s+\S/.test(content)) return false;
+    // "$5-$10": a digit after the second sign starts the next price.
+    const after = text.slice(end + 1, end + 4);
+    return /[\^_]/.test(content) || !(amount ? /^\s*\d/ : /^\d/).test(after);
+}
+
+const MATH_IGNORED_TAGS = ['script', 'noscript', 'style', 'textarea', 'pre', 'code', 'option'];
+
+// KaTeX would pair up any two dollar signs, so give it only the confirmed ones.
+function markInlineMath(container) {
+    container.normalize();
+    const walker = document.createTreeWalker(container, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, (node) => {
+        if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
+        return node.matches(`${MATH_IGNORED_TAGS.join()},.katex`) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
+    });
+    while (walker.nextNode()) {
+        const node = walker.currentNode;
+        if (!node.data.includes('$')) continue;
+        node.data = replaceMathSegments(node.data, (value) =>
+            MATH_CLOSERS[value.slice(0, 2)] ? value : `\\(${value.slice(1, -1)}\\)`);
+    }
 }
 
 function renderMathWhenReady(container, retries = 20) {
@@ -4605,16 +5975,21 @@ function renderMathWhenReady(container, retries = 20) {
         if (retries > 0) setTimeout(() => renderMathWhenReady(container, retries - 1), 150);
         return;
     }
+    renderMath(container);
+}
+
+function renderMath(container, options = {}) {
+    markInlineMath(container);
     renderMathInElement(container, {
         delimiters: [
             { left: '$$', right: '$$', display: true },
             { left: '\\[', right: '\\]', display: true },
-            { left: '\\(', right: '\\)', display: false },
-            { left: '$', right: '$', display: false }
+            { left: '\\(', right: '\\)', display: false }
         ],
-        ignoredTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code', 'option'],
+        ignoredTags: MATH_IGNORED_TAGS,
         throwOnError: false,
-        strict: false
+        strict: false,
+        ...options
     });
 }
 
@@ -4623,6 +5998,7 @@ function renderOfficialLayoutResult(task) {
     if (!blocks.length) return { rendered: false, changed: false, mathRoots: [] };
 
     const context = officialLayoutRenderContext(task);
+    const sourceContext = `${sourceRenderToken}:${currentZoom}`;
     const expectedKeys = blocks.map(officialLayoutBlockKey);
     const children = Array.from(els.markdownView.children);
     const existingBlocks = children.filter((element) => element.classList.contains('official-layout-block'));
@@ -4641,6 +6017,12 @@ function renderOfficialLayoutResult(task) {
         linkedLayoutEntries = [];
         els.markdownView.replaceChildren();
         renderedOfficialLayoutContext = context;
+        renderedOfficialSourceContext = sourceContext;
+    } else if (renderedOfficialSourceContext !== sourceContext) {
+        clearSourceHighlight();
+        clearSourceHotspots();
+        existingBlocks.forEach((element, index) => addBlockHotspots(blocks[index], element));
+        renderedOfficialSourceContext = sourceContext;
     }
 
     const startIndex = canAppend ? existingKeys.length : 0;
@@ -4665,6 +6047,11 @@ function renderOfficialLayoutResult(task) {
     };
 }
 
+function addBlockHotspots(block, element) {
+    addSourceHotspot(block, element);
+    block.continuations?.forEach(part => addSourceHotspot(part, element));
+}
+
 function createOfficialLayoutBlockElement(block, blockKey, task) {
     const element = document.createElement('section');
     element.className = 'layout-linked-block official-layout-block';
@@ -4673,11 +6060,11 @@ function createOfficialLayoutBlockElement(block, blockKey, task) {
     element.dataset.page = String(block.page);
     element.dataset.blockIndex = String(block.blockIndex);
 
-    const content = rewriteBlockImageSources(block.content || fallbackBlockContent(block), block.pageResult, task);
-    element.innerHTML = renderMarkdownHtml(content);
+    element.innerHTML = block.content
+        ? renderMarkdownHtml(rewriteBlockImageSources(block.content, block.pageResult, task))
+        : fallbackBlockContent(block);
 
-    addSourceHotspot(block, element);
-    block.continuations?.forEach(part => addSourceHotspot(part, element));
+    addBlockHotspots(block, element);
     registerLinkedLayoutBlock(element, block);
     bindLinkedBlockEvents(element, block);
     return element;
@@ -4686,14 +6073,8 @@ function createOfficialLayoutBlockElement(block, blockKey, task) {
 function officialLayoutRenderContext(task) {
     return [
         task?.id || '',
-        sourceRenderToken,
-        currentZoom,
         currentLanguage,
-        els.ignoreNumberSwitch.checked,
-        els.ignoreHeaderSwitch.checked,
-        els.ignoreFooterSwitch.checked,
-        Boolean(els.ignoreFootnoteSwitch?.checked),
-        Boolean(els.ignoreAsideSwitch?.checked)
+        ...ignoredLayoutLabels(task)
     ].join(':');
 }
 
@@ -4781,6 +6162,7 @@ function unlimitedOCRSourceBoundsForBox(bbox, pageWidth, pageHeight) {
 function collectOfficialRenderBlocks(task) {
     const blocks = [];
     const mergedTables = new Map();
+    const ignored = ignoredLayoutLabels(task);
     if (!Array.isArray(task?.ocrResults)) return blocks;
 
     task.ocrResults.forEach((pageResult, pageIndex) => {
@@ -4797,7 +6179,7 @@ function collectOfficialRenderBlocks(task) {
             if (!Array.isArray(bbox) || bbox.length < 4) return;
             const bounds = layoutCoordinateBoundsForBlock(pageResult, pruned, bbox);
             if (!bounds) return;
-            if (isIgnoredLayoutLabel(label)) return;
+            if (ignored.has(String(label).toLowerCase())) return;
             if (!String(content || '').trim() && !isVisualLayoutLabel(label)) return;
 
             const block = {
@@ -4834,25 +6216,11 @@ function collectOfficialRenderBlocks(task) {
     return blocks;
 }
 
-function isIgnoredLayoutLabel(label) {
-    const normalized = String(label || '').toLowerCase();
-    const ignored = new Set();
-    if (els.ignoreFootnoteSwitch?.checked) ignored.add('footnote');
-    if (els.ignoreAsideSwitch?.checked) ignored.add('aside_text');
-    if (els.ignoreNumberSwitch.checked) {
-        ignored.add('number');
-        ignored.add('page_number');
-        ignored.add('page_num');
-    }
-    if (els.ignoreHeaderSwitch.checked) {
-        ignored.add('header');
-        ignored.add('header_image');
-    }
-    if (els.ignoreFooterSwitch.checked) {
-        ignored.add('footer');
-        ignored.add('footer_image');
-    }
-    return ignored.has(normalized);
+// What the result was made with, so that it shows what copies and exports contain.
+function ignoredLayoutLabels(task) {
+    const { markdownIgnoreLabels } = task?.benchmark?.parsingSettings || currentParsingSettingsSnapshot();
+    const names = { number: ['page_number', 'page_num'], footnote: ['page_footnote'] };
+    return new Set((markdownIgnoreLabels || []).flatMap((label) => [label, ...(names[label] || [])]));
 }
 
 function isVisualLayoutLabel(label) {
@@ -4893,9 +6261,20 @@ function imageValueToSrc(value) {
 }
 
 function bindLinkedBlockEvents(element, block) {
-    const isOwnEvent = event => !event.target?.closest || event.target.closest('.layout-linked-block') === element;
-    const preview = event => { if (isOwnEvent(event)) activateLinkedBlock(element, block); };
-    const locate = event => { if (isOwnEvent(event)) activateLinkedBlock(element, block, { scrollSource: true }); };
+    linkedLayoutBlockByElement.set(element, block);
+    // Zooming links the same elements to redrawn pages.
+    if (boundLinkedElements.has(element)) return;
+    boundLinkedElements.add(element);
+    const linkedBlock = event => (!event.target?.closest || event.target.closest('.layout-linked-block') === element)
+        && linkedLayoutBlockByElement.get(element);
+    const preview = event => {
+        const current = linkedBlock(event);
+        if (current) activateLinkedBlock(element, current);
+    };
+    const locate = event => {
+        const current = linkedBlock(event);
+        if (current) activateLinkedBlock(element, current, { scrollSource: true });
+    };
     const deactivate = () => deactivateLinkedBlocks();
     element.addEventListener('mouseenter', preview);
     element.addEventListener('mouseover', preview);
@@ -4968,8 +6347,20 @@ function findPdfSourceTextBlock(text, hint, cursors) {
 function linkMarkdownToSourceBlocks(task) {
     clearSourceHighlight();
     clearSourceHotspots();
+    els.markdownView.querySelectorAll('.layout-linked-block').forEach((element) => {
+        element.classList.remove('layout-linked-block', 'active');
+        linkedLayoutBlockByElement.delete(element);
+    });
     linkedLayoutEntries = [];
+    const linkToken = ++sourceLinkToken;
     if (!task?.ocrResults?.length) return;
+    const pdf = currentPdf;
+    if (pdf && isOvisOCR3Task(task) && !pdfSourceTextIndexes.has(pdf)) {
+        indexPdfSourceText(pdf).then(() => {
+            if (linkToken === sourceLinkToken && pdf === currentPdf && getActiveTask() === task) linkMarkdownToSourceBlocks(task);
+        });
+        return;
+    }
 
     const blocks = collectLayoutBlocks(task);
     if (!blocks.length) return;
@@ -4988,21 +6379,17 @@ function linkMarkdownToSourceBlocks(task) {
 
     elements.forEach((element) => {
         const isImageBlock = isMarkdownImageBlock(element);
-        const text = normalizeMatchText(element.innerText || element.textContent || '');
+        const text = normalizeMatchText(blockText(element));
         if (!isImageBlock && text.length < 2) return;
 
         let match = isImageBlock
             ? findVisualLayoutBlock(element, blocks, usedVisualBlocks)
-            : isAlgorithmText(element.innerText || element.textContent || '')
-                ? findNextLayoutBlockByLabel(blocks, cursor, ['algorithm'])
-            : isFigureTitleText(element.innerText || element.textContent || '')
-                ? findNextLayoutBlockByLabel(blocks, cursor, ['figure_title'])
-            : findBestLayoutBlock(text, blocks, cursor);
+            : findBestLayoutBlock(text, blocks, cursor) || findCaptionLayoutBlock(text, blocks, cursor);
         const hint = match?.block || blocks[cursor];
         const nativeIndex = nativeIndexes?.get(hint?.page || 1);
         const authoritativeText = nativeIndex?.text.length >= Math.min(200,(pageTextLengths.get(hint?.page||1)||0)*0.4);
         if (!isImageBlock && element.tagName !== 'TABLE' && nativeIndex?.text && authoritativeText && !match?.block.sourceOrderVerified) {
-            const native = findPdfSourceTextBlock(element.innerText || element.textContent, hint, nativeCursors);
+            const native = findPdfSourceTextBlock(blockText(element), hint, nativeCursors);
             // Never present a guessed model box as a verified source-text location.
             if (!native) return;
             match = {index:match?.index ?? cursor,block:{label:'text',...match?.block,...native}};
@@ -5010,7 +6397,7 @@ function linkMarkdownToSourceBlocks(task) {
         if (!match) return;
         if (isImageBlock) usedVisualBlocks.add(match.index);
 
-        cursor = Math.max(cursor, match.index);
+        if (!match.guessed) cursor = Math.max(cursor, match.index);
         element.classList.add('layout-linked-block');
         element.dataset.layoutLabel = layoutLabelText(match.block.label, match.block);
         registerLinkedLayoutBlock(element, match.block);
@@ -5192,7 +6579,7 @@ function scrollSourceToLayoutBlock(block, behavior = 'auto') {
         els.sourceViewer.scrollTo({
             top: Math.max(targetTop, 0),
             left: Math.max(targetLeft, 0),
-            behavior
+            behavior: scrollBehavior(behavior)
         });
     });
     currentPage = Number(block.page || currentPage);
@@ -5222,7 +6609,7 @@ function collectMarkdownBlockElements(container) {
         if (element.closest('.empty-result')) return false;
         if (element.parentElement?.closest('li,table,pre,blockquote')) return false;
         if (element.tagName === 'DIV' && element.querySelector('h1,h2,h3,h4,h5,h6,p,li,table,pre,blockquote,div,section')) return false;
-        if (element.tagName === 'DIV' && !isMarkdownImageBlock(element) && !isFigureTitleText(element.innerText || element.textContent || '')) {
+        if (element.tagName === 'DIV' && !isMarkdownImageBlock(element) && !isFigureTitleText(blockText(element))) {
             return false;
         }
 
@@ -5230,7 +6617,7 @@ function collectMarkdownBlockElements(container) {
         const target = ['P', 'DIV'].includes(imageHost.tagName) && imageHost.querySelector('img') ? imageHost : element;
         if (seen.has(target)) return false;
 
-        const hasText = Boolean((target.innerText || target.textContent || '').trim());
+        const hasText = Boolean(target.textContent.trim());
         const hasImage = isMarkdownImageBlock(target);
         if (!hasText && !hasImage) return false;
 
@@ -5250,10 +6637,6 @@ function isFigureTitleText(value) {
     return /^Figure\s+\d+(?=\s|$|[:：])/i.test(String(value || '').trim());
 }
 
-function isAlgorithmText(value) {
-    return /^Algorithm\s+\d+(?=\s|$|[:：])/i.test(String(value || '').trim());
-}
-
 function findBestLayoutBlock(text, blocks, cursor) {
     let best = null;
     const start = Math.max(0, cursor - 1);
@@ -5269,12 +6652,17 @@ function findBestLayoutBlock(text, blocks, cursor) {
     return best;
 }
 
-function findNextLayoutBlockByLabel(blocks, cursor, labels) {
-    const wanted = new Set(labels);
-    const start = Math.max(0, cursor - 1);
-    for (let index = start; index < blocks.length; index += 1) {
-        if (wanted.has(String(blocks[index].label || '').toLowerCase())) {
-            return { index, block: blocks[index], score: 1 };
+// A caption is often recognized a little differently in the layout. Its number
+// tells it apart from a sentence such as "Figure 2 shows ...".
+function findCaptionLayoutBlock(text, blocks, cursor) {
+    const caption = /^(figure|fig|table|algorithm|图|表|算法)\s*(\d+(?:[-–]\d+)*)/.exec(text);
+    if (!caption) return null;
+    const numbered = new RegExp(`^${caption[1]}\\s*${caption[2]}(?![\\d–-])`);
+    const end = Math.min(blocks.length, cursor + 18);
+    for (let index = Math.max(0, cursor - 1); index < end; index += 1) {
+        const label = String(blocks[index].label || '').toLowerCase();
+        if (/title|caption|algorithm/.test(label) && numbered.test(blocks[index].text)) {
+            return { index, block: blocks[index], score: 1, guessed: true };
         }
     }
     return null;
@@ -5309,7 +6697,7 @@ function showSourceHighlight(block) {
 
     const box = document.createElement('div');
     box.className = 'source-highlight-box';
-    positionSourceOverlayBox(box, block, surface.element);
+    positionSourceOverlayBox(box, block);
     const label = document.createElement('span');
     label.className = 'source-highlight-label';
     label.textContent = layoutLabelText(block.label, block);
@@ -5322,27 +6710,15 @@ function showStreamingSourceHighlight(position) {
     clearSourceHighlight();
     const pageNumber = Math.max(1, Number(position?.pageNumber || 1));
     const surface = sourcePageSurface(pageNumber);
-    if (!surface?.element || !surface.layer) return;
+    if (!surface?.element || !surface.layer || !Array.isArray(position?.bbox)) return;
 
     const box = document.createElement('div');
     box.className = 'source-highlight-box source-highlight-box-streaming';
-    if (Array.isArray(position.bbox) && position.bbox.length >= 4) {
-        positionSourceOverlayBox(box, {
-            bbox: position.bbox,
-            pageWidth: Number(position.pageWidth || UNLIMITED_OCR_COORDINATE_SIZE),
-            pageHeight: Number(position.pageHeight || UNLIMITED_OCR_COORDINATE_SIZE)
-        }, surface.element);
-    } else {
-        const sourceWidth = surface.element.clientWidth || surface.element.width || surface.element.naturalWidth || surface.container.offsetWidth;
-        const sourceHeight = surface.element.clientHeight || surface.element.height || surface.element.naturalHeight || surface.container.offsetHeight;
-        const pageProgress = Math.min(Math.max(Number(position?.pageProgress || 0), 0), 1);
-        const bandHeight = Math.min(Math.max(sourceHeight * 0.08, 42), 86);
-        const top = Math.min(Math.max((pageProgress * sourceHeight) - (bandHeight / 2), 0), Math.max(sourceHeight - bandHeight, 0));
-        box.style.left = '0px';
-        box.style.top = `${top}px`;
-        box.style.width = `${sourceWidth}px`;
-        box.style.height = `${bandHeight}px`;
-    }
+    positionSourceOverlayBox(box, {
+        bbox: position.bbox,
+        pageWidth: Number(position.pageWidth || UNLIMITED_OCR_COORDINATE_SIZE),
+        pageHeight: Number(position.pageHeight || UNLIMITED_OCR_COORDINATE_SIZE)
+    });
 
     const label = document.createElement('span');
     label.className = 'source-highlight-label';
@@ -5352,18 +6728,14 @@ function showStreamingSourceHighlight(position) {
 }
 
 function showPPOCRSourceHighlight(line) {
-    if (!line?.box || !line.pageWidth || !line.pageHeight) return;
     clearSourceHighlight();
-    const surface = sourcePageSurface(line.sourcePage);
+    const block = ppocrSourceBlock(line);
+    const surface = block && sourcePageSurface(line.sourcePage);
     if (!surface) return;
 
     const box = document.createElement('div');
     box.className = 'source-highlight-box source-highlight-box-ocr';
-    positionSourceOverlayBox(box, {
-        bbox: line.box,
-        pageWidth: line.pageWidth,
-        pageHeight: line.pageHeight
-    }, surface.element);
+    positionSourceOverlayBox(box, block);
     surface.layer.appendChild(box);
 }
 
@@ -5372,8 +6744,8 @@ function clearSourceHighlight() {
 }
 
 function addPPOCRSourceHotspot(line, markdownElement, toolbar) {
-    if (!line?.box || !line.pageWidth || !line.pageHeight) return;
-    const surface = sourcePageSurface(line.sourcePage);
+    const block = ppocrSourceBlock(line);
+    const surface = block && sourcePageSurface(line.sourcePage);
     if (!surface) return;
 
     const hotspot = document.createElement('button');
@@ -5384,17 +6756,13 @@ function addPPOCRSourceHotspot(line, markdownElement, toolbar) {
     hotspot.dataset.page = String(line.sourcePage || '');
     hotspot.dataset.pageResultIndex = String(line.pageResultIndex ?? '');
     hotspot.dataset.lineIndex = String(line.index ?? '');
-    // Both layers cover the entire page. Reuse normalized coordinates so a
-    // responsive source image never leaves stale, pixel-sized click targets.
-    for (const key of ['left', 'top', 'width', 'height']) {
-        hotspot.style[key] = markdownElement.style[key];
-    }
+    positionSourceOverlayBox(hotspot, block);
 
-    const preview = () => {
-        activatePPOCRLine(markdownElement, toolbar, line, { scrollSource: false });
-    };
+    const preview = () => previewPPOCRLine(markdownElement, line);
     const locate = () => {
         scrollElementIntoContainer(markdownElement, els.markdownView, 'smooth');
+        // Moves on to the line, where the toolbar is one Tab away.
+        markdownElement.focus({ preventScroll: true });
         activatePPOCRLine(markdownElement, toolbar, line, { scrollSource: false });
     };
     hotspot.addEventListener('mouseenter', preview);
@@ -5413,7 +6781,7 @@ function addSourceHotspot(block, markdownElement) {
     hotspot.type = 'button';
     hotspot.className = 'source-link-hotspot';
     hotspot.setAttribute('aria-label', layoutLabelText(block.label, block));
-    positionSourceOverlayBox(hotspot, block, surface.element);
+    positionSourceOverlayBox(hotspot, block);
 
     const preview = () => activateLinkedBlock(markdownElement, block);
     const locate = () => activateLinkedBlock(markdownElement, block, { scrollMarkdown: true });
@@ -5449,14 +6817,13 @@ function sourcePageSurface(pageNumber = 1) {
     return null;
 }
 
-function positionSourceOverlayBox(element, block, sourceElement) {
+function positionSourceOverlayBox(element, block) {
     const [x1, y1, x2, y2] = block.bbox.map(Number);
-    const sourceWidth = sourceElement.clientWidth || sourceElement.width || sourceElement.naturalWidth;
-    const sourceHeight = sourceElement.clientHeight || sourceElement.height || sourceElement.naturalHeight;
-    element.style.left = `${(x1 / block.pageWidth) * sourceWidth}px`;
-    element.style.top = `${(y1 / block.pageHeight) * sourceHeight}px`;
-    element.style.width = `${((x2 - x1) / block.pageWidth) * sourceWidth}px`;
-    element.style.height = `${((y2 - y1) / block.pageHeight) * sourceHeight}px`;
+    // The layer covers the page, so percentages stay right when the page is resized.
+    element.style.left = `${(x1 / block.pageWidth) * 100}%`;
+    element.style.top = `${(y1 / block.pageHeight) * 100}%`;
+    element.style.width = `${((x2 - x1) / block.pageWidth) * 100}%`;
+    element.style.height = `${((y2 - y1) / block.pageHeight) * 100}%`;
     const quad = block.quad;
     if (x2 > x1 && y2 > y1 && Array.isArray(quad) && quad.length === 4
         && quad.every(point => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite))) {
@@ -5511,18 +6878,21 @@ function isElementMostlyVisible(element, container) {
     return elementRect.top >= containerRect.top - 20 && elementRect.top <= containerRect.bottom - 80;
 }
 
+function scrollBehavior(preferred) {
+    return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : preferred;
+}
+
 function scrollElementIntoContainer(element, container, behavior = 'smooth') {
     const elementRect = element.getBoundingClientRect();
     const containerRect = container.getBoundingClientRect();
     const offset = elementRect.top - containerRect.top;
     const centeredTop = container.scrollTop + offset - (container.clientHeight / 2) + (elementRect.height / 2);
-    container.scrollTo({ top: Math.max(centeredTop, 0), behavior });
+    container.scrollTo({ top: Math.max(centeredTop, 0), behavior: scrollBehavior(behavior) });
 }
 
 function layoutLabelText(label, context = null) {
     const raw = String(label || '').trim();
-    const nativeParser = String(context?.parser || context?.modelId || '').toLowerCase();
-    const parser = nativeParser === 'ovisocr3' ? OVIS_OCR_MODEL_ID : nativeParser;
+    const parser = parserId(context?.parser || context?.modelId);
     const normalized = parser === UNLIMITED_OCR_MODEL_ID ? raw.toLowerCase().replace(/^(?:cross_|append_)+/, '') : raw.toLowerCase();
     const labels = {
         abstract: '摘要',
@@ -5760,7 +7130,7 @@ function emptyDropZoneHtml() {
     return `
         <div class="drop-zone" id="drop-zone">
             <svg viewBox="0 0 24 24"><path d="M12 3v12M7 8l5-5 5 5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>
-            <h3>${escapeHtml(t('拖拽文件到这里'))}</h3>
+            <h3>${escapeHtml(t('拖拽或粘贴文件到这里'))}</h3>
             <p>${escapeHtml(t('支持 PDF、图片、PPT/PPTX、DOC/DOCX；PDF 会逐页解析。'))}</p>
             <button class="primary-button" id="browse-btn">${escapeHtml(t('选择文件'))}</button>
         </div>
@@ -5786,7 +7156,7 @@ function statusText(task) {
 function resultPaneTitle(task) {
     if (task.status === 'completed') return t('解析结果');
     if (task.status === 'processing') return t('解析中');
-    if (shouldResumeTask(task)) return t('解析中断');
+    if (shouldResumeTask(task)) return task.status === 'error' ? t('部分页面解析失败') : t('解析中断');
     if (task.status === 'error') return t('解析失败');
     return t('待解析');
 }
@@ -5808,6 +7178,12 @@ function emptyResultText(task) {
     if (shouldResumeTask(task)) return t('上次解析中断，点击“继续解析”从未完成页面恢复。');
     if (task.status === 'error') return t('解析失败：{detail}', { detail: task.error || t('未知错误') });
     return t('点击“开始解析”生成 Markdown 或 JSON 结果。');
+}
+
+// Only the text changes, so the pages that are finished stay untouched.
+function updateElapsedTime(task) {
+    const message = els.markdownView.querySelector(':scope > .empty-result');
+    if (message && getActiveTask() === task && activeResultView === 'markdown') message.textContent = emptyResultText(task);
 }
 
 function taskProgressSeconds(task) {
@@ -5839,6 +7215,14 @@ function getExtension(filename) {
 
 function initPdfBatchSizeSetting() {
     if (!els.pdfBatchSizeInput) return;
+    const saved = localStorage.getItem(PDF_BATCH_SIZE_STORAGE_KEY);
+    if (!localStorage.getItem(PDF_BATCH_RESTORED_STORAGE_KEY)) {
+        // Earlier versions reset every choice to 1 on the next visit. Go back to
+        // the recommended size once. A 1 chosen from now on is kept.
+        localStorage.setItem(PDF_BATCH_RESTORED_STORAGE_KEY, '1');
+        if (saved === '1') localStorage.removeItem(PDF_BATCH_EXPLICIT_STORAGE_KEY);
+    }
+    if (saved) els.pdfBatchSizeInput.value = String(clampPdfBatchSize(saved));
     syncPdfBatchSizeSetting();
 }
 
@@ -5914,10 +7298,8 @@ function getConfiguredPdfBatchSize() {
 }
 
 function getPdfBatchSizeForModel(modelId = selectedModelId) {
-    const model = availableModels.find((item) => item.id === modelId);
-    if (modelId === OVIS_OCR_MODEL_ID && model?.managed !== false) {
-        return Math.min(Number(model?.capabilities?.maxPages || 50), getConfiguredPdfBatchSize());
-    }
+    const maxPages = Number(availableModels.find((item) => item.id === modelId)?.capabilities?.maxPages) || 0;
+    if (maxPages > 0) return Math.min(maxPages, getConfiguredPdfBatchSize());
     if (modelId === UNLIMITED_OCR_MODEL_ID) {
         return Math.min(UNLIMITED_OCR_MAX_PDF_BATCH_SIZE, getConfiguredPdfBatchSize());
     }
@@ -5983,13 +7365,12 @@ function archiveOvisOriginalResult(task, result, batchId) {
     }
 }
 
-async function enhanceOvisDocument(task, signal = activeOcrAbortController?.signal, checkpoint = saveTask) {
+async function enhanceOvisDocument(task, signal, checkpoint = async () => {}) {
     const options = task.ovisOptions;
     const originalMarkdown = task.ovisResult?.originalMarkdown ?? task.markdown;
     task.ovisResult = {...(task.ovisResult || {}), originalMarkdown,
         enhancement: {status:'processing', warnings:[]}};
     task.ovisEnhancementStatus = 'processing';
-    await checkpoint(task);
     refreshTaskUi(task);
     try {
         const pageResults = [...task.ocrResults].sort((a,b) => a.sourcePage-b.sourcePage).map((page) => ({
@@ -6007,7 +7388,7 @@ async function enhanceOvisDocument(task, signal = activeOcrAbortController?.sign
         const response = await apiFetch(modelApiUrl(getTaskModel(task)),{method:'POST',body:form,signal});
         if (!response.ok) throw new Error(await responseErrorText(response));
         const result = await response.json();
-        if (!result.enhancement || typeof result.markdown !== 'string') throw new Error('跨页重建服务未返回完整结果，请更新模型服务');
+        if (!result.enhancement || typeof result.markdown !== 'string') throw new Error(t('跨页重建服务未返回完整结果，请更新模型服务'));
         const prepared = prepareBatchResult(result,`${task.id}_enhanced`,{},task);
         task.markdown = prepared.markdown;
         Object.assign(task.images, prepared.images);
@@ -6015,13 +7396,13 @@ async function enhanceOvisDocument(task, signal = activeOcrAbortController?.sign
         task.ovisResult.enhancement = result.enhancement;
         task.ovisEnhancementStatus = result.enhancement.status;
         task.updatedAt = Date.now();
-        await checkpoint(task);
-        if (result.enhancement.status !== 'complete') throw new Error('跨页表格重建部分完成，原始逐页结果已保留，可单独重试增强阶段');
+        await checkpoint();
+        if (result.enhancement.status !== 'complete') throw new Error(t('跨页表格重建部分完成，原始逐页结果已保留，可单独重试增强阶段'));
     } catch (error) {
         task.ovisResult.enhancement = {...task.ovisResult.enhancement, status:'partial',
             warnings:[...(task.ovisResult.enhancement.warnings || []), {message:error.message}]};
         task.ovisEnhancementStatus = 'partial';
-        await checkpoint(task);
+        await checkpoint();
         throw error;
     }
 }

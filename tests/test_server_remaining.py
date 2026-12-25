@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 from fastapi import HTTPException
+from starlette.requests import Request
 from fastapi.testclient import TestClient
 from PIL import Image
 from pypdf import PdfWriter
@@ -136,7 +137,14 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
             patch.object(self.server, "MODEL_CATALOG_ENV", "invalid"),
             patch.dict(os.environ, {"PANDOCR_MODEL_CATALOG": "invalid"}),
         ):
-            self.assertEqual(self.server.parse_model_catalog(), ["paddleocr-vl-1.8"])
+            with self.assertRaisesRegex(RuntimeError, "names no known model"):
+                self.server.parse_model_catalog()
+        with (
+            patch.object(self.server, "MODEL_CATALOG_ENV", "PP-OCRv6, typo; ovisocr3"),
+            self.assertLogs(self.server.logger, "WARNING") as logs,
+        ):
+            self.assertEqual(self.server.parse_model_catalog(), ["pp-ocrv6", "ovisocr2"])
+        self.assertIn("typo", logs.output[0])
 
     async def test_remaining_runtime_branches(self):
         with patch.object(self.server, "docker_image_name_for", return_value="image"):
@@ -204,18 +212,6 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
             await self.server.wait_unlimited_ocr_adapter_http(10)
         sleep.assert_awaited_once()
 
-        with (
-            patch.object(
-                self.server,
-                "model_runtime_status",
-                new=AsyncMock(return_value={"running": False}),
-            ),
-            patch.object(self.server, "save_runtime_settings") as save,
-            patch.object(self.server, "unlimited_ocr_runtime_backend", "transformers"),
-        ):
-            await self.server.activate_unlimited_ocr_backend("sglang")
-        save.assert_called_once_with({"unlimitedOcrBackend": "sglang"})
-
     async def test_origin_auth_and_root_endpoint_branches(self):
         self.assertEqual(self.server.normalize_origin("not-an-origin"), "")
         self.assertEqual(self.server.normalize_origin("http://[bad"), "")
@@ -234,8 +230,6 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
             "client": ("client", 123),
             "query_string": b"",
         }
-        from starlette.requests import Request
-
         request = Request(scope)
         with patch.object(self.server, "ENFORCE_ORIGIN_CHECK", False):
             self.assertTrue(self.server.request_origin_is_allowed(request))
@@ -429,8 +423,9 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
             writer = PdfWriter()
             with empty_pdf.open("wb") as stream:
                 writer.write(stream)
-            with self.assertRaisesRegex(ValueError, "no pages"):
+            with self.assertRaises(HTTPException) as empty:
                 self.server.extract_pdf_pages(empty_pdf, 1, 1)
+            self.assertEqual(empty.exception.status_code, 400)
 
     async def test_task_source_metadata_invalid_metadata_and_server_error(self):
         task_id = "task_source_meta"
@@ -469,60 +464,21 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
         await self.server.delete_task(task_id)
         self.assertFalse(task_dir.exists())
 
-    async def test_conversion_success_and_all_runtime_failures(self):
-        import subprocess
-        async def perform(run_side_effect, create_pdf=False):
-            upload = UploadFile(file=io.BytesIO(b"doc"), filename="sample.docx")
-
-            def runner(command, **kwargs):
-                if isinstance(run_side_effect, Exception):
-                    raise run_side_effect
-                if create_pdf:
-                    Path(command[-1]).with_suffix(".pdf").write_bytes(
-                        b"%PDF-result"
-                    )
-                return run_side_effect
-
-            with (
-                patch.object(self.server.shutil, "which", return_value="/usr/bin/soffice"),
-                patch.object(subprocess, "run", side_effect=runner),
-            ):
-                return await self.server.convert_to_pdf(upload)
-
-        success = await perform(SimpleNamespace(returncode=0, stderr=""), create_pdf=True)
-        self.assertEqual(success.body, b"%PDF-result")
-
-        with self.assertRaises(HTTPException) as failed:
-            await perform(SimpleNamespace(returncode=1, stderr="conversion failed"))
-        self.assertIn("conversion failed", failed.exception.detail)
-
-        with self.assertRaises(HTTPException) as no_pdf:
-            await perform(SimpleNamespace(returncode=0, stderr=""))
-        self.assertEqual(no_pdf.exception.detail, "PDF file not generated")
-
-        with self.assertRaises(HTTPException) as timeout:
-            await perform(subprocess.TimeoutExpired("soffice", 180))
-        self.assertEqual(timeout.exception.status_code, 504)
-        self.assertEqual(timeout.exception.detail, "File conversion timed out")
-
-        with patch.object(self.server.shutil, "which", side_effect=RuntimeError("probe failed")):
-            upload = UploadFile(file=io.BytesIO(b"doc"), filename="sample.docx")
-            with self.assertRaises(RuntimeError):
+    async def test_unexpected_conversion_errors_are_logged_but_not_shown(self):
+        upload = UploadFile(file=io.BytesIO(b"doc"), filename="sample.docx")
+        with (
+            patch.object(self.server, "OFFICE_CONVERTER_URL", ""),
+            patch.object(self.server, "find_soffice", return_value="soffice"),
+            patch.object(self.server, "convert_upload", side_effect=RuntimeError("write crashed")),
+            patch.object(self.server.logger, "exception") as logged,
+        ):
+            with self.assertRaises(HTTPException) as conversion:
                 await self.server.convert_to_pdf(upload)
+        self.assertEqual(conversion.exception.status_code, 500)
+        self.assertNotIn("write crashed", conversion.exception.detail)
+        logged.assert_called_once()
 
     async def test_parsing_helpers_cover_all_value_shapes(self):
-        self.assertFalse(self.server.parse_bool(None))
-        self.assertTrue(self.server.parse_bool(None, True))
-        self.assertTrue(self.server.parse_bool(True))
-        self.assertTrue(self.server.parse_bool(" yes "))
-        self.assertFalse(self.server.parse_bool("no"))
-        self.assertIsNone(self.server.parse_optional_float(""))
-        self.assertEqual(self.server.parse_optional_float("1.5"), 1.5)
-        self.assertIsNone(self.server.parse_optional_int(None))
-        self.assertEqual(self.server.parse_optional_int("2"), 2)
-        self.assertIsNone(self.server.parse_optional_string(""))
-        self.assertEqual(self.server.parse_optional_string(3), "3")
-
         self.assertEqual(self.server.parse_markdown_ignore_labels(None), [])
         self.assertEqual(self.server.parse_markdown_ignore_labels(["a", 2]), ["a", "2"])
         self.assertEqual(self.server.parse_markdown_ignore_labels("  "), [])
@@ -1061,7 +1017,6 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response_value.status_code, 404)
 
     async def test_final_server_lines_and_http_exception_branches(self):
-        from starlette.requests import Request
 
         scope = {
             "type": "http",
@@ -1108,23 +1063,8 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
                     encoding="utf-8",
                 )
                 (source_dir / "source.bin").write_bytes(b"source")
-                task = await self.server.get_task(source_id)
+                task = json.loads((await self.server.get_task(source_id)).body)
                 self.assertEqual(task["sourceUrl"], f"/api/tasks/{source_id}/source")
-
-        upload = UploadFile(file=io.BytesIO(b"doc"), filename="sample.docx")
-        with (
-            patch.object(self.server.shutil, "which", return_value="/usr/bin/soffice"),
-            patch.object(
-                self.server,
-                "write_upload_to_path",
-                new=AsyncMock(side_effect=RuntimeError("write crashed")),
-            ),
-            patch.object(self.server.logger, "exception"),
-        ):
-            with self.assertRaises(HTTPException) as conversion:
-                await self.server.convert_to_pdf(upload)
-        self.assertEqual(conversion.exception.detail, "Office conversion failed")
-        self.assertEqual(str(conversion.exception.__cause__), "write crashed")
 
         multipart_result = {"layoutParsingResults": [], "markdown": "ok", "images": {}}
         with patch.object(
@@ -1276,18 +1216,6 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
 
         context = self.server.make_docker_build_context("paddleocr-ocr-api")
         self.assertTrue(context)
-        with (
-            patch.object(self.server, "docker_image_exists", new=AsyncMock(return_value=False)),
-            patch.object(self.server, "make_docker_build_context", return_value=b"context"),
-            patch.object(
-                self.server,
-                "docker_api_request",
-                new=AsyncMock(return_value=response(200, text="")),
-            ) as request_mock,
-        ):
-            await self.server.docker_build_image("unlimited-ocr-api")
-        self.assertNotIn("buildargs=", request_mock.await_args.args[1])
-
         with patch.object(
             self.server,
             "docker_inspect_self",
@@ -1302,7 +1230,7 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertEqual(
                 await self.server.docker_host_repo_root(),
-                str(Path("/host/server.py").parent),
+                "/host",
             )
 
         with patch.object(self.server, "model_control_available", return_value=False):
@@ -1356,31 +1284,6 @@ class ServerRemainingTests(unittest.IsolatedAsyncioTestCase):
             patch.object(self.server.asyncio, "create_task", side_effect=create_task),
         ):
             await self.server.schedule_model_runtime_activation("target")
-
-        from starlette.requests import Request
-
-        request = Request(
-            {
-                "type": "http",
-                "method": "POST",
-                "path": "/api/test",
-                "headers": [],
-                "scheme": "http",
-                "server": ("testserver", 80),
-                "client": ("client", 1),
-                "query_string": b"",
-            }
-        )
-
-        async def call_next(_request):
-            return self.server.Response(content=b"ok")
-
-        with (
-            patch.object(self.server, "API_TOKEN", ""),
-            patch.object(self.server, "MAX_REQUEST_BYTES", 100),
-        ):
-            result = await self.server.enforce_request_security(request, call_next)
-        self.assertEqual(result.body, b"ok")
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()

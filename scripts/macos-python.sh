@@ -103,3 +103,37 @@ select_supported_macos_python() {
   echo "Install Python 3.13, or set PYTHON_BIN to a compatible interpreter." >&2
   return 1
 }
+
+require_apple_silicon() {
+  if [[ "$(uname -s)" != "Darwin" || "$(uname -m)" != "arm64" ]]; then
+    echo "$1 requires macOS on Apple Silicon (arm64)."
+    exit 1
+  fi
+}
+
+prepare_macos_venv() {
+  # prepare_macos_venv FOLDER [PYTHON]
+  # Make sure that the folder has an environment whose Python works. Its commands
+  # are always run as "FOLDER/bin/python -m ...": the scripts in FOLDER/bin contain
+  # the old path after the project was moved. A Python that was removed or
+  # upgraded leaves a broken link, and then the environment is made again.
+  local venv="$1" base
+  if [[ "${PANDOCR_ONE_CLICK_FORCE_SETUP:-0}" != 1 ]] && is_supported_macos_python "$venv/bin/python"; then
+    echo "Using the virtual environment $venv (Python $(python_minor_version "$venv/bin/python"))"
+    return 0
+  fi
+  if [[ -d "$venv" && ! -f "$venv/pyvenv.cfg" && -n "$(ls -A "$venv")" ]]; then
+    echo "$venv is not a virtual environment. Choose another folder, or empty it." >&2
+    return 1
+  fi
+  if [[ -n "${2:-}" ]] && is_supported_macos_python "$2"; then
+    base="$2"
+  else
+    select_supported_macos_python "$venv/bin/python" || return 1
+    base="$PYTHON_BIN"
+  fi
+  # The Python of an environment may be the one that is replaced, so use its original.
+  base="$("$base" -c 'import sys; print(getattr(sys, "_base_executable", None) or sys.executable)')"
+  echo "Creating the virtual environment $venv (Python $(python_minor_version "$base"))"
+  "$base" -m venv --clear "$venv"
+}

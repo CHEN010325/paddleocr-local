@@ -1,7 +1,6 @@
 name: Showcase or hardware report
 description: Share a successful workflow, benchmark, hardware result, or integration
 title: "[Showcase] "
-labels: [showcase]
 body:
   - type: markdown
     attributes:

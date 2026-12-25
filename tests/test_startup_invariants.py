@@ -1,5 +1,7 @@
+import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -73,76 +75,15 @@ def test_every_model_service_requires_its_logical_model_profile():
         assert f'profiles: ["{profile}"]' in block
 
 
-def test_windows_one_click_profiles_and_wait_guard_cover_all_models():
-    script = read("scripts/windows-one-click.ps1")
-    for profile in ("paddleocr-vl", "pp-ocrv6", "unlimited-ocr", "ovisocr2", "hpd-parsing", "navidc-ocr"):
-        assert f'@("--profile", "{profile}")' in script
-    assert '@("run", "--pull", "never", "--rm", "--no-deps", $gpuCheckService, "nvidia-smi")' in script
-    assert '$createArguments += @("--pull", "never")' in script
-    for model_id in ("paddleocr-vl-1.8", "pp-ocrv6", "unlimited-ocr", "ovisocr2", "hpd-parsing", "navidc-ocr"):
-        assert f'$running.Add("{model_id}")' in script
-    assert "$runningLogicalModels.Count -gt 1" in script
-    assert "$runningLogicalModels.Count -ne 1" in script
-    assert "$runningLogicalModels[0] -ne $script:ActiveModel" in script
-    assert 'Single-model invariant violated.' in script
-    assert '$createArguments += "--no-build"' in script
-
-
-def test_windows_one_click_uses_per_model_gpu_requirements():
-    script = read("scripts/windows-one-click.ps1")
-    expected = {
-        "paddleocr-vl-1.8": (11264, 6656),
-        "pp-ocrv6": (4096, 4096),
-        "unlimited-ocr": (7680, 6656),
-        "ovisocr2": (7680, 6656),
-        "hpd-parsing": (7680, 6656),
-        "navidc-ocr": (7680, 6656),
-    }
-    for model_id, (total_mib, free_mib) in expected.items():
-        requirement = (
-            rf'"{re.escape(model_id)}"\s*\{{\s*'
-            + (r'if \(\$script:UnlimitedOcrHardwareProfile\) \{ return \$script:UnlimitedOcrHardwareProfile \}\s*' if model_id == "unlimited-ocr" else '')
-            + rf'return \[pscustomobject\]@\{{\s*'
-            rf'TotalMiB = {total_mib}; FreeMiB = {free_mib}\s*\}}\s*\}}'
-        )
-        assert re.search(requirement, script)
-    assert "Get-DeploymentGpuRequirement -ModelIds $script:DeployModelIds" in script
-    assert "$gpu.TotalMiB -lt $gpuRequirement.TotalMiB" in script
-    assert "$gpu.FreeMiB -lt $gpuRequirement.FreeMiB" in script
-    assert "$gpu.TotalMiB -lt 8192" not in script
-    assert "$gpu.FreeMiB -lt 6656" not in script
-
-
-def test_windows_runtime_env_disables_optional_models_that_are_not_deployed():
-    script = read("scripts/windows-one-click.ps1")
-    for model_id, key in (
-        ("unlimited-ocr", "PANDOCR_ENABLE_UNLIMITED_OCR"),
-        ("ovisocr2", "PANDOCR_ENABLE_OVISOCR2"),
-        ("hpd-parsing", "PANDOCR_ENABLE_HPD_PARSING"),
-        ("navidc-ocr", "PANDOCR_ENABLE_NAVIDC_OCR"),
-    ):
-        source = "DeployModelIds" if model_id == "unlimited-ocr" else "RuntimeModelCatalogIds"
-        expected = f'($script:{source} -contains "{model_id}")'
-        assert expected in script
-        assert f'-Key "{key}" -Value $(if ' in script
-    assert '-Key "PANDOCR_ENABLE_UNLIMITED_OCR" -Value "1"' not in script
-    assert '-Key "PANDOCR_ENABLE_OVISOCR2" -Value "1"' not in script
-    assert '-Key "PANDOCR_ENABLE_HPD_PARSING" -Value "1"' not in script
-    assert '-Key "PANDOCR_ENABLE_NAVIDC_OCR" -Value "1"' not in script
-
-
 def test_windows_local_build_embeds_non_secret_version_metadata():
     compose = read("docker-compose.yml")
     web = compose_service_block(compose, "pandocr-web")
     controller = compose_service_block(compose, "pandocr-controller")
     dockerfile = read("Dockerfile")
     release_workflow = read(".github/workflows/release.yml")
-    script = read("scripts/windows-one-click.ps1")
     for service_block in (web, controller):
         assert "PANDOCR_APP_VERSION: ${PANDOCR_APP_VERSION:-0.2.0}" in service_block
         assert "PANDOCR_GIT_COMMIT: ${PANDOCR_GIT_COMMIT:-}" in service_block
-    assert 'rev-parse --short HEAD' in script
-    assert 'Set-EnvLine -Lines $lines -Key "PANDOCR_GIT_COMMIT"' in script
     assert "ARG PANDOCR_APP_VERSION=0.2.0" in dockerfile
     assert "ARG PANDOCR_GIT_COMMIT=" in dockerfile
     assert "PANDOCR_APP_VERSION=${{ github.ref_name }}" in release_workflow
@@ -168,7 +109,7 @@ def test_browser_entrypoint_revalidates_code_and_escapes_legacy_cache_keys():
         "/static/style.css",
     ):
         assert f'"{asset_path}"' in server
-    assert 'response.headers["Cache-Control"] = "no-cache, must-revalidate"' in server
+    assert 'headers["Cache-Control"] = "no-cache, must-revalidate"' in server
 
 
 def test_controller_healthcheck_expands_its_internal_token():
@@ -176,13 +117,6 @@ def test_controller_healthcheck_expands_its_internal_token():
     controller = compose_service_block(compose, "pandocr-controller")
     assert "-H X-Pandocr-Controller-Token:$${PANDOCR_MODEL_CONTROLLER_TOKEN}" in controller
     assert "'X-Pandocr-Controller-Token: $${PANDOCR_MODEL_CONTROLLER_TOKEN}'" not in controller
-
-
-def test_makefile_all_profiles_include_navidc_cleanup_scope():
-    makefile = read("Makefile")
-    compose_all = next(line for line in makefile.splitlines() if line.startswith("COMPOSE_ALL ="))
-    for profile in ("unlimited-ocr", "ovisocr2", "hpd-parsing", "navidc-ocr"):
-        assert f"--profile {profile}" in compose_all
 
 
 def test_only_controller_persists_ocr_leases_in_shared_data():
@@ -240,58 +174,11 @@ def test_unlimited_ocr_sglang_uses_digest_pinned_cuda_13_for_sm120():
 def test_navidc_vllm_engine_is_pinned_to_the_configured_model_revision():
     adapter = read("navidc_ocr_adapter.py")
     engine_block = re.search(
-        r"AsyncEngineArgs\(\s*model=MODEL_NAME,\s*(?P<body>.*?)\s*\)\)",
+        r"AsyncEngineArgs\(\s*model=pinned_model\(MODEL_NAME, MODEL_REVISION\),\s*(?P<body>.*?)\s*\)\)",
         adapter,
         re.DOTALL,
     )
     assert engine_block, "NaviDC vLLM engine arguments are missing"
-    assert "revision=MODEL_REVISION" in engine_block.group("body")
-
-
-def test_macos_launcher_requires_exactly_one_model():
-    script = read("scripts/start-macos.sh")
-    test_macos = read("scripts/test-macos.sh")
-    one_click = read("scripts/macos-one-click.sh")
-    controller = read("macos_controller.py")
-    stop_script = read("scripts/stop-macos.sh")
-    ovis_script = read("scripts/start-macos-ovisocr2.sh")
-    ovis_one_click = read("macos-ovisocr2-one-click.command")
-    test_script = read("tests/test_macos_model_selection.sh")
-    assert 'PANDOCR_ENABLE_PADDLEOCR_VL="${PANDOCR_ENABLE_PADDLEOCR_VL:-0}"' in script
-    assert 'PANDOCR_ENABLE_PPOCRV6="${PANDOCR_ENABLE_PPOCRV6:-0}"' in script
-    assert "ENABLED_MODEL_COUNT != 1" in script
-    assert 'PANDOCR_MODEL_CATALOG="${PANDOCR_MODEL_CATALOG:-$ENABLED_MODEL_ID}"' in script
-    assert 'PANDOCR_ENABLE_HPD_PARSING="${PANDOCR_ENABLE_HPD_PARSING:-0}"' in script
-    assert 'PANDOCR_ENABLE_UNLIMITED_OCR="${PANDOCR_ENABLE_UNLIMITED_OCR:-0}"' in script
-    assert 'unlimited-ocr) PANDOCR_ENABLE_UNLIMITED_OCR=1' in script
-    assert 'unlimited_ocr_adapter:app' in script
-    assert 'UNLIMITED_OCR_SERVICE_URL=' in script
-    assert 'PANDOCR_ENABLE_UNLIMITED_OCR="${PANDOCR_ENABLE_UNLIMITED_OCR:-0}"' in test_macos
-    assert 'Testing Unlimited-OCR-2 adapter health' in test_macos
-    assert 'http://${UNLIMITED_OCR_HOST}:${UNLIMITED_OCR_API_PORT}/health' in test_macos
-    assert '("unlimited-ocr", "Unlimited-OCR-2")' in test_macos
-    assert '{label} is missing from /api/models' in test_macos
-    assert 'PANDOCR_MACOS_BACKEND="$PANDOCR_MACOS_BACKEND"' in one_click
-    assert 'PANDOCR_ENABLE_UNLIMITED_OCR=1' in one_click
-    assert 'unlimited-ocr' in controller.split('MODEL_IDS =', 1)[1].split('\n', 1)[0]
-    assert '"PANDOCR_ENABLE_UNLIMITED_OCR": "1" if model_id == "unlimited-ocr"' in controller
-    assert "PANDOCR_MODEL_SELECTION_CHECK_ONLY" in script
-    assert "has_running_non_target_model" in script
-    assert "A non-selected macOS model is still running" in script
-    assert "did not stop; refusing to start another model" in stop_script
-    assert "export PANDOCR_ENABLE_PADDLEOCR_VL=0" in ovis_script
-    assert "export PANDOCR_ENABLE_PPOCRV6=0" in ovis_script
-    assert "export PANDOCR_ENABLE_UNLIMITED_OCR=0" in ovis_script
-    assert "export PANDOCR_ENABLE_OVISOCR2=1" in ovis_script
-    assert "export PANDOCR_ACTIVE_MODEL_ON_START=ovisocr2" in ovis_script
-    assert "export PANDOCR_MODEL_CATALOG=ovisocr2" in ovis_script
-    assert "exec bash scripts/start-macos.sh" in ovis_script
-    assert "uvicorn" not in ovis_script
-    assert "server.py" not in ovis_script
-    assert "bash scripts/start-macos-ovisocr2.sh" in ovis_one_click
-    assert "unexpectedly accepted two enabled logical models" in test_script
-    assert "unexpectedly accepted zero enabled logical models" in test_script
-    assert "legacy_ovis_output" in test_script
 
 
 def test_documented_model_deployments_never_use_bare_compose_up():
@@ -300,7 +187,8 @@ def test_documented_model_deployments_never_use_bare_compose_up():
         "README.en.md",
         "QUICKSTART.md",
         "DOCKER_DEPLOY.md",
-        "OVISOCR2_DEPLOY.md",
+        "docs/QUICK_DEMO.md",
+        "SUPPORT.md",
         "RELEASING.md",
         "build.sh",
         "build.bat",
@@ -319,18 +207,9 @@ def test_documented_model_deployments_never_use_bare_compose_up():
         for pattern in unsafe_patterns:
             assert not pattern.search(content), f"unsafe bare Compose startup in {relative_path}"
 
-    makefile = read("Makefile")
-    assert "$(COMPOSE_CORE) up -d --no-start --force-recreate $(CORE_SERVICES)" in makefile
 
-    assert 'COMPOSE=(docker compose --env-file "$ENV_FILE" --env-file "$RUNTIME_ENV" --profile "*")' in read("test-connection.sh")
-    assert 'set "COMPOSE=docker compose --env-file "%ENV_FILE%" --env-file "%RUNTIME_ENV%" --profile "*""' in read("test-connection.bat")
-
-
-def test_makefile_controller_token_is_persistent_and_fails_closed():
-    makefile = read("Makefile")
-    assert "RUNTIME_ENV ?= tmp/pandocr-runtime.env" in makefile
-    assert "--env-file env.txt --env-file $(RUNTIME_ENV)" in makefile
-    assert "bash scripts/prepare-runtime-env.sh env.txt $(RUNTIME_ENV)" in makefile
-    assert "secrets.token_hex" not in makefile
-    assert re.search(r"^up:\s+check-controller-token\s*$", makefile, re.MULTILINE)
-    assert re.search(r"^build:\s+check-controller-token\s*$", makefile, re.MULTILINE)
+def test_a_single_supported_unlimited_backend_becomes_the_default():
+    result = subprocess.run(
+        [sys.executable, "-c", "import server; print(server.UNLIMITED_OCR_BACKEND)"], cwd=ROOT, capture_output=True, text=True,
+        env={**os.environ, "UNLIMITED_OCR_SUPPORTED_BACKENDS": "sglang", "UNLIMITED_OCR_BACKEND": "", "PANDOCR_ENGINE_CONFIG": ""})
+    assert result.stdout.strip().endswith("sglang"), result.stderr

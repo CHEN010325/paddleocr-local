@@ -3,12 +3,14 @@ import mimetypes
 from ovisocr3_config import resolve_model_settings, ovis_env
 import asyncio
 import base64
+import hashlib
 import httpx
-import tempfile
 import threading
 import shutil
+import errno
 import io
 import inspect
+import ipaddress
 import json
 import math
 import re
@@ -18,10 +20,13 @@ import secrets
 import uuid
 import contextlib
 import tarfile
-from contextlib import asynccontextmanager
+import tempfile
+import ssl
+from collections import deque
+from functools import lru_cache
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
 from pathlib import Path, PureWindowsPath
-from PIL import Image
 from typing import List, Literal, Optional, Union
 from urllib.parse import quote, urlsplit
 from fastapi import FastAPI, HTTPException, File, UploadFile, Query, Request
@@ -29,14 +34,20 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, Response, JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field, field_validator, ValidationError
-from ocr_engines import document_result, load_engine_settings, engine_status, recognize
-from ocr_pages import page_count as pdf_page_count, pdf_slice
-from office_conversion import checked_pdf, convert_document, office_extension
-from upload_io import read_upload_bytes, write_upload_to_path
+from starlette.datastructures import MutableHeaders
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, ValidationError
+from ocr_engines import document_result, engine_status, in_parts, load_engine_settings, recognize
+from ocr_pages import (
+    RequestLog, configure_logging, request_id_header,
+    image_to_pdf, is_pdf, normalize_input, page_count as pdf_page_count, pdf_pages, pdf_slice, select_pages,
+    until_disconnected,
+)
+from ocr_text_layer import source_rotation
+from office_conversion import checked_pdf, convert_upload, find_soffice, office_extension
+from upload_io import read_upload_bytes, upload_chunks, write_upload_to_path
 
 logger = logging.getLogger("pandocr")
-logging.basicConfig(level=os.getenv("PANDOCR_LOG_LEVEL", "INFO"))
+configure_logging(os.getenv("PANDOCR_LOG_LEVEL", ""))
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
@@ -68,32 +79,66 @@ def normalize_unlimited_ocr_backend(value: str | None, fallback: str | None = No
     raise HTTPException(status_code=400, detail=f"Unsupported Unlimited-OCR-2 backend. Use one of: {supported}.")
 
 
-def parse_positive_int_env(name: str, default: str) -> int:
+def env_number(name: str, default: str, kind=float):
+    """A number from the environment. Empty means not set; anything unreadable is reported by name."""
+    text = (os.getenv(name) or "").strip() or default
     try:
-        return max(1, int(os.getenv(name, default)))
+        value = kind(text)
+        if math.isfinite(value):
+            return value
     except ValueError:
-        return max(1, int(default))
+        pass
+    logger.warning("%s=%r is not a number; using %s", name, text, default)
+    return kind(default)
+
+
+def whole_number(name: str, text: str, default: int) -> int:
+    try:
+        return max(1, int(text))
+    except ValueError:
+        logger.warning("%s=%r is not a whole number; using %s", name, text, default)
+        return default
+
+
+def parse_positive_int_env(name: str, default: str) -> int:
+    return max(1, env_number(name, default, int))
 
 
 def parse_nonnegative_int_env(name: str, default: str) -> int:
-    try:
-        return max(0, int(os.getenv(name, default)))
-    except ValueError:
-        return max(0, int(default))
+    return max(0, env_number(name, default, int))
 
 
 def parse_positive_float_env(name: str, default: str) -> float:
-    try:
-        return max(0.001, float(os.getenv(name, default)))
-    except ValueError:
-        return max(0.001, float(default))
+    return max(0.001, env_number(name, default))
 
 
 def parse_nonnegative_float_env(name: str, default: str) -> float:
+    return max(0.0, env_number(name, default))
+
+
+def checkout_commit(root: Path) -> str:
+    """Commit of a source checkout, for installations that are not built as an image."""
     try:
-        return max(0.0, float(os.getenv(name, default)))
-    except ValueError:
-        return max(0.0, float(default))
+        head = (root / ".git" / "HEAD").read_text(encoding="utf-8").strip()
+        if not head.startswith("ref: "):
+            return head
+        reference = root / ".git" / head[5:]
+        if reference.is_file():
+            return reference.read_text(encoding="utf-8").strip()
+        packed = (root / ".git" / "packed-refs").read_text(encoding="utf-8").splitlines()
+        return next((line.split()[0] for line in packed if line.endswith(f" {head[5:]}")), "")
+    except OSError:
+        return ""
+
+
+@lru_cache(maxsize=1)
+def source_digest() -> str:
+    """Identifies the code that really runs. Mounted files can be newer than their image."""
+    digest = hashlib.sha256()
+    for name in ("server.py", "exporters.py", "ocr_pages.py", "static/app.js", "static/i18n.js", "static/index.html", "static/style.css"):
+        with contextlib.suppress(OSError):
+            digest.update((PROJECT_ROOT / name).read_bytes().replace(b"\r\n", b"\n"))
+    return digest.hexdigest()[:12]
 
 
 PADDLE_SERVICE_URL = os.getenv("PADDLE_SERVICE_URL", "http://localhost:8081/layout-parsing")
@@ -103,6 +148,8 @@ API_IMAGE_TAG_SUFFIX = os.getenv("API_IMAGE_TAG_SUFFIX", "paddleocr3.8-nvidia-gp
 VLM_IMAGE_DIGEST = os.getenv("VLM_IMAGE_DIGEST", "").strip()
 API_IMAGE_DIGEST = os.getenv("API_IMAGE_DIGEST", "").strip()
 PANDOCR_GPU_DEVICE_ID = os.getenv("PANDOCR_GPU_DEVICE_ID", "0")
+PADDLEOCR_VL_API_PORT = os.getenv("PADDLEOCR_VL_API_PORT", "8081")
+PPOCR_V6_API_PORT = os.getenv("PPOCR_V6_API_PORT", "8082")
 PADDLEOCR_VL_MODEL_NAME = os.getenv("PADDLEOCR_VL_MODEL_NAME", "PaddleOCR-VL-1.8-0.9B")
 PANDOCR_VLLM_MIN_TOTAL_MIB = os.getenv("PANDOCR_VLLM_MIN_TOTAL_MIB", "11264")
 PANDOCR_VLLM_MIN_REQUIRED_MIB = os.getenv("PANDOCR_VLLM_MIN_REQUIRED_MIB", "6656")
@@ -111,17 +158,19 @@ PANDOCR_VLLM_PREFERRED_MIB = os.getenv("PANDOCR_VLLM_PREFERRED_MIB", "8704")
 PANDOCR_VLLM_MAX_RATIO = os.getenv("PANDOCR_VLLM_MAX_RATIO", "0.88")
 PADDLE_OCR_SERVICE_URL = os.getenv("PADDLE_OCR_SERVICE_URL", "http://localhost:8082/ocr")
 PPOCR_V6_MODEL_NAME = os.getenv("PPOCR_V6_MODEL_NAME", "PP-OCRv6_medium")
-PADDLE_REQUEST_TIMEOUT = float(os.getenv("PADDLE_REQUEST_TIMEOUT", "3600"))
+PADDLE_REQUEST_TIMEOUT = parse_nonnegative_float_env("PADDLE_REQUEST_TIMEOUT", "3600")
 UNLIMITED_OCR_SERVICE_URL = os.getenv("UNLIMITED_OCR_SERVICE_URL", "http://localhost:8083/ocr")
 UNLIMITED_OCR_MODEL_NAME = os.getenv("UNLIMITED_OCR_MODEL_NAME", "baidu/Unlimited-OCR-2")
 UNLIMITED_OCR_MODEL_REVISION = os.getenv(
     "UNLIMITED_OCR_MODEL_REVISION", "9cf077c4b206e0e2a31879df937b0b0bcba3661c"
 )
 UNLIMITED_OCR_SERVED_MODEL_NAME = os.getenv("UNLIMITED_OCR_SERVED_MODEL_NAME", "Unlimited-OCR-2")
-UNLIMITED_OCR_BACKEND = normalize_unlimited_ocr_backend(os.getenv("UNLIMITED_OCR_BACKEND"), "transformers")
+UNLIMITED_OCR_BACKEND = os.getenv("UNLIMITED_OCR_BACKEND", "").strip().lower() or "transformers"
+if UNLIMITED_OCR_BACKEND not in UNLIMITED_OCR_SUPPORTED_BACKENDS:
+    _requested, UNLIMITED_OCR_BACKEND = UNLIMITED_OCR_BACKEND, min(UNLIMITED_OCR_SUPPORTED_BACKENDS)
+    logger.warning("UNLIMITED_OCR_BACKEND=%s is not in UNLIMITED_OCR_SUPPORTED_BACKENDS; using %s", _requested, UNLIMITED_OCR_BACKEND)
 UNLIMITED_OCR_PRELOAD = os.getenv("UNLIMITED_OCR_PRELOAD", "1")
 UNLIMITED_OCR_API_PORT = os.getenv("UNLIMITED_OCR_API_PORT", "8083")
-UNLIMITED_OCR_SGLANG_PORT = os.getenv("UNLIMITED_OCR_SGLANG_PORT", "10000")
 UNLIMITED_OCR_MEM_FRACTION_STATIC = os.getenv("UNLIMITED_OCR_MEM_FRACTION_STATIC", "0.65")
 UNLIMITED_OCR_CONTEXT_LENGTH = os.getenv("UNLIMITED_OCR_CONTEXT_LENGTH", "32768")
 UNLIMITED_OCR_REQUEST_TIMEOUT = os.getenv("UNLIMITED_OCR_REQUEST_TIMEOUT", "1200")
@@ -137,8 +186,9 @@ OVISOCR2_SERVICE_URL = ovis_env("SERVICE_URL", "http://localhost:8084/ocr")
 OVISOCR2_MODEL_NAME, OVISOCR2_MODEL_REVISION = resolve_model_settings()
 OVISOCR2_MODEL_REVISION = OVISOCR2_MODEL_REVISION or ''
 OVISOCR3_OUTPUT_FORMAT = ovis_env('OUTPUT_FORMAT', 'structured')
-OVISOCR3_BACKEND = ovis_env('BACKEND', 'vllm')
-OVISOCR3_ATTENTION_IMPLEMENTATION = ovis_env('ATTENTION_IMPLEMENTATION', 'auto')
+OVISOCR3_DOCKERFILE = ovis_env('DOCKERFILE', 'Dockerfile.ovisocr3')
+if OVISOCR3_DOCKERFILE not in {'Dockerfile.ovisocr3', 'Dockerfile.ovisocr3-transformers'}:
+    OVISOCR3_DOCKERFILE = 'Dockerfile.ovisocr3'
 OVISOCR2_API_PORT = ovis_env("API_PORT", "8084")
 OVISOCR2_KV_CACHE_MEMORY_MB = ovis_env("KV_CACHE_MEMORY_MB", "512")
 OVISOCR2_STARTUP_MEMORY_FRACTION = ovis_env("STARTUP_MEMORY_FRACTION", "0.50")
@@ -147,6 +197,10 @@ OVISOCR2_MAX_NUM_SEQS = ovis_env("MAX_NUM_SEQS", "1")
 OVISOCR2_MAX_TOKENS = ovis_env("MAX_TOKENS", "16384")
 OVISOCR2_PDF_DPI = ovis_env("PDF_DPI", "200")
 OVISOCR2_MAX_PAGES_PER_REQUEST = ovis_env("MAX_PAGES_PER_REQUEST", "50")
+OVISOCR3_PAGE_LIMITS = {
+    "maxPages": whole_number("OVISOCR3_MAX_PAGES_PER_REQUEST", OVISOCR2_MAX_PAGES_PER_REQUEST, 50),
+    "maxDocumentPages": whole_number("OVISOCR3_MAX_DOCUMENT_PAGES", ovis_env("MAX_DOCUMENT_PAGES", "400"), 400),
+}
 OVISOCR2_GDN_PREFILL_BACKEND = ovis_env("GDN_PREFILL_BACKEND", "triton")
 HPD_PARSING_SERVICE_URL = os.getenv("HPD_PARSING_SERVICE_URL", "http://localhost:8085/ocr")
 HPD_PARSING_MODEL_NAME = os.getenv("HPD_PARSING_MODEL_NAME", "PaddlePaddle/HPD-Parsing")
@@ -156,6 +210,10 @@ HPD_PARSING_IMAGE = os.getenv(
     "hpd-parsing-vllm:latest-nvidia-gpu@"
     "sha256:87496aa5dd702a7df6c70bb00c29d5bf8d1a0f0505d66b613fafa6f71cd72de2",
 )
+# The release Compose file sets these two to the published images.
+HPD_PARSING_ADAPTER_IMAGE = os.getenv("HPD_PARSING_ADAPTER_IMAGE", "").strip() or "pandocr-hpd-parsing-adapter:latest"
+NAVIDC_OCR_IMAGE = os.getenv("NAVIDC_OCR_IMAGE", "").strip() or "pandocr-navidc-ocr:latest"
+HF_ENDPOINT = os.getenv("HF_ENDPOINT", "").strip() or "https://huggingface.co"
 HPD_PARSING_API_PORT = os.getenv("HPD_PARSING_API_PORT", "8085")
 HPD_PARSING_SERVED_MODEL_NAME = os.getenv("HPD_PARSING_SERVED_MODEL_NAME", "HPD-Parsing")
 HPD_PARSING_MAX_TOKENS = os.getenv("HPD_PARSING_MAX_TOKENS", "8000")
@@ -179,8 +237,12 @@ NAVIDC_OCR_MAX_TOKENS = os.getenv("NAVIDC_OCR_MAX_TOKENS", "4096")
 NAVIDC_OCR_PDF_DPI = os.getenv("NAVIDC_OCR_PDF_DPI", "200")
 NAVIDC_OCR_MAX_PAGES_PER_REQUEST = os.getenv("NAVIDC_OCR_MAX_PAGES_PER_REQUEST", "50")
 NAVIDC_OCR_MAX_RENDER_PIXELS = os.getenv("NAVIDC_OCR_MAX_RENDER_PIXELS", "60000000")
+NAVIDC_OCR_GPU_MEMORY_UTILIZATION = os.getenv("NAVIDC_OCR_GPU_MEMORY_UTILIZATION", "").strip() or "auto"
 NAVIDC_OCR_DTYPE = os.getenv("NAVIDC_OCR_DTYPE", "bfloat16")
 NAVIDC_OCR_BACKEND = os.getenv("NAVIDC_OCR_BACKEND", "vllm-async-engine")
+UNLIMITED_OCR_SGLANG_CUDA_BASE_IMAGE = os.getenv("UNLIMITED_OCR_SGLANG_CUDA_BASE_IMAGE", "").strip() or (
+    "nvidia/cuda:13.0.2-cudnn-devel-ubuntu24.04@sha256:e071e85c52ad91fc9ea24158ff5330876b2d1a5c4ac83ccc6066976835873c01"
+)
 UNLIMITED_OCR_SGLANG_WHEEL_URL = os.getenv(
     "UNLIMITED_OCR_SGLANG_WHEEL_URL",
     "https://huggingface.co/baidu/Unlimited-OCR-2/resolve/9cf077c4b206e0e2a31879df937b0b0bcba3661c/wheel/sglang-0.5.20.dev10%2Bg8d62f5fb9c-py3-none-any.whl?download=true#sha256=a3f3e2c94e09de90b61b43d01475fd5d1aa818d16eec05204b8079c09c2ba70d",
@@ -201,14 +263,14 @@ CONTROLLER_OCR_LEASE_STORE_FILE = Path(
     )
 ).resolve()
 CONTROLLER_OCR_LEASE_STORE_VERSION = 1
-MAX_REQUEST_BYTES = int(float(os.getenv("PANDOCR_MAX_UPLOAD_MB", "512")) * 1024 * 1024)
+MAX_REQUEST_BYTES = int(parse_nonnegative_float_env("PANDOCR_MAX_UPLOAD_MB", "512") * 1024 * 1024)
 MAX_HTTP_BODY_BYTES = int(
-    float(os.getenv("PANDOCR_MAX_HTTP_BODY_MB", "0")) * 1024 * 1024
+    parse_nonnegative_float_env("PANDOCR_MAX_HTTP_BODY_MB", "0") * 1024 * 1024
 ) or (int(MAX_REQUEST_BYTES * 4 / 3) + 2 * 1024 * 1024 if MAX_REQUEST_BYTES > 0 else 0)
 PANDOCR_HOST = os.getenv("PANDOCR_HOST", "127.0.0.1")
-PANDOCR_PORT = int(os.getenv("PANDOCR_PORT", "8000"))
+PANDOCR_PORT = parse_positive_int_env("PANDOCR_PORT", "8000")
 APP_VERSION = os.getenv("PANDOCR_APP_VERSION", "0.2.0").strip() or "0.2.0"
-APP_COMMIT = os.getenv("PANDOCR_GIT_COMMIT", "").strip()
+APP_COMMIT = os.getenv("PANDOCR_GIT_COMMIT", "").strip() or checkout_commit(PROJECT_ROOT)
 MODEL_CONTROL_MODE = os.getenv("PANDOCR_MODEL_CONTROL", "docker").strip().lower()
 ENGINE_SETTINGS = load_engine_settings(os.getenv("PANDOCR_ENGINE_CONFIG", "").strip())
 EXTERNAL_ENGINES = {engine.id: engine for engine in ENGINE_SETTINGS.engines} if ENGINE_SETTINGS else {}
@@ -221,8 +283,8 @@ MANAGED_MODEL_ALIASES = {"paddleocr-vl-1.6": "paddleocr-vl-1.8", "ovisocr3": "ov
 MODEL_RUNTIME_STARTUP = os.getenv("PANDOCR_ACTIVE_MODEL_ON_START", "paddleocr-vl-1.8").strip()
 MODEL_RUNTIME_STARTUP = MANAGED_MODEL_ALIASES.get(MODEL_RUNTIME_STARTUP, MODEL_RUNTIME_STARTUP)
 DOCKER_SOCKET_PATH = os.getenv("PANDOCR_DOCKER_SOCKET", "/var/run/docker.sock")
-MODEL_SWITCH_TIMEOUT = float(os.getenv("PANDOCR_MODEL_SWITCH_TIMEOUT", "1200"))
-GPU_PREFLIGHT_CACHE_SECONDS = float(os.getenv("PANDOCR_GPU_PREFLIGHT_CACHE_SECONDS", "300"))
+MODEL_SWITCH_TIMEOUT = parse_positive_float_env("PANDOCR_MODEL_SWITCH_TIMEOUT", "1200")
+GPU_PREFLIGHT_CACHE_SECONDS = parse_nonnegative_float_env("PANDOCR_GPU_PREFLIGHT_CACHE_SECONDS", "300")
 GPU_RELEASE_TIMEOUT = parse_positive_float_env("PANDOCR_GPU_RELEASE_TIMEOUT", "60")
 GPU_RELEASE_STABLE_SAMPLES = parse_positive_int_env("PANDOCR_GPU_RELEASE_STABLE_SAMPLES", "3")
 GPU_RELEASE_SAMPLE_INTERVAL_SECONDS = (
@@ -230,6 +292,8 @@ GPU_RELEASE_SAMPLE_INTERVAL_SECONDS = (
 )
 GPU_RELEASE_TOLERANCE_MIB = parse_nonnegative_int_env("PANDOCR_GPU_RELEASE_TOLERANCE_MIB", "128")
 API_TOKEN = os.getenv("PANDOCR_API_TOKEN", "").strip()
+if not (API_TOKEN.isascii() and API_TOKEN.isprintable()):
+    raise RuntimeError("PANDOCR_API_TOKEN may contain only ASCII letters, digits and symbols")
 ENABLE_API_DOCS = parse_bool_env("PANDOCR_ENABLE_API_DOCS", "0")
 ENFORCE_ORIGIN_CHECK = parse_bool_env("PANDOCR_ENFORCE_ORIGIN_CHECK", "1")
 ENABLE_UNLIMITED_OCR = parse_bool_env("PANDOCR_ENABLE_UNLIMITED_OCR", "0")
@@ -253,6 +317,27 @@ CORS_ORIGINS = parse_csv_env(
     "PANDOCR_CORS_ORIGINS",
     f"http://localhost:{PANDOCR_PORT},http://127.0.0.1:{PANDOCR_PORT}",
 )
+
+
+# Names under which the workspace is reached besides those in PANDOCR_CORS_ORIGINS.
+ALLOWED_HOSTS = {name.lower() for name in parse_csv_env("PANDOCR_ALLOWED_HOSTS", "pandocr-web")}
+
+
+@lru_cache(maxsize=1)
+def _tls_context():
+    return ssl.create_default_context()
+
+
+def internal_client(timeout: float | None, **options) -> httpx.AsyncClient:
+    """Client for the user's own services.
+
+    They are never reached through a system proxy. Loading the certificate
+    store takes a noticeable time, so it is done once and not on every poll.
+    """
+    limits = httpx.Timeout(timeout, connect=min(timeout or 10, 10))
+    return httpx.AsyncClient(
+        timeout=limits, trust_env=False, verify=_tls_context(), headers=request_id_header(), **options,
+    )
 
 
 def load_runtime_settings() -> dict:
@@ -285,10 +370,17 @@ def initial_unlimited_ocr_backend() -> str:
 
 
 def parse_model_catalog() -> list[str]:
-    supported = {"paddleocr-vl-1.8", "pp-ocrv6", "unlimited-ocr", "ovisocr2", "hpd-parsing", "navidc-ocr"}
+    supported = ["paddleocr-vl-1.8", "pp-ocrv6", "unlimited-ocr", "ovisocr2", "hpd-parsing", "navidc-ocr"]
     if MODEL_CATALOG_ENV:
-        ids = [MANAGED_MODEL_ALIASES.get(model_id, model_id) for model_id in parse_csv_env("PANDOCR_MODEL_CATALOG", "")]
-        ids = [model_id for model_id in ids if model_id in supported]
+        ids = []
+        for item in re.split(r"[,;\s]+", MODEL_CATALOG_ENV.lower()):
+            model_id = MANAGED_MODEL_ALIASES.get(item, item)
+            if model_id in supported:
+                ids.append(model_id)
+            elif item:
+                logger.warning("PANDOCR_MODEL_CATALOG contains the unknown model %r. Known: %s", item, ", ".join(supported))
+        if not ids:
+            raise RuntimeError(f"PANDOCR_MODEL_CATALOG={MODEL_CATALOG_ENV!r} names no known model. Use some of: {', '.join(supported)}")
     else:
         ids = ["paddleocr-vl-1.8", "pp-ocrv6"]
         if ENABLE_UNLIMITED_OCR:
@@ -299,12 +391,7 @@ def parse_model_catalog() -> list[str]:
             ids.append("hpd-parsing")
         if ENABLE_NAVIDC_OCR:
             ids.append("navidc-ocr")
-
-    unique_ids = []
-    for model_id in ids:
-        if model_id not in unique_ids:
-            unique_ids.append(model_id)
-    return unique_ids or ["paddleocr-vl-1.8"]
+    return list(dict.fromkeys(ids))
 
 
 MODEL_CATALOG_IDS = parse_model_catalog()
@@ -359,6 +446,12 @@ MODEL_MINIMUM_FREE_MIB = {
     "navidc-ocr": 6656,
 }
 
+# PaddlePaddle ships its RTX 50 (compute capability 12) kernels in other images.
+PADDLE_GPU_LIMITS = {} if "sm120" in API_IMAGE_TAG_SUFFIX else {
+    "maximum_compute_capability": "11.99",
+    "other_images": "the images configured in env.txt",
+}
+
 MODEL_RUNTIME_CONFIG = {
     "paddleocr-vl-1.8": {
         "containers": ["paddleocr-vlm-server", "paddleocr-vl-api"],
@@ -370,10 +463,10 @@ MODEL_RUNTIME_CONFIG = {
             "minimum_free_mib": MODEL_MINIMUM_FREE_MIB["paddleocr-vl-1.8"],
             "recommended_mib": 15360,
             "low_memory_env": [
-                "PANDOCR_VLLM_MIN_REQUIRED_MIB=6656",
-                "PANDOCR_VLLM_RESERVE_MIB=512",
+                "PANDOCR_VLLM_PREFERRED_MIB=6656",
                 "PANDOCR_MAX_CONCURRENT_OCR=1",
             ],
+            **PADDLE_GPU_LIMITS,
         },
     },
     "pp-ocrv6": {
@@ -386,6 +479,7 @@ MODEL_RUNTIME_CONFIG = {
             "minimum_free_mib": MODEL_MINIMUM_FREE_MIB["pp-ocrv6"],
             "recommended_mib": 6144,
             "low_memory_env": ["PANDOCR_MAX_CONCURRENT_OCR=1"],
+            **PADDLE_GPU_LIMITS,
         },
     },
 }
@@ -397,9 +491,12 @@ if ENABLE_UNLIMITED_OCR:
         "stop_order": ["unlimited-ocr-sglang", "unlimited-ocr-api"],
         "health_url": UNLIMITED_OCR_SERVICE_URL.rsplit("/", 1)[0] + "/health",
         "gpu_memory": {
-            "minimum_mib": 7680,
+            # Both images use CUDA 13, which needs a driver of series 580.
+            "minimum_mib": 11264,
             "minimum_free_mib": MODEL_MINIMUM_FREE_MIB["unlimited-ocr"],
-            "recommended_mib": 11264,
+            "recommended_mib": 15360,
+            "minimum_compute_capability": "8.0",
+            "minimum_driver": "580",
             "low_memory_env": [
                 "UNLIMITED_OCR_BACKEND=transformers",
                 "UNLIMITED_OCR_MAX_TOKENS=8192",
@@ -420,6 +517,7 @@ if ENABLE_OVISOCR2:
             "recommended_mib": 15360,
             "low_memory_env": [
                 "OVISOCR2_KV_CACHE_MEMORY_MB=256",
+                "OVISOCR2_MAX_MODEL_LEN=16384",
                 "OVISOCR2_MAX_TOKENS=4096",
                 "OVISOCR2_MAX_NUM_SEQS=1",
             ],
@@ -439,8 +537,7 @@ if ENABLE_HPD_PARSING:
             "low_memory_env": [
                 "HPD_PARSING_GPU_MEMORY_UTILIZATION=auto",
                 "HPD_PARSING_GPU_MEMORY_TARGET_MIB=6144",
-                "HPD_PARSING_MAX_MODEL_LEN=8192",
-                "HPD_PARSING_MAX_TOKENS=4096",
+                "HPD_PARSING_MAX_MODEL_LEN=12288",
                 "HPD_PARSING_MAX_CONCURRENCY=1",
             ],
         },
@@ -457,7 +554,7 @@ if ENABLE_NAVIDC_OCR:
             "minimum_free_mib": MODEL_MINIMUM_FREE_MIB["navidc-ocr"],
             "recommended_mib": 11264,
             "low_memory_env": [
-                "NAVIDC_OCR_MAX_TOKENS=2048",
+                "NAVIDC_OCR_MAX_CONCURRENCY=2",
                 "NAVIDC_OCR_MAX_RENDER_PIXELS=40000000",
                 "PANDOCR_MAX_CONCURRENT_OCR=1",
             ],
@@ -474,6 +571,12 @@ DEFAULT_RUNTIME_MODEL_ID = (
     else DEFAULT_RUNTIME_FALLBACK_MODEL_ID
 )
 
+if MODEL_RUNTIME_STARTUP and MODEL_RUNTIME_STARTUP != DEFAULT_RUNTIME_MODEL_ID and not ENGINE_SETTINGS:
+    logger.warning(
+        "PANDOCR_ACTIVE_MODEL_ON_START=%s is not in the model catalog; using %s",
+        MODEL_RUNTIME_STARTUP, DEFAULT_RUNTIME_MODEL_ID,
+    )
+
 model_runtime_lock = asyncio.Lock()
 ocr_semaphore = asyncio.Semaphore(MAX_CONCURRENT_OCR)
 model_runtime_operation = {
@@ -483,15 +586,17 @@ model_runtime_operation = {
     "startedAt": None,
     "updatedAt": None,
     "diagnostics": None,
+    "progress": None,
+    "warning": None,
 }
 model_runtime_task: asyncio.Task | None = None
-unlimited_ocr_backend_task: asyncio.Task | None = None
 unlimited_ocr_runtime_backend = initial_unlimited_ocr_backend()
 ocr_active_count = 0
 controller_ocr_leases: dict[str, dict] = {}
 controller_ocr_lease_store_loaded = not CONTROLLER_OCR_LEASE_STORE_ENABLED
 controller_ocr_lease_store_error: str | None = None
-gpu_preflight_cache: dict = {"updated_at": 0.0, "data": None}
+gpu_probe_lock = asyncio.Lock()
+gpu_preflight_cache: dict = {"updated_at": 0.0, "data": None, "seen": None}
 
 
 class CompatibleModelRequest(BaseModel):
@@ -516,6 +621,10 @@ class UnlimitedOcrBackendRequest(BaseModel):
     backend: str
 
 
+class OCRLeaseReconcileRequest(BaseModel):
+    activeLeaseIds: list[str] = Field(max_length=1000)
+
+
 class OCRLeaseRequest(CompatibleModelRequest):
     modelId: str
 
@@ -530,6 +639,9 @@ def model_catalog() -> list[dict]:
             "label": "PaddleOCR-VL 1.8",
             "kind": "document_parsing",
             "endpoint": "/api/paddleocr-vl-1.8",
+            "capabilities": {"parsingOptions": ["useChartRecognition", "useDocUnwarping", "useLayoutDeform", "restructurePages",
+                                                "useDocOrientationClassify", "useSealRecognition", "formatBlockContent",
+                                                "showFormulaNumber", "markdownIgnoreLabels"]},
         },
         "pp-ocrv6": {
             "id": "pp-ocrv6",
@@ -537,6 +649,7 @@ def model_catalog() -> list[dict]:
             "label": "PP-OCRv6",
             "kind": "text_ocr",
             "endpoint": "/api/pp-ocrv6",
+            "capabilities": {"parsingOptions": ["useDocUnwarping", "useDocOrientationClassify"]},
         },
         "unlimited-ocr": {
             "id": "unlimited-ocr",
@@ -545,6 +658,8 @@ def model_catalog() -> list[dict]:
             "kind": "document_parsing",
             "endpoint": "/api/unlimited-ocr",
             "recommendedPdfBatchSize": min(50, parse_positive_int_env("UNLIMITED_OCR_RECOMMENDED_PDF_BATCH_SIZE", "5")),
+            "capabilities": {"parsingOptions": [], "maxPages": whole_number(
+                "UNLIMITED_OCR_MAX_PAGES_PER_REQUEST", UNLIMITED_OCR_MAX_PAGES_PER_REQUEST, 50)},
         },
         "ovisocr2": {
             "id": "ovisocr2",
@@ -552,8 +667,7 @@ def model_catalog() -> list[dict]:
             "label": "OvisOCR3",
             "kind": "document_parsing",
             "endpoint": "/api/ovisocr3",
-            "capabilities": {"maxPages": int(OVISOCR2_MAX_PAGES_PER_REQUEST),
-                             "maxDocumentPages": int(ovis_env('MAX_DOCUMENT_PAGES', '400'))},
+            "capabilities": {"parsingOptions": [], **OVISOCR3_PAGE_LIMITS},
         },
         "hpd-parsing": {
             "id": "hpd-parsing",
@@ -561,6 +675,8 @@ def model_catalog() -> list[dict]:
             "label": "HPD-Parsing",
             "kind": "document_parsing",
             "endpoint": "/api/hpd-parsing",
+            "capabilities": {"parsingOptions": [], "maxPages": whole_number(
+                "HPD_PARSING_MAX_PAGES_PER_REQUEST", HPD_PARSING_MAX_PAGES_PER_REQUEST, 50)},
         },
         "navidc-ocr": {
             "id": "navidc-ocr",
@@ -568,6 +684,8 @@ def model_catalog() -> list[dict]:
             "label": "NaviDC-OCR",
             "kind": "document_parsing",
             "endpoint": "/api/navidc-ocr",
+            "capabilities": {"parsingOptions": ["markdownIgnoreLabels"], "maxPages": whole_number(
+                "NAVIDC_OCR_MAX_PAGES_PER_REQUEST", NAVIDC_OCR_MAX_PAGES_PER_REQUEST, 50)},
         },
     }
     return [
@@ -575,6 +693,11 @@ def model_catalog() -> list[dict]:
         for model_id in MODEL_CATALOG_IDS
         if model_id in models_by_id and model_id in MODEL_RUNTIME_CONFIG
     ]
+
+
+# Models started by a controller share one GPU. Services that the user runs
+# without one are independent of each other. The macOS controller sets this too.
+MODELS_SHARE_ONE_GPU = MODEL_CONTROL_MODE != "none"
 
 
 def model_control_available() -> bool:
@@ -588,7 +711,8 @@ async def controller_api_request(method: str, path: str, **kwargs) -> dict:
     if MODEL_CONTROLLER_TOKEN:
         headers["X-Pandocr-Controller-Token"] = MODEL_CONTROLLER_TOKEN
     try:
-        async with httpx.AsyncClient(timeout=MODEL_SWITCH_TIMEOUT) as client:
+        # The macOS controller answers a switch after it has ended.
+        async with internal_client(60 if method == "GET" else MODEL_SWITCH_TIMEOUT) as client:
             response = await client.request(method, f"{MODEL_CONTROLLER_URL}{path}", headers=headers, **kwargs)
     except httpx.HTTPError as error:
         raise HTTPException(status_code=503, detail=f"Model controller is unavailable: {error}") from error
@@ -607,10 +731,72 @@ async def controller_api_request(method: str, path: str, **kwargs) -> dict:
     return payload
 
 
-async def docker_api_request(method: str, path: str, *, timeout: float = 30, **request_kwargs) -> httpx.Response:
+def describe_error(error: BaseException) -> str:
+    """Text of an error; timeouts of the HTTP client, for example, carry none."""
+    return str(error).strip() or type(error).__name__
+
+
+async def docker_api_request(method: str, path: str, *, timeout: float = 30, on_event=None, **request_kwargs) -> httpx.Response:
+    """Call the Docker Engine; on_event receives every line of a progress stream."""
     transport = httpx.AsyncHTTPTransport(uds=DOCKER_SOCKET_PATH)
-    async with httpx.AsyncClient(transport=transport, base_url="http://docker", timeout=timeout) as client:
-        return await client.request(method, path, **request_kwargs)
+    action = f"{method} {path.split('?')[0]}"
+    try:
+        async with internal_client(timeout, transport=transport, base_url="http://docker") as client:
+            if on_event is None:
+                return await client.request(method, path, **request_kwargs)
+            async with client.stream(method, path, **request_kwargs) as response:
+                tail = deque(maxlen=50)
+                async for line in response.aiter_lines():
+                    tail.append(line)
+                    if response.status_code < 400:
+                        on_event(line)
+                return httpx.Response(response.status_code, text="\n".join(tail))
+    except httpx.TimeoutException as error:
+        raise TimeoutError(f"Docker did not answer {action} within {timeout:g} seconds") from error
+    except httpx.TransportError as error:
+        raise RuntimeError(f"Docker could not be reached for {action}: {describe_error(error)}") from error
+
+
+def docker_progress(action: str, image: str):
+    """Publish the progress of a pull or build and raise the error Docker reports in it.
+
+    Docker answers 200 before the work starts, so a full disk or a broken
+    download only appears as an event of the stream.
+    """
+    layers: dict[str, tuple[int, int]] = {}
+    shown_at = 0.0
+
+    def on_event(line: str) -> None:
+        nonlocal shown_at
+        try:
+            event = json.loads(line)
+        except ValueError:
+            return
+        if not isinstance(event, dict):
+            return
+        problem = event.get("error") or (event.get("errorDetail") or {}).get("message")
+        if problem:
+            raise RuntimeError(f"Docker {action} failed for {image}: {problem}")
+        layer, progress = event.get("id"), event.get("progressDetail") or {}
+        if event.get("status") == "Downloading" and progress.get("total"):
+            layers[layer] = (int(progress.get("current") or 0), int(progress["total"]))
+        elif event.get("status") == "Download complete" and layer in layers:
+            layers[layer] = (layers[layer][1], layers[layer][1])
+        now = time.monotonic()
+        if now - shown_at < 1:
+            return
+        if layers:
+            current, total = (sum(values) / 1024**3 for values in zip(*layers.values(), strict=True))
+            detail = f"{current:.1f} / {total:.1f} GB"
+        else:
+            detail = str(event.get("stream") or event.get("status") or "")
+            # apt and pip print colours and bars for a terminal.
+            detail = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|━+", "", detail).strip()[:160]
+        if detail:
+            shown_at = now
+            model_runtime_operation["progress"] = {"action": action, "image": image, "detail": detail}
+
+    return on_event
 
 
 def decode_docker_log_stream(content: bytes) -> str:
@@ -628,11 +814,13 @@ def decode_docker_log_stream(content: bytes) -> str:
     return raw.decode("utf-8", errors="replace").replace("\x00", "").strip()
 
 
-async def docker_container_logs(name: str, tail: int = 120, *, timestamps: bool = True) -> str:
-    response = await docker_api_request(
-        "GET",
-        f"/containers/{quote(name, safe='')}/logs?stdout=1&stderr=1&tail={max(1, tail)}&timestamps={1 if timestamps else 0}",
-    )
+async def docker_container_logs(
+    name: str, tail: int = 120, *, timestamps: bool = True, since: float | None = None,
+) -> str:
+    path = f"/containers/{quote(name, safe='')}/logs?stdout=1&stderr=1&tail={max(1, tail)}&timestamps={1 if timestamps else 0}"
+    if since:
+        path += f"&since={int(since)}"
+    response = await docker_api_request("GET", path)
     if response.status_code == 404:
         return ""
     response.raise_for_status()
@@ -643,16 +831,60 @@ async def gpu_probe_image(preferred_model_id: str | None = None) -> str | None:
     model_ids = ([preferred_model_id] if preferred_model_id in MODEL_RUNTIME_CONFIG else []) + [
         model_id for model_id in MODEL_RUNTIME_CONFIG if model_id != preferred_model_id
     ]
-    for model_id in model_ids:
-        for service_name in MODEL_RUNTIME_CONFIG[model_id].get("containers", []):
-            image = docker_image_name_for(service_name)
-            if await docker_image_exists(image):
-                return image
+    services = [name for model_id in model_ids for name in MODEL_RUNTIME_CONFIG[model_id].get("containers", [])]
+    for service_name in services:
+        image = docker_image_name_for(service_name)
+        if await docker_image_exists(image):
+            return image
+    # A container may have been created from an image with another name.
+    for service_name in services:
+        image = (await inspect_container(service_name)).get("image")
+        if image and await docker_image_exists(image):
+            return image
     return None
 
 
+def minimum_free_mib(model_id: str, total_mib: float) -> int:
+    """Free memory the launcher of this model demands on a GPU of this size."""
+    requirement = MODEL_RUNTIME_CONFIG[model_id].get("gpu_memory") or {}
+    minimum = int(requirement.get("minimum_free_mib") or 0)
+    if model_id == "paddleocr-vl-1.8" and minimum and total_mib:
+        # start-vlm.sh keeps 512 MiB free and rounds its share down to whole percents.
+        required = parse_positive_int_env("PANDOCR_VLLM_MIN_REQUIRED_MIB", "6656")
+        return max(minimum, math.ceil(math.ceil(required / total_mib * 100) / 100 * total_mib) + 512)
+    if model_id == "navidc-ocr" and minimum and total_mib:
+        with contextlib.suppress(ValueError):
+            # vLLM refuses to start unless its whole share is free.
+            return max(minimum, math.ceil(float(NAVIDC_OCR_GPU_MEMORY_UTILIZATION) * total_mib))
+    return minimum
+
+
+def version_numbers(value) -> tuple[int, ...]:
+    return tuple(int(part) for part in re.findall(r"\d+", str(value or "")))
+
+
+def gpu_incompatibility(requirement: dict, gpu: dict) -> str:
+    """Why this GPU can never run the model, whatever else is using it."""
+    total = int(gpu.get("totalMiB") or 0)
+    minimum = int(requirement.get("minimum_mib") or 0)
+    if total < minimum:
+        return f"it has {total} MiB of memory and the model needs {minimum} MiB"
+    capability = requirement.get("minimum_compute_capability")
+    found = gpu.get("computeCapability")
+    if capability and found and version_numbers(found) < version_numbers(capability):
+        return f"its compute capability is {found} and the model needs {capability}"
+    maximum = requirement.get("maximum_compute_capability")
+    if maximum and found and version_numbers(found) > version_numbers(maximum):
+        return f"its compute capability is {found} and needs {requirement['other_images']}"
+    driver = requirement.get("minimum_driver")
+    found = gpu.get("driverVersion")
+    if driver and found and version_numbers(found) < version_numbers(driver):
+        return f"its driver is {found} and the model needs {driver} or newer"
+    return ""
+
+
 def gpu_compatibility(gpus: list[dict]) -> dict:
-    selected = gpus[0] if gpus else None
+    selected = selected_gpu_from_preflight({"gpus": gpus}) if gpus else None
     total_mib = int(selected.get("totalMiB") or 0) if selected else 0
     free_mib = int(selected.get("freeMiB") or 0) if selected else 0
     models: dict[str, dict] = {}
@@ -661,9 +893,10 @@ def gpu_compatibility(gpus: list[dict]) -> dict:
     for model_id, config in MODEL_RUNTIME_CONFIG.items():
         requirement = config.get("gpu_memory") or {}
         minimum = int(requirement.get("minimum_mib") or 0)
-        minimum_free = int(requirement.get("minimum_free_mib") or minimum)
+        minimum_free = minimum_free_mib(model_id, total_mib) or minimum
         recommended = int(requirement.get("recommended_mib") or minimum)
-        supported = bool(selected and total_mib >= minimum)
+        problem = gpu_incompatibility(requirement, selected) if selected else ""
+        supported = bool(selected and not problem)
         available_now = bool(supported and free_mib >= minimum_free)
         if supported:
             hardware_compatible_model_ids.append(model_id)
@@ -679,6 +912,7 @@ def gpu_compatibility(gpus: list[dict]) -> dict:
             level = "low-memory"
         models[model_id] = {
             "supported": supported,
+            "reason": problem,
             "availableNow": available_now,
             "level": level,
             "minimumMiB": minimum,
@@ -686,13 +920,18 @@ def gpu_compatibility(gpus: list[dict]) -> dict:
             "recommendedMiB": recommended,
             "lowMemoryEnv": list(requirement.get("low_memory_env") or []),
         }
+    # Overall scores of OmniDocBench on 2026-12-24, https://github.com/opendatalab/OmniDocBench.
+    # NaviDC-OCR is listed as TeleOCR. HPD-Parsing is not listed: this is its own
+    # figure. Unlimited-OCR-2 has the score of the first generation. PP-OCRv6 reads
+    # text without the structure of a page and has no score. Its value makes it the
+    # choice for 8 GB, where the others are short of memory, but not for 12 GB.
     capability_scores = {
-        "paddleocr-vl-1.8": 100,
-        "hpd-parsing": 96,
-        "navidc-ocr": 94,
-        "unlimited-ocr": 92,
-        "ovisocr2": 90,
-        "pp-ocrv6": 70,
+        "paddleocr-vl-1.8": 97.4,
+        "navidc-ocr": 96.9,
+        "ovisocr2": 96.7,
+        "hpd-parsing": 94.9,
+        "unlimited-ocr": 94.0,
+        "pp-ocrv6": 67,
     }
     recommended_model_id = max(
         runnable_model_ids,
@@ -712,11 +951,24 @@ def gpu_compatibility(gpus: list[dict]) -> dict:
     }
 
 
-async def probe_gpu_preflight(preferred_model_id: str | None = None, *, refresh: bool = False) -> dict:
-    now = time.monotonic()
+def cached_gpu_preflight() -> dict | None:
     cached = gpu_preflight_cache.get("data")
-    if not refresh and cached and now - float(gpu_preflight_cache.get("updated_at") or 0) < GPU_PREFLIGHT_CACHE_SECONDS:
+    age = time.monotonic() - float(gpu_preflight_cache.get("updated_at") or 0)
+    return cached if cached and age < GPU_PREFLIGHT_CACHE_SECONDS else None
+
+
+async def probe_gpu_preflight(preferred_model_id: str | None = None, *, refresh: bool = False) -> dict:
+    if not refresh and (cached := cached_gpu_preflight()):
         return cached
+    # Every open page polls the status. They share one probe container.
+    async with gpu_probe_lock:
+        if not refresh and (cached := cached_gpu_preflight()):
+            return cached
+        return await run_gpu_probe(preferred_model_id)
+
+
+async def run_gpu_probe(preferred_model_id: str | None) -> dict:
+    now = time.monotonic()
     if not model_control_available():
         return {"status": "unavailable", "reason": "Docker model control is not available"}
 
@@ -741,7 +993,7 @@ async def probe_gpu_preflight(preferred_model_id: str | None = None, *, refresh:
                 "Image": image,
                 "Entrypoint": ["nvidia-smi"],
                 "Cmd": [
-                    "--query-gpu=index,name,memory.total,memory.free",
+                    "--query-gpu=index,uuid,name,memory.total,memory.free,compute_cap,driver_version",
                     "--format=csv,noheader,nounits",
                 ],
                 "HostConfig": {
@@ -764,28 +1016,35 @@ async def probe_gpu_preflight(preferred_model_id: str | None = None, *, refresh:
 
         gpus = []
         for line in output.splitlines():
-            parts = [part.strip() for part in line.rsplit(",", 3)]
-            if len(parts) != 4 or not parts[0].isdigit():
+            parts = [part.strip() for part in line.split(",")]
+            if len(parts) < 7 or not parts[0].isdigit():
                 continue
             try:
                 gpus.append({
                     "index": int(parts[0]),
-                    "deviceId": PANDOCR_GPU_DEVICE_ID,
-                    "name": parts[1],
-                    "totalMiB": int(float(parts[2])),
-                    "freeMiB": int(float(parts[3])),
+                    "deviceId": parts[0],
+                    "uuid": parts[1],
+                    "name": ", ".join(parts[2:-4]),
+                    "totalMiB": int(float(parts[-4])),
+                    "freeMiB": int(float(parts[-3])),
+                    "computeCapability": parts[-2],
+                    "driverVersion": parts[-1],
                 })
             except ValueError:
                 continue
         if not gpus:
             raise RuntimeError(f"Could not parse nvidia-smi output: {output[-1000:]}")
+        selected = selected_gpu_from_preflight({"gpus": gpus})
+        # Docker numbers the one GPU it exposes 0, whichever was requested.
+        selected["deviceId"] = PANDOCR_GPU_DEVICE_ID
+        gpus = [selected, *(gpu for gpu in gpus if gpu is not selected)]
         data = {"status": "ready", "probeImage": image, "gpus": gpus, **gpu_compatibility(gpus)}
-        gpu_preflight_cache.update({"updated_at": now, "data": data})
+        gpu_preflight_cache.update({"updated_at": now, "data": data, "seen": gpus})
         return data
     except Exception as err:
         data = {
             "status": "unavailable",
-            "reason": str(err),
+            "reason": describe_error(err),
             "models": gpu_compatibility([])["models"],
             "runnableModelIds": [],
         }
@@ -796,8 +1055,8 @@ async def probe_gpu_preflight(preferred_model_id: str | None = None, *, refresh:
             await docker_api_request("DELETE", f"/containers/{name}?force=1", timeout=30)
 
 
-async def ensure_model_gpu_compatible(model_id: str) -> dict:
-    preflight = await probe_gpu_preflight(model_id, refresh=True)
+async def ensure_model_gpu_compatible(model_id: str, *, refresh: bool = True) -> dict:
+    preflight = await probe_gpu_preflight(model_id, refresh=refresh)
     if preflight.get("status") != "ready":
         raise RuntimeError(
             "GPU preflight failed before model startup: "
@@ -808,10 +1067,11 @@ async def ensure_model_gpu_compatible(model_id: str) -> dict:
     if not compatibility.get("supported"):
         gpu = (preflight.get("gpus") or [{}])[0]
         runnable = ", ".join(preflight.get("runnableModelIds") or []) or "none"
+        reason = compatibility.get("reason") or (
+            f"it has {gpu.get('totalMiB', 0)} MiB of memory and the model needs {compatibility.get('minimumMiB', 0)} MiB"
+        )
         raise RuntimeError(
-            f"GPU preflight rejected {model_id}: {gpu.get('name', 'GPU')} has "
-            f"{gpu.get('totalMiB', 0)} MiB VRAM, but this model needs at least "
-            f"{compatibility.get('minimumMiB', 0)} MiB. Runnable models: {runnable}."
+            f"GPU preflight rejected {model_id} on {gpu.get('name', 'GPU')}: {reason}. Runnable models: {runnable}."
         )
     return preflight
 
@@ -822,20 +1082,16 @@ def selected_gpu_from_preflight(preflight: dict) -> dict:
     if not isinstance(gpus, list) or not gpus:
         raise RuntimeError("GPU release gate could not identify the selected GPU")
 
-    requested_device = str(PANDOCR_GPU_DEVICE_ID).strip()
-    for gpu in gpus:
-        if not isinstance(gpu, dict):
-            continue
-        if str(gpu.get("deviceId", "")).strip() == requested_device:
-            return gpu
-        if str(gpu.get("index", "")).strip() == requested_device:
-            return gpu
-
     # Docker's DeviceRequests normally exposes exactly one selected GPU and
     # remaps it to index 0 inside the probe container.  Accept that unambiguous
-    # result, but never guess when multiple devices are visible.
+    # result, but never guess when multiple devices are visible, as in WSL.
     if len(gpus) == 1 and isinstance(gpus[0], dict):
         return gpus[0]
+    requested_device = str(PANDOCR_GPU_DEVICE_ID).strip()
+    for key in ("uuid", "deviceId", "index"):
+        for gpu in gpus:
+            if isinstance(gpu, dict) and str(gpu.get(key, "")).strip() == requested_device:
+                return gpu
     raise RuntimeError(
         f"GPU release gate did not return selected device {PANDOCR_GPU_DEVICE_ID}; "
         f"visible devices={len(gpus)}"
@@ -852,8 +1108,8 @@ async def wait_for_stable_gpu_release(model_id: str, timeout: float | None = Non
     """
     config = MODEL_RUNTIME_CONFIG.get(model_id) or {}
     requirement = config.get("gpu_memory") or {}
-    minimum_free_mib = int(requirement.get("minimum_free_mib") or 0)
-    if minimum_free_mib <= 0:
+    minimum_free = int(requirement.get("minimum_free_mib") or 0)
+    if minimum_free <= 0:
         raise RuntimeError(f"GPU release gate has no minimum_free_mib configured for {model_id}")
 
     requested_timeout = GPU_RELEASE_TIMEOUT if timeout is None else float(timeout)
@@ -897,7 +1153,8 @@ async def wait_for_stable_gpu_release(model_id: str, timeout: float | None = Non
             ) from error
 
         observed_samples.append(free_mib)
-        if free_mib < minimum_free_mib:
+        minimum_free = minimum_free_mib(model_id, int(selected_gpu.get("totalMiB") or 0))
+        if free_mib < minimum_free:
             stable_samples = []
         else:
             candidate = [*stable_samples, free_mib]
@@ -910,7 +1167,7 @@ async def wait_for_stable_gpu_release(model_id: str, timeout: float | None = Non
             return {
                 "modelId": model_id,
                 "deviceId": selected_gpu.get("deviceId", PANDOCR_GPU_DEVICE_ID),
-                "minimumFreeMiB": minimum_free_mib,
+                "minimumFreeMiB": minimum_free,
                 "stableSamples": stable_samples,
                 "observedSamples": observed_samples,
                 "toleranceMiB": tolerance_mib,
@@ -924,16 +1181,20 @@ async def wait_for_stable_gpu_release(model_id: str, timeout: float | None = Non
     last_free_mib = observed_samples[-1] if observed_samples else "unknown"
     raise TimeoutError(
         f"GPU release gate timed out for {model_id}: selected GPU {PANDOCR_GPU_DEVICE_ID} "
-        f"needs {minimum_free_mib} MiB free in {required_samples} stable samples "
+        f"needs {minimum_free} MiB free in {required_samples} stable samples "
         f"(tolerance {tolerance_mib} MiB); last free={last_free_mib} MiB"
     )
 
 
-async def model_failure_diagnostics(model_id: str, error: Exception) -> dict:
+async def model_failure_diagnostics(model_id: str, error: Exception, *, since: float | None = None) -> dict:
+    """Logs of the containers of a model, without those of earlier attempts."""
+    names = services_for_model_deploy(model_id) if model_id in MODEL_RUNTIME_CONTAINER_GROUPS else (
+        MODEL_RUNTIME_CONFIG.get(model_id, {}).get("containers", [])
+    )
     log_entries = []
-    for container_name in MODEL_RUNTIME_CONFIG.get(model_id, {}).get("containers", []):
+    for container_name in names:
         with contextlib.suppress(Exception):
-            content = await docker_container_logs(container_name)
+            content = await docker_container_logs(container_name, since=since)
             if content:
                 log_entries.append({
                     "container": container_name,
@@ -941,16 +1202,24 @@ async def model_failure_diagnostics(model_id: str, error: Exception) -> dict:
                     "tail": content,
                 })
     return {
-        "error": str(error),
+        "error": describe_error(error),
         "logs": log_entries,
-        "logCommands": [
-            f"docker logs --tail 200 {name}"
-            for name in MODEL_RUNTIME_CONFIG.get(model_id, {}).get("containers", [])
-        ],
+        "logCommands": [f"docker logs --tail 200 {name}" for name in names],
     }
 
 
+async def docker_inspect(name: str) -> dict:
+    """Everything Docker knows about a container; empty when it does not exist."""
+    response = await docker_api_request("GET", f"/containers/{quote(name, safe='')}/json")
+    if response.status_code == 404:
+        return {}
+    response.raise_for_status()
+    data = response.json()
+    return data if isinstance(data, dict) else {}
+
+
 async def inspect_container(name: str) -> dict:
+    """The part of a container's state that is shown to users."""
     if not model_control_available():
         return {
             "name": name,
@@ -960,8 +1229,8 @@ async def inspect_container(name: str) -> dict:
             "health": "unknown",
         }
 
-    response = await docker_api_request("GET", f"/containers/{name}/json")
-    if response.status_code == 404:
+    payload = await docker_inspect(name)
+    if not payload:
         return {
             "name": name,
             "exists": False,
@@ -969,8 +1238,6 @@ async def inspect_container(name: str) -> dict:
             "state": "missing",
             "health": "missing",
         }
-    response.raise_for_status()
-    payload = response.json()
     state = payload.get("State") or {}
     health = state.get("Health") or {}
     return {
@@ -980,6 +1247,10 @@ async def inspect_container(name: str) -> dict:
         "state": state.get("Status") or "unknown",
         "health": health.get("Status") or "none",
         "image": (payload.get("Config") or {}).get("Image"),
+        "restartCount": int(payload.get("RestartCount") or 0),
+        "exitCode": int(state.get("ExitCode") or 0),
+        "outOfMemory": bool(state.get("OOMKilled")),
+        "error": str(state.get("Error") or ""),
     }
 
 
@@ -1015,14 +1286,13 @@ def docker_image_name_for(service_name: str) -> str:
         configured = os.getenv('OVISOCR3_IMAGE', '').strip()
         if configured:
             return configured
-        return ('pandocr-ovisocr3-transformers-cu126:latest' if ovis_env('DOCKERFILE', 'Dockerfile.ovisocr3') == 'Dockerfile.ovisocr3-transformers'
-                else 'pandocr-ovisocr3:latest')
+        return 'pandocr-ovisocr3:latest'
     if service_name == "hpd-parsing-server":
         return HPD_PARSING_IMAGE
     if service_name == "hpd-parsing-api":
-        return "pandocr-hpd-parsing-adapter:latest"
+        return HPD_PARSING_ADAPTER_IMAGE
     if service_name == "navidc-ocr-api":
-        return "pandocr-navidc-ocr:latest"
+        return NAVIDC_OCR_IMAGE
     raise ValueError(f"Unknown service image: {service_name}")
 
 
@@ -1036,14 +1306,18 @@ def split_docker_image_ref(image: str) -> tuple[str, str]:
     return image, "latest"
 
 
-async def docker_image_exists(image: str) -> bool:
+async def docker_inspect_image(image: str) -> dict:
     if not model_control_available():
-        return False
+        return {}
     response = await docker_api_request("GET", f"/images/{quote(image, safe='')}/json")
     if response.status_code == 404:
-        return False
+        return {}
     response.raise_for_status()
-    return True
+    return response.json()
+
+
+async def docker_image_exists(image: str) -> bool:
+    return bool(await docker_inspect_image(image))
 
 
 async def docker_pull_image(image: str) -> None:
@@ -1053,9 +1327,11 @@ async def docker_pull_image(image: str) -> None:
     path = f"/images/create?fromImage={quote(repository, safe='')}"
     if tag:
         path += f"&tag={quote(tag, safe='')}"
-    response = await docker_api_request("POST", path, timeout=3600)
+    response = await docker_api_request("POST", path, timeout=3600, on_event=docker_progress("pull", image))
     if response.status_code >= 400:
         raise RuntimeError(f"Docker pull failed for {image}: {response.text}")
+    if not await docker_image_exists(image):
+        raise RuntimeError(f"Docker pull ended before {image} was complete: {response.text[-500:]}")
 
 
 def dockerfile_path_for(service_name: str) -> Path:
@@ -1063,9 +1339,7 @@ def dockerfile_path_for(service_name: str) -> Path:
         "paddleocr-ocr-api": "Dockerfile.ocr",
         "unlimited-ocr-api": "Dockerfile.unlimited-ocr",
         "unlimited-ocr-sglang": "Dockerfile.unlimited-ocr-sglang",
-        "ovisocr2-api": (ovis_env('DOCKERFILE', 'Dockerfile.ovisocr3')
-                          if ovis_env('DOCKERFILE', 'Dockerfile.ovisocr3') in {'Dockerfile.ovisocr3', 'Dockerfile.ovisocr3-transformers'}
-                          else 'Dockerfile.ovisocr3'),
+        "ovisocr2-api": OVISOCR3_DOCKERFILE,
         "hpd-parsing-api": "Dockerfile.hpd-parsing-adapter",
         "navidc-ocr-api": "Dockerfile.navidc-ocr",
     }
@@ -1079,115 +1353,236 @@ def dockerfile_path_for(service_name: str) -> Path:
 
 
 def docker_build_args_for(service_name: str) -> dict[str, str]:
+    """Build arguments, in the order in which the Dockerfile records them in its label."""
     if service_name == "paddleocr-ocr-api":
         return {"API_IMAGE_TAG_SUFFIX": API_IMAGE_TAG_SUFFIX, "API_IMAGE_DIGEST": API_IMAGE_DIGEST}
     if service_name == "unlimited-ocr-sglang":
-        return {"UNLIMITED_OCR_SGLANG_WHEEL_URL": UNLIMITED_OCR_SGLANG_WHEEL_URL}
+        return {
+            "CUDA_BASE_IMAGE": UNLIMITED_OCR_SGLANG_CUDA_BASE_IMAGE,
+            "UNLIMITED_OCR_SGLANG_WHEEL_URL": UNLIMITED_OCR_SGLANG_WHEEL_URL,
+        }
     return {}
 
 
-def make_docker_build_context(service_name: str) -> bytes:
+IMAGE_SOURCES = {
+    "unlimited-ocr-api": ["unlimited_ocr_adapter.py", "ocr_pages.py"],
+    "unlimited-ocr-sglang": ["unlimited_ocr_adapter.py", "ocr_pages.py"],
+    "ovisocr2-api": [
+        "ovisocr2_adapter.py", "ocr_pages.py", "ovisocr3_config.py", "ovisocr3_tasks.py", "ovisocr3_inference.py",
+        "ovisocr3_document.py", "ovisocr3_pdf.py", "ovisocr3_pdf_order.py", "ovisocr3_crosspage.py",
+        "ovisocr3_reference.py", "requirements-ovisocr3-render.txt", "ovisocr3_prompts", "ovisocr3_assets",
+    ],
+    "hpd-parsing-api": [
+        "hpd_parsing_adapter.py", "ocr_pages.py", "requirements-bootstrap.txt", "requirements-hpd-adapter.lock",
+    ],
+    "navidc-ocr-api": ["navidc_ocr_adapter.py", "ocr_pages.py"],
+}
+IMAGE_ARGS_LABEL = "io.pandocr.build-args"
+
+
+def image_source_files(service_name: str) -> dict[str, bytes]:
+    """Every file an image contains in /app, including the Dockerfile it was built from."""
+    dockerfile = dockerfile_path_for(service_name)
+    files = {dockerfile.name: dockerfile.read_bytes()}
+    for name in IMAGE_SOURCES.get(service_name, []):
+        path = PROJECT_ROOT / name
+        for file in sorted(path.glob("*")) if path.is_dir() else [path]:
+            if file.is_file():
+                files[file.relative_to(PROJECT_ROOT).as_posix()] = file.read_bytes()
+    return files
+
+
+def make_docker_build_context(service_name: str, dockerfile: bytes | None = None) -> bytes:
+    files = image_source_files(service_name)
+    files["Dockerfile"] = dockerfile or files[dockerfile_path_for(service_name).name]
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as tar:
-        dockerfile_data = dockerfile_path_for(service_name).read_bytes()
-        dockerfile_info = tarfile.TarInfo("Dockerfile")
-        dockerfile_info.size = len(dockerfile_data)
-        tar.addfile(dockerfile_info, io.BytesIO(dockerfile_data))
-
-        adapter_names = {
-            "unlimited-ocr-api": "unlimited_ocr_adapter.py",
-            "unlimited-ocr-sglang": "unlimited_ocr_adapter.py",
-            "ovisocr2-api": "ovisocr2_adapter.py",
-            "hpd-parsing-api": "hpd_parsing_adapter.py",
-            "navidc-ocr-api": "navidc_ocr_adapter.py",
-        }
-        if service_name in adapter_names:
-            adapter_name = adapter_names[service_name]
-            adapter_path = PROJECT_ROOT / adapter_name
-            adapter_data = adapter_path.read_bytes()
-            adapter_info = tarfile.TarInfo(adapter_name)
-            adapter_info.size = len(adapter_data)
-            tar.addfile(adapter_info, io.BytesIO(adapter_data))
-            tar.add(PROJECT_ROOT / "ocr_pages.py", arcname="ocr_pages.py")
-        if service_name == "hpd-parsing-api":
-            tar.add(PROJECT_ROOT / "requirements-bootstrap.txt", arcname="requirements-bootstrap.txt")
-        if service_name == 'ovisocr2-api':
-            for name in ['ovisocr3_config.py', 'ovisocr3_tasks.py', 'ovisocr3_inference.py', 'ovisocr3_document.py', 'ovisocr3_pdf.py', 'ovisocr3_pdf_order.py',
-                         'ovisocr3_crosspage.py', 'ovisocr3_reference.py', 'requirements-ovisocr3-render.txt'] + [
-                             str(p.relative_to(PROJECT_ROOT)).replace('\\','/')
-                             for folder in ('ovisocr3_prompts', 'ovisocr3_assets')
-                             for p in sorted((PROJECT_ROOT/folder).glob('*')) if p.is_file()]:
-                data = (PROJECT_ROOT / name).read_bytes()
-                info = tarfile.TarInfo(name)
-                info.size = len(data)
-                tar.addfile(info, io.BytesIO(data))
-
+        for name, data in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
     return buffer.getvalue()
 
 
+async def image_app_files(image_id: str) -> dict[str, bytes]:
+    """Read /app from an image, through a container that is never started."""
+    created = await docker_api_request("POST", "/containers/create", timeout=60, json={
+        "Image": image_id, "Entrypoint": ["true"], "NetworkDisabled": True, "Labels": {"io.pandocr.probe": "1"},
+    })
+    if created.status_code >= 400:
+        raise RuntimeError(f"Docker could not open the image {image_id}: {created.text}")
+    container = created.json()["Id"]
+    try:
+        archive = await docker_api_request("GET", f"/containers/{container}/archive?path=/app", timeout=60)
+        if archive.status_code == 404:
+            return {}
+        archive.raise_for_status()
+        with tarfile.open(fileobj=io.BytesIO(archive.content)) as tar:
+            return {
+                member.name.partition("/")[2]: tar.extractfile(member).read()
+                for member in tar.getmembers()
+                if member.isfile() and member.size < 16 * 1024 * 1024
+            }
+    finally:
+        with contextlib.suppress(Exception):
+            await docker_api_request("DELETE", f"/containers/{container}?force=1", timeout=30)
+
+
+def image_args_label(service_name: str) -> str:
+    return "|".join(docker_build_args_for(service_name).values())
+
+
+def image_is_published(service_name: str) -> bool:
+    """Images from a registry are pulled; the others are built from this checkout."""
+    return "/" in docker_image_name_for(service_name)
+
+
+def recipe_matches_history(service_name: str, history: list[dict]) -> bool:
+    """Whether an image that does not contain its Dockerfile was built from the current one.
+
+    Docker records the text of every RUN step. Without this check, updating to
+    a version that records the Dockerfile would download all of it again.
+    """
+    def plain(text: str) -> str:
+        return " ".join(text.replace("\\\n", " ").split())
+
+    built = [plain(str(layer.get("CreatedBy") or "")) for layer in history]
+    steps = re.findall(r"^RUN ((?:.*\\\r?\n)*.*)$", dockerfile_path_for(service_name).read_text(encoding="utf-8"), re.M)
+    return bool(steps) and all(any(plain(step.replace("\r", "")) in command for command in built) for step in steps)
+
+
+async def image_difference(service_name: str) -> str:
+    """How the local image lags behind this version: '', 'missing', 'sources' or 'recipe'."""
+    image = await docker_inspect_image(docker_image_name_for(service_name))
+    if not image:
+        return "missing"
+    if image_is_published(service_name):
+        return ""
+    if len((image.get("RootFS") or {}).get("Layers") or []) > 100:
+        return "recipe"  # Docker allows 127 layers and every update of the sources adds one.
+
+    def plain(data: bytes | None) -> bytes | None:
+        return data if data is None else data.replace(b"\r\n", b"\n")
+
+    recipe = dockerfile_path_for(service_name).name
+    present = await image_app_files(image["Id"])
+    if recipe in present:
+        labels = (image.get("Config") or {}).get("Labels") or {}
+        if labels.get(IMAGE_ARGS_LABEL, "") != image_args_label(service_name):
+            return "recipe"
+    else:
+        history = await docker_api_request("GET", f"/images/{quote(image['Id'], safe='')}/history")
+        history.raise_for_status()
+        if not recipe_matches_history(service_name, history.json()):
+            return "recipe"
+    changed = {
+        name for name, data in image_source_files(service_name).items() if plain(present.get(name)) != plain(data)
+    }
+    if any(name in present and (name == recipe or name.startswith("requirements")) for name in changed):
+        return "recipe"
+    return "sources" if changed else ""
+
+
 async def docker_build_image(service_name: str) -> None:
+    """Build an image, or bring an older one up to this version of the project."""
     image = docker_image_name_for(service_name)
-    if await docker_image_exists(image):
+    difference = await image_difference(service_name)
+    if not difference:
         return
-    context = make_docker_build_context(service_name)
-    query = f"/build?t={quote(image, safe='')}&pull=1&rm=1"
-    build_args = docker_build_args_for(service_name)
-    if build_args:
-        query += f"&buildargs={quote(json.dumps(build_args), safe='')}"
-    response = await docker_api_request(
-        "POST",
-        query,
-        timeout=7200,
-        content=context,
-        headers={"Content-Type": "application/x-tar"},
-    )
-    if response.status_code >= 400:
-        raise RuntimeError(f"Docker build failed for {image}: {response.text}")
-    for line in response.text.splitlines():
-        try:
-            event = json.loads(line)
-        except Exception:
-            continue
-        if isinstance(event, dict) and event.get("error"):
-            raise RuntimeError(f"Docker build failed for {image}: {event.get('error')}")
+    query = f"/build?t={quote(image, safe='')}&rm=1"
+    if difference == "sources":
+        # Only our own code changed. A layer on top takes seconds and no network.
+        base = (await docker_inspect_image(image))["Id"]
+        recipe = f"FROM {base}\nLABEL {IMAGE_ARGS_LABEL}={json.dumps(image_args_label(service_name))}\nCOPY . /app/\n"
+        context = make_docker_build_context(service_name, recipe.encode())
+    else:
+        context = make_docker_build_context(service_name)
+        labels = {IMAGE_ARGS_LABEL: image_args_label(service_name)}
+        query += f"&pull=1&labels={quote(json.dumps(labels), safe='')}"
+        build_args = docker_build_args_for(service_name)
+        if build_args:
+            query += f"&buildargs={quote(json.dumps(build_args), safe='')}"
+    logger.info("Building %s (%s)", image, difference)
+    try:
+        response = await docker_api_request(
+            "POST",
+            query,
+            timeout=7200,
+            on_event=docker_progress("build", image),
+            content=context,
+            headers={"Content-Type": "application/x-tar"},
+        )
+        if response.status_code >= 400:
+            raise RuntimeError(f"Docker build failed for {image}: {response.text}")
+        if not await docker_image_exists(image):
+            raise RuntimeError(f"Docker build ended without {image}: {response.text[-500:]}")
+    except (RuntimeError, TimeoutError) as error:
+        if difference == "missing":
+            raise
+        # An offline machine keeps working with the image it has.
+        logger.warning("%s could not be updated and stays in use: %s", image, error)
+        add_model_runtime_warning(
+            f"{image} could not be updated to this version and the older image stays in use: {describe_error(error)}"
+        )
 
 
 async def docker_inspect_self() -> dict:
-    response = await docker_api_request("GET", "/containers/pandocr-web/json")
-    if response.status_code == 404:
-        return {}
-    response.raise_for_status()
-    data = response.json()
-    return data if isinstance(data, dict) else {}
+    return await docker_inspect("pandocr-web")
 
 
-async def docker_network_name() -> str:
-    data = await docker_inspect_self()
-    networks = ((data.get("NetworkSettings") or {}).get("Networks") or {})
+async def docker_network() -> tuple[str, str]:
+    """Name and id of the network of the model services."""
+    networks = (((await docker_inspect_self()).get("NetworkSettings") or {}).get("Networks") or {})
     if not isinstance(networks, dict) or not networks:
-        return "paddleocr-vl-webui_paddleocr-network"
-    for name in networks:
-        if "paddleocr-network" in name:
-            return name
-    return next(iter(networks))
+        return "paddleocr-vl-webui_paddleocr-network", ""
+    name = next((name for name in networks if "paddleocr-network" in name), next(iter(networks)))
+    return name, str((networks[name] or {}).get("NetworkID") or "")
+
+
+async def compose_labels(service_name: str) -> dict[str, str]:
+    """Labels that make Compose treat a container of ours as its own.
+
+    Without them `docker compose down` leaves the container behind and the
+    next `docker compose up` fails because its name is taken.
+    """
+    labels = ((await docker_inspect_self()).get("Config") or {}).get("Labels") or {}
+    if not labels.get("com.docker.compose.project"):
+        return {}
+    return {
+        **{
+            key: value for key, value in labels.items()
+            if key.startswith("com.docker.compose.project") or key == "com.docker.compose.version"
+        },
+        "com.docker.compose.service": service_name,
+        "com.docker.compose.container-number": "1",
+        "com.docker.compose.oneoff": "False",
+        # Compose ignores a container without a hash. With another one than its own
+        # it replaces the container on ``up``.
+        "com.docker.compose.config-hash": "pandocr",
+    }
 
 
 async def docker_host_repo_root() -> str:
     data = await docker_inspect_self()
-    mounts = data.get("Mounts") or []
-    for mount in mounts:
-        if mount.get("Destination") in {"/app/static", "/app/server.py", "/app/data"} and mount.get("Source"):
-            # Release images only bind the repository's data directory into
-            # the WebUI container.  Its host-side parent is still the checkout
-            # root needed when the controller creates model containers.
-            source = str(mount["Source"])
-            # Docker Desktop reports Windows paths even to the Linux controller.
-            # POSIX Path treats their backslashes as filename characters and
-            # silently resolves the parent to '.', creating the wrong cache.
-            if PureWindowsPath(source).drive:
-                return PureWindowsPath(source).parent.as_posix()
-            return str(Path(source).parent)
-    return str(PROJECT_ROOT)
+    labels = (data.get("Config") or {}).get("Labels") or {}
+    mounts = {mount.get("Destination"): str(mount.get("Source") or "") for mount in data.get("Mounts") or []}
+    # The data directory may be on another drive, so it is only the last resort.
+    # Release images mount nothing else.
+    candidates = [
+        labels.get("com.docker.compose.project.working_dir"),
+        *(parent_directory(mounts[target]) for target in ("/app/server.py", "/app/static", "/app/data") if mounts.get(target)),
+    ]
+    return next((posix_path(path) for path in candidates if path), str(PROJECT_ROOT))
+
+
+def posix_path(path: str) -> str:
+    # Docker Desktop reports Windows paths even to the Linux controller, where
+    # pathlib treats their backslashes as filename characters.
+    return PureWindowsPath(path).as_posix() if PureWindowsPath(path).drive else path
+
+
+def parent_directory(path: str) -> str:
+    return posix_path(path).rstrip("/").rpartition("/")[0] or "/"
 
 
 def bind_path(host_root: str, name: str, target: str, readonly: bool = False) -> str:
@@ -1205,6 +1600,18 @@ def model_device_requests() -> list[dict]:
     ]
 
 
+def gpu_environment() -> dict[str, str]:
+    """Settings that point a container at the selected GPU.
+
+    Docker normally exposes just that one, as number 0. WSL exposes all of them.
+    """
+    gpus = gpu_preflight_cache.get("seen") or []
+    if len(gpus) < 2:
+        return {"CUDA_VISIBLE_DEVICES": "0"}
+    index = str(gpus[0]["index"])
+    return {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": index, "PANDOCR_GPU_DEVICE_ID": index}
+
+
 def healthcheck(test: str, start_period_seconds: int) -> dict:
     return {
         "Test": ["CMD-SHELL", test],
@@ -1215,19 +1622,30 @@ def healthcheck(test: str, start_period_seconds: int) -> dict:
     }
 
 
+# What the root user of a model container still needs to write to the mounted
+# caches of another user; Docker grants more than this by default.
+MODEL_CAPABILITIES = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL"]
+
+
 def host_config(
     *,
     network_name: str,
     binds: list[str],
     port_bindings: dict | None = None,
     shm_size: int | None = None,
+    gpu: bool = True,
 ) -> dict:
     config = {
         "Binds": binds,
         "NetworkMode": network_name,
         "RestartPolicy": {"Name": "unless-stopped"},
-        "DeviceRequests": model_device_requests(),
+        "SecurityOpt": ["no-new-privileges:true"],
+        "CapDrop": ["ALL"],
+        "LogConfig": {"Type": "json-file", "Config": {"max-size": "20m", "max-file": "3"}},
     }
+    if gpu:
+        config["DeviceRequests"] = model_device_requests()
+        config["CapAdd"] = MODEL_CAPABILITIES
     if port_bindings:
         config["PortBindings"] = port_bindings
     if shm_size:
@@ -1235,20 +1653,77 @@ def host_config(
     return config
 
 
-async def docker_create_container(name: str, payload: dict) -> None:
-    existing = await inspect_container(name)
-    if existing["exists"]:
-        if (name not in {"paddleocr-vlm-server", "paddleocr-vl-api", "unlimited-ocr-api", "unlimited-ocr-sglang", "ovisocr2-api"}
-                or not container_image_changed(existing, payload.get("Image"))):
+def model_environment(settings: list[str]) -> list[str]:
+    """Environment of a model container, with what all of them share."""
+    shared = {**gpu_environment(), "VLLM_NO_USAGE_STATS": "1", "DO_NOT_TRACK": "1", "HF_HUB_DISABLE_TELEMETRY": "1"}
+    return [*(f"{name}={value}" for name, value in shared.items()), *settings]
+
+
+CONFIG_LABEL = "io.pandocr.config-hash"
+
+
+def container_config_hash(payload: dict) -> str:
+    settings = {key: value for key, value in payload.items() if key != "Labels"}
+    return hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
+
+
+def container_difference(container: dict, payload: dict, image_id: str = "", network_id: str = "") -> str:
+    """Why an existing container no longer matches this version and its settings."""
+    config = container.get("Config") or {}
+    if container_image_changed({"image": config.get("Image")}, payload.get("Image")):
+        return "it uses another image"
+    if image_id and container.get("Image") and container["Image"] != image_id:
+        return "its image was rebuilt"
+    networks = (container.get("NetworkSettings") or {}).get("Networks") or {}
+    if network_id and networks and network_id not in {(item or {}).get("NetworkID") for item in networks.values()}:
+        return "its network was recreated"
+    expected = payload.get("HostConfig") or {}
+    current = container.get("HostConfig") or {}
+    wanted = (expected.get("DeviceRequests") or [{}])[0].get("DeviceIDs")
+    found = ((current.get("DeviceRequests") or [{}])[0] or {}).get("DeviceIDs")
+    if wanted and found and wanted != found:
+        return "it uses another GPU"
+    labels = config.get("Labels") or {}
+    if CONFIG_LABEL in labels or "com.docker.compose.config-hash" not in labels:
+        return "" if labels.get(CONFIG_LABEL) == container_config_hash(payload) else "its settings changed"
+    # Compose created it, maybe with changes made in the Compose file that are
+    # unknown here. Those stay until Compose replaces the container.
+    changed = changed_settings(container, payload)
+    if {"CUDA_VISIBLE_DEVICES", "UNLIMITED_OCR_BACKEND"} & set(changed):
+        return "it uses another GPU or backend"
+    return ""
+
+
+def changed_settings(container: dict, payload: dict) -> list[str]:
+    """Names of the environment variables with other values than the payload asks for."""
+    current = dict(item.partition("=")[::2] for item in (container.get("Config") or {}).get("Env") or [])
+    current.setdefault("CUDA_VISIBLE_DEVICES", "0")
+    wanted = dict(item.partition("=")[::2] for item in payload.get("Env") or [])
+    return sorted(name for name, value in wanted.items() if name in current and current[name] != value)
+
+
+async def docker_create_container(name: str, payload: dict, *, network_id: str = "") -> None:
+    """Create a container, or replace one that is out of date. Mounted data stays."""
+    payload = {**payload, "Labels": {**(payload.get("Labels") or {}), CONFIG_LABEL: container_config_hash(payload)}}
+    existing = await docker_inspect(name)
+    if existing:
+        image = await docker_inspect_image(payload.get("Image") or "")
+        difference = container_difference(existing, payload, str(image.get("Id") or ""), network_id)
+        if not difference:
+            if changed := changed_settings(existing, payload):
+                add_model_runtime_warning(
+                    f"{name} was created with other values of {', '.join(changed)}. Remove it with "
+                    f"'docker rm -f {name}' and deploy the model again to apply the current ones."
+                )
             return
-        # Replace the previous generation's container while preserving its volumes.
-        if existing.get("running"):
+        logger.info("Replacing container %s: %s", name, difference)
+        if (existing.get("State") or {}).get("Running"):
             await docker_container_action(name, "stop")
         await assert_containers_stopped_twice([(name, name)], context="OCR container upgrade")
+        # No force removal and v=0: mounted model/task data and volumes stay.
         removed = await docker_api_request("DELETE", f"/containers/{quote(name, safe='')}?v=0", timeout=120)
         if removed.status_code not in {204, 404}:
             raise RuntimeError(f"Docker OCR container upgrade failed for {name}: {removed.text}")
-        # No force removal and v=0: mounted model/task data and volumes stay.
     response = await docker_api_request(
         "POST",
         f"/containers/create?name={quote(name, safe='')}",
@@ -1259,13 +1734,37 @@ async def docker_create_container(name: str, payload: dict) -> None:
         raise RuntimeError(f"Docker create failed for {name}: {response.text}")
 
 
+# Docker Desktop reads the weights at 30 MB/s through a memory map, and several times
+# faster in one go. For a moment that takes twice the largest file, 10 GB, so it is
+# done only when 14 GiB of memory are free.
+SGLANG_LAUNCH = (
+    'awk "/^MemAvailable/ {exit (\\$2 < 14680064)}" /proc/meminfo '
+    '&& set -- "$@" --weight-loader-disable-mmap; '
+    'exec python3 -m sglang.launch_server "$@"'
+)
+
+
+def compiled_code_cache(folder: str, vllm_folder: str | None = None) -> list[str]:
+    """Keep the GPU code that a model compiles in a folder on the host.
+
+    The engines have no ready-made code for every GPU, notably the RTX 50 series.
+    Compiling takes minutes and happened again for every new container.
+    """
+    return [
+        f"CUDA_CACHE_PATH={folder}/cuda",
+        "CUDA_CACHE_MAXSIZE=4294967296",
+        f"TRITON_CACHE_DIR={folder}/triton",
+        f"VLLM_CACHE_ROOT={vllm_folder or folder + '/vllm'}",
+    ]
+
+
 def container_payload_for(service_name: str, *, host_root: str, network_name: str) -> dict:
     image = docker_image_name_for(service_name)
     if service_name == "paddleocr-vlm-server":
         return {
             "Image": image,
             "Cmd": ["/bin/bash", "/home/paddleocr/start-vlm.sh"],
-            "Env": [
+            "Env": model_environment([
                 "PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True",
                 f"PADDLEOCR_VL_MODEL_NAME={PADDLEOCR_VL_MODEL_NAME}",
                 f"PANDOCR_VLLM_MIN_TOTAL_MIB={PANDOCR_VLLM_MIN_TOTAL_MIB}",
@@ -1273,7 +1772,8 @@ def container_payload_for(service_name: str, *, host_root: str, network_name: st
                 f"PANDOCR_VLLM_RESERVE_MIB={PANDOCR_VLLM_RESERVE_MIB}",
                 f"PANDOCR_VLLM_PREFERRED_MIB={PANDOCR_VLLM_PREFERRED_MIB}",
                 f"PANDOCR_VLLM_MAX_RATIO={PANDOCR_VLLM_MAX_RATIO}",
-            ],
+                *compiled_code_cache("/home/paddleocr/.paddleocr/compiled-vlm"),
+            ]),
             "User": "root",
             "HostConfig": host_config(
                 network_name=network_name,
@@ -1289,10 +1789,11 @@ def container_payload_for(service_name: str, *, host_root: str, network_name: st
         return {
             "Image": image,
             "Cmd": ["/bin/bash", "-c", f"paddlex --serve --pipeline /home/paddleocr/pipeline_config_{VLM_BACKEND}.yaml"],
-            "Env": [
+            "Env": model_environment([
                 f"VLM_BACKEND={VLM_BACKEND}",
                 "PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True",
-            ],
+                *compiled_code_cache("/home/paddleocr/.paddleocr/compiled-api"),
+            ]),
             "User": "root",
             "ExposedPorts": {"8080/tcp": {}},
             "HostConfig": host_config(
@@ -1301,7 +1802,7 @@ def container_payload_for(service_name: str, *, host_root: str, network_name: st
                     bind_path(host_root, "model_cache_ocr", "/home/paddleocr/.paddleocr"),
                     bind_path(host_root, "pipeline_config_vllm.yaml", "/home/paddleocr/pipeline_config_vllm.yaml", readonly=True),
                 ],
-                port_bindings={"8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8081"}]},
+                port_bindings={"8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": PADDLEOCR_VL_API_PORT}]},
                 shm_size=64 * 1024**3,
             ),
             "Healthcheck": healthcheck("curl -f http://localhost:8080/health || exit 1", 300),
@@ -1310,7 +1811,10 @@ def container_payload_for(service_name: str, *, host_root: str, network_name: st
         return {
             "Image": image,
             "Cmd": ["/bin/bash", "-c", "paddlex --serve --pipeline /home/paddleocr/pipeline_config_ocr_v6.yaml --host 0.0.0.0 --port 8080"],
-            "Env": ["PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True"],
+            "Env": model_environment([
+                "PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True",
+                *compiled_code_cache("/home/paddleocr/.paddleocr/compiled-api"),
+            ]),
             "User": "root",
             "ExposedPorts": {"8080/tcp": {}},
             "HostConfig": host_config(
@@ -1320,7 +1824,7 @@ def container_payload_for(service_name: str, *, host_root: str, network_name: st
                     bind_path(host_root, "model_cache_ppocrv6_ocr", "/home/paddleocr/.paddleocr"),
                     bind_path(host_root, "pipeline_config_ocr_v6.yaml", "/home/paddleocr/pipeline_config_ocr_v6.yaml", readonly=True),
                 ],
-                port_bindings={"8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8082"}]},
+                port_bindings={"8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": PPOCR_V6_API_PORT}]},
             ),
             "Healthcheck": healthcheck("curl -f http://localhost:8080/health || exit 1", 300),
         }
@@ -1328,8 +1832,9 @@ def container_payload_for(service_name: str, *, host_root: str, network_name: st
         return {
             "Image": image,
             "Cmd": ["uvicorn", "unlimited_ocr_adapter:app", "--host", "0.0.0.0", "--port", "8080"],
-            "Env": [
+            "Env": model_environment([
                 "HF_HOME=/root/.cache/huggingface",
+                f"HF_ENDPOINT={HF_ENDPOINT}",
                 f"UNLIMITED_OCR_BACKEND={unlimited_ocr_runtime_backend}",
                 f"UNLIMITED_OCR_PRELOAD={UNLIMITED_OCR_PRELOAD}",
                 "UNLIMITED_OCR_SGLANG_URL=http://unlimited-ocr-sglang:10000",
@@ -1351,8 +1856,8 @@ def container_payload_for(service_name: str, *, host_root: str, network_name: st
                 f"UNLIMITED_OCR_MAX_TOKENS={UNLIMITED_OCR_MAX_TOKENS}",
                 f"UNLIMITED_OCR_CONTEXT_LENGTH={UNLIMITED_OCR_CONTEXT_LENGTH}",
                 f"UNLIMITED_OCR_SGLANG_MAX_TOKENS={UNLIMITED_OCR_SGLANG_MAX_TOKENS}",
-                "PANDOCR_RUNTIME_SETTINGS_FILE=/app/data/runtime-settings.json",
-            ],
+                *compiled_code_cache("/root/.cache/huggingface/compiled-transformers"),
+            ]),
             "User": "root",
             "ExposedPorts": {"8080/tcp": {}},
             "HostConfig": host_config(
@@ -1361,7 +1866,6 @@ def container_payload_for(service_name: str, *, host_root: str, network_name: st
                     bind_path(host_root, "unlimited_ocr_adapter.py", "/app/unlimited_ocr_adapter.py", readonly=True),
                     bind_path(host_root, "ocr_pages.py", "/app/ocr_pages.py", readonly=True),
                     bind_path(host_root, "model_cache_unlimited_ocr", "/root/.cache/huggingface"),
-                    bind_path(host_root, "data", "/app/data"),
                 ],
                 port_bindings={"8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": UNLIMITED_OCR_API_PORT}]},
             ),
@@ -1371,9 +1875,7 @@ def container_payload_for(service_name: str, *, host_root: str, network_name: st
         return {
             "Image": image,
             "Cmd": [
-                "python3",
-                "-m",
-                "sglang.launch_server",
+                "sh", "-c", SGLANG_LAUNCH, "sglang",
                 "--model-path",
                 UNLIMITED_OCR_MODEL_NAME,
                 "--revision",
@@ -1407,9 +1909,9 @@ def container_payload_for(service_name: str, *, host_root: str, network_name: st
                 "--port",
                 "10000",
             ],
-            "Env": [
+            "Env": model_environment([
                 "HF_HOME=/root/.cache/huggingface",
-                "CUDA_VISIBLE_DEVICES=0",
+                f"HF_ENDPOINT={HF_ENDPOINT}",
                 "SGLANG_UOCR_EANABLE_DOC_LIMIT=1",
                 "SGLANG_UOCR_DOC_GUNDAM_PAGE_WINDOW=10",
                 "SGLANG_UOCR_DOC_BASE_PAGE_WINDOW=10",
@@ -1422,13 +1924,13 @@ def container_payload_for(service_name: str, *, host_root: str, network_name: st
                 "SGLANG_UOCR_GRAPH_METADATA_INPUTS=1",
                 "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=0",
                 "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True",
-            ],
+                *compiled_code_cache("/root/.cache/huggingface/compiled-sglang"),
+            ]),
             "User": "root",
             "ExposedPorts": {"10000/tcp": {}},
             "HostConfig": host_config(
                 network_name=network_name,
                 binds=[bind_path(host_root, "model_cache_unlimited_ocr", "/root/.cache/huggingface")],
-                port_bindings={"10000/tcp": [{"HostIp": "127.0.0.1", "HostPort": UNLIMITED_OCR_SGLANG_PORT}]},
                 shm_size=34_359_738_368,
             ),
             "Healthcheck": healthcheck("curl -f http://localhost:10000/ready || exit 1", 900),
@@ -1437,22 +1939,22 @@ def container_payload_for(service_name: str, *, host_root: str, network_name: st
         return {
             "Image": image,
             "Cmd": ["uvicorn", "ovisocr2_adapter:app", "--host", "0.0.0.0", "--port", "8080"],
-            "Env": [
+            "Env": model_environment([
                 "HF_HOME=/root/.cache/huggingface",
-                "CUDA_VISIBLE_DEVICES=0",
+                f"HF_ENDPOINT={HF_ENDPOINT}",
                 "VLLM_USE_FLASHINFER_SAMPLER=0",
                 f"OVISOCR2_MODEL_NAME={OVISOCR2_MODEL_NAME}",
                 f"OVISOCR2_MODEL_REVISION={OVISOCR2_MODEL_REVISION}",
                 f"OVISOCR3_OUTPUT_FORMAT={OVISOCR3_OUTPUT_FORMAT}",
-                f"OVISOCR3_BACKEND={OVISOCR3_BACKEND}",
-                f"OVISOCR3_TRANSFORMERS_DTYPE={ovis_env('TRANSFORMERS_DTYPE', 'auto')}",
+                f"OVISOCR3_BACKEND={ovis_env('BACKEND', '')}",
+                f"OVISOCR3_TRANSFORMERS_DTYPE={ovis_env('TRANSFORMERS_DTYPE', '')}",
                 f"OVISOCR3_TRANSFORMERS_DEVICE={ovis_env('TRANSFORMERS_DEVICE', 'auto')}",
-                f"OVISOCR3_MAX_PIXELS={ovis_env('MAX_PIXELS', '8294400')}",
+                f"OVISOCR3_MAX_PIXELS={ovis_env('MAX_PIXELS', '')}",
                 f"OVISOCR3_MIN_PIXELS={ovis_env('MIN_PIXELS', '200704')}",
                 f"OVISOCR3_MAX_RENDER_PIXELS={ovis_env('MAX_RENDER_PIXELS', '60000000')}",
-                f"OVISOCR3_RELEASE_CUDA_CACHE={ovis_env('RELEASE_CUDA_CACHE', '0')}",
+                f"OVISOCR3_RELEASE_CUDA_CACHE={ovis_env('RELEASE_CUDA_CACHE', '')}",
                 f"OVISOCR3_DOCUMENT_TOOL_MAX_TOKENS={ovis_env('DOCUMENT_TOOL_MAX_TOKENS', '2048')}",
-                f"OVISOCR3_ATTENTION_IMPLEMENTATION={OVISOCR3_ATTENTION_IMPLEMENTATION}",
+                f"OVISOCR3_ATTENTION_IMPLEMENTATION={ovis_env('ATTENTION_IMPLEMENTATION', '')}",
                 f"OVISOCR2_KV_CACHE_MEMORY_MB={OVISOCR2_KV_CACHE_MEMORY_MB}",
                 f"OVISOCR2_STARTUP_MEMORY_FRACTION={OVISOCR2_STARTUP_MEMORY_FRACTION}",
                 f"OVISOCR2_MAX_MODEL_LEN={OVISOCR2_MAX_MODEL_LEN}",
@@ -1462,7 +1964,8 @@ def container_payload_for(service_name: str, *, host_root: str, network_name: st
                 f"OVISOCR2_MAX_PAGES_PER_REQUEST={OVISOCR2_MAX_PAGES_PER_REQUEST}",
                 f"OVISOCR3_MAX_DOCUMENT_PAGES={ovis_env('MAX_DOCUMENT_PAGES', '400')}",
                 f"OVISOCR2_GDN_PREFILL_BACKEND={OVISOCR2_GDN_PREFILL_BACKEND}",
-            ],
+                *compiled_code_cache("/root/.cache/vllm", "/root/.cache/vllm"),
+            ]),
             "User": "root",
             "ExposedPorts": {"8080/tcp": {}},
             "HostConfig": host_config(
@@ -1482,18 +1985,18 @@ def container_payload_for(service_name: str, *, host_root: str, network_name: st
             "User": "root",
             "Entrypoint": ["/bin/bash"],
             "Cmd": ["/home/hpd/start-pandocr.sh"],
-            "Env": [
+            "Env": model_environment([
                 "HF_HOME=/home/hpd/.cache/huggingface",
-                f"HF_ENDPOINT={os.getenv('HF_ENDPOINT', 'https://huggingface.co')}",
+                f"HF_ENDPOINT={HF_ENDPOINT}",
                 "MAX_PATCHES_WITH_RESIZE=true",
-                "CUDA_VISIBLE_DEVICES=0",
                 f"HPD_PARSING_MODEL_NAME={HPD_PARSING_MODEL_NAME}",
                 f"HPD_PARSING_MODEL_REVISION={os.getenv('HPD_PARSING_MODEL_REVISION', '91de80054c23ab4238e3d7073fa2b83c2a7e301e')}",
                 f"HPD_PARSING_SERVED_MODEL_NAME={HPD_PARSING_SERVED_MODEL_NAME}",
                 f"HPD_PARSING_MAX_MODEL_LEN={HPD_PARSING_MAX_MODEL_LEN}",
                 f"HPD_PARSING_GPU_MEMORY_UTILIZATION={HPD_PARSING_GPU_MEMORY_UTILIZATION}",
                 f"HPD_PARSING_GPU_MEMORY_TARGET_MIB={HPD_PARSING_GPU_MEMORY_TARGET_MIB}",
-            ],
+                *compiled_code_cache("/home/hpd/.cache/huggingface/compiled"),
+            ]),
             "ExposedPorts": {"8118/tcp": {}},
             "HostConfig": host_config(
                 network_name=network_name,
@@ -1519,6 +2022,7 @@ def container_payload_for(service_name: str, *, host_root: str, network_name: st
                 f"HPD_PARSING_PDF_DPI={HPD_PARSING_PDF_DPI}",
                 f"HPD_PARSING_MAX_PAGES_PER_REQUEST={HPD_PARSING_MAX_PAGES_PER_REQUEST}",
                 f"HPD_PARSING_MAX_RENDER_PIXELS={os.getenv('HPD_PARSING_MAX_RENDER_PIXELS', '60000000')}",
+                f"HPD_PARSING_MAX_PAGE_EDGE={os.getenv('HPD_PARSING_MAX_PAGE_EDGE', '4096')}",
                 f"HPD_PARSING_MAX_CONCURRENCY={HPD_PARSING_MAX_CONCURRENCY}",
                 f"HPD_PARSING_REQUEST_TIMEOUT={HPD_PARSING_REQUEST_TIMEOUT}",
             ],
@@ -1526,6 +2030,7 @@ def container_payload_for(service_name: str, *, host_root: str, network_name: st
             "HostConfig": host_config(
                 network_name=network_name,
                 binds=[],
+                gpu=False,
                 port_bindings={"8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": HPD_PARSING_API_PORT}]},
             ),
             "Healthcheck": healthcheck(
@@ -1537,9 +2042,9 @@ def container_payload_for(service_name: str, *, host_root: str, network_name: st
         return {
             "Image": image,
             "Cmd": ["uvicorn", "navidc_ocr_adapter:app", "--host", "0.0.0.0", "--port", "8080"],
-            "Env": [
+            "Env": model_environment([
                 "HF_HOME=/root/.cache/huggingface",
-                "CUDA_VISIBLE_DEVICES=0",
+                f"HF_ENDPOINT={HF_ENDPOINT}",
                 f"NAVIDC_OCR_MODEL_NAME={NAVIDC_OCR_MODEL_NAME}",
                 f"NAVIDC_OCR_MODEL_REVISION={NAVIDC_OCR_MODEL_REVISION}",
                 f"NAVIDC_OCR_SOURCE_REVISION={NAVIDC_OCR_SOURCE_REVISION}",
@@ -1552,9 +2057,10 @@ def container_payload_for(service_name: str, *, host_root: str, network_name: st
                 f"NAVIDC_OCR_MAX_IMAGE_EDGE={os.getenv('NAVIDC_OCR_MAX_IMAGE_EDGE', '8000')}",
                 f"NAVIDC_OCR_MAX_CONCURRENCY={os.getenv('NAVIDC_OCR_MAX_CONCURRENCY', '8')}",
                 f"NAVIDC_OCR_MAX_MODEL_LEN={os.getenv('NAVIDC_OCR_MAX_MODEL_LEN', '32768')}",
-                f"NAVIDC_OCR_GPU_MEMORY_UTILIZATION={os.getenv('NAVIDC_OCR_GPU_MEMORY_UTILIZATION', '0.90')}",
+                f"NAVIDC_OCR_GPU_MEMORY_UTILIZATION={NAVIDC_OCR_GPU_MEMORY_UTILIZATION}",
                 f"NAVIDC_OCR_LAYOUT_MODE={os.getenv('NAVIDC_OCR_LAYOUT_MODE', 'Detection')}",
-            ],
+                *compiled_code_cache("/root/.cache/huggingface/compiled"),
+            ]),
             "User": "root",
             "ExposedPorts": {"8080/tcp": {}},
             "HostConfig": host_config(
@@ -1568,17 +2074,28 @@ def container_payload_for(service_name: str, *, host_root: str, network_name: st
     raise ValueError(f"Unknown deploy service: {service_name}")
 
 
-async def ensure_runtime_service_created(service_name: str) -> None:
-    if service_name in {"paddleocr-vlm-server", "paddleocr-vl-api", "hpd-parsing-server"}:
+async def prepare_service_image(service_name: str) -> None:
+    if image_is_published(service_name):
         await docker_pull_image(docker_image_name_for(service_name))
     else:
         await docker_build_image(service_name)
-    network_name = await docker_network_name()
-    host_root = await docker_host_repo_root()
-    await docker_create_container(
-        service_name,
-        container_payload_for(service_name, host_root=host_root, network_name=network_name),
-    )
+
+
+async def runtime_service_payload(service_name: str) -> tuple[dict, str]:
+    """Container settings for a service and the id of the network it belongs to."""
+    network_name, network_id = await docker_network()
+    if not gpu_preflight_cache.get("seen"):
+        await probe_gpu_preflight()
+    payload = container_payload_for(service_name, host_root=await docker_host_repo_root(), network_name=network_name)
+    return {**payload, "Labels": await compose_labels(service_name)}, network_id
+
+
+async def ensure_runtime_service_created(service_name: str) -> None:
+    await prepare_service_image(service_name)
+    payload, network_id = await runtime_service_payload(service_name)
+    await docker_create_container(service_name, payload, network_id=network_id)
+
+
 
 
 def services_for_model_deploy(model_id: str, backend: str | None = None) -> list[str]:
@@ -1605,8 +2122,6 @@ async def ensure_model_runtime_created(model_id: str, backend: str | None = None
         await ensure_runtime_service_created(service_name)
 
 
-async def unlimited_ocr_generation_upgrade_needed() -> bool:
-    return await model_images_need_upgrade("unlimited-ocr", unlimited_ocr_runtime_backend)
 
 
 def container_image_changed(container: dict, expected: str | None) -> bool:
@@ -1617,22 +2132,13 @@ def container_image_changed(container: dict, expected: str | None) -> bool:
     return current.rsplit("@", 1)[-1] != expected.rsplit("@", 1)[-1]
 
 
-async def model_images_need_upgrade(model_id: str, backend: str | None = None) -> bool:
-    for name in services_for_model_deploy(model_id, backend):
-        existing = await inspect_container(name)
-        if existing.get("exists") and container_image_changed(existing, docker_image_name_for(name)):
-            return True
-    return False
 
 
-async def ovisocr_generation_upgrade_needed() -> bool:
-    existing = await inspect_container('ovisocr2-api')
-    return bool(existing.get('exists') and existing.get('image') and existing['image'] != docker_image_name_for('ovisocr2-api'))
 
 
 async def fetch_http_health(url: str) -> tuple[bool, dict]:
     try:
-        async with httpx.AsyncClient(timeout=3.0) as client:
+        async with internal_client(3.0) as client:
             response = await client.get(url)
         data = {}
         try:
@@ -1644,11 +2150,6 @@ async def fetch_http_health(url: str) -> tuple[bool, dict]:
         return 200 <= response.status_code < 300, data
     except Exception:
         return False, {}
-
-
-async def check_http_health(url: str) -> bool:
-    ok, _ = await fetch_http_health(url)
-    return ok
 
 
 def model_health_ready_state(model_id: str, health_ok: bool, health_data: dict) -> tuple[bool, str]:
@@ -1729,8 +2230,14 @@ async def model_runtime_status(model_id: str) -> dict:
     ):
         ready, health_state = False, "generation-mismatch"
 
+    # The API container can be healthy while the model server behind it is not.
+    server_health = {container.get("health") for container in containers[:-1]}
     if any_missing:
         state = "missing"
+    elif any(container.get("state") == "restarting" and container.get("restartCount", 0) >= 3 for container in containers):
+        ready, state = False, "error"
+    elif all_running and server_health & {"starting", "unhealthy"}:
+        ready, state = False, "starting" if "starting" in server_health else "unhealthy"
     elif health_ok:
         state = health_state
     elif any_running:
@@ -1784,7 +2291,7 @@ async def runtime_exclusivity_snapshot(statuses: dict[str, dict] | None = None) 
     return {
         "runningModelIds": running_model_ids,
         "readyModelIds": ready_model_ids,
-        "exclusivityViolation": len(running_model_ids) > 1 or len(ready_model_ids) > 1,
+        "exclusivityViolation": MODELS_SHARE_ONE_GPU and (len(running_model_ids) > 1 or len(ready_model_ids) > 1),
     }
 
 
@@ -1856,6 +2363,10 @@ async def build_model_runtime_payload() -> dict:
     }
 
 
+def add_model_runtime_warning(message: str) -> None:
+    model_runtime_operation["warning"] = "\n".join(filter(None, [model_runtime_operation.get("warning"), message]))
+
+
 def set_model_runtime_operation(state: str, message: str = "", target_model_id: str | None = None) -> None:
     now = time.time()
     if target_model_id:
@@ -1863,9 +2374,11 @@ def set_model_runtime_operation(state: str, message: str = "", target_model_id: 
     model_runtime_operation["state"] = state
     model_runtime_operation["message"] = message
     model_runtime_operation["updatedAt"] = now
+    model_runtime_operation["progress"] = None
     if state == "switching":
         model_runtime_operation["startedAt"] = now
         model_runtime_operation["diagnostics"] = None
+        model_runtime_operation["warning"] = None
 
 
 def controller_ocr_lease_store_status() -> dict:
@@ -2080,6 +2593,9 @@ async def acquire_controller_ocr_lease(model_id: str) -> dict:
     if model_id not in MODEL_RUNTIME_CONFIG:
         raise HTTPException(status_code=400, detail="Unknown model id")
 
+    if model_runtime_task and not model_runtime_task.done():
+        # The switch holds the lock until it ends. Say so at once instead of waiting.
+        raise HTTPException(status_code=409, detail="Model runtime is switching. Wait before starting OCR.")
     async with model_runtime_lock:
         require_controller_ocr_lease_store_ready()
         if not prune_controller_ocr_leases():
@@ -2089,8 +2605,6 @@ async def acquire_controller_ocr_lease(model_id: str) -> dict:
             )
         if model_runtime_task and not model_runtime_task.done():
             raise HTTPException(status_code=409, detail="Model runtime is switching. Wait before starting OCR.")
-        if unlimited_ocr_backend_task and not unlimited_ocr_backend_task.done():
-            raise HTTPException(status_code=409, detail="Unlimited-OCR-2 backend is switching. Wait before starting OCR.")
         if model_runtime_operation.get("state") == "switching":
             raise HTTPException(status_code=409, detail="Model runtime is switching. Wait before starting OCR.")
         leased_model_ids = {str(lease.get("modelId") or "") for lease in controller_ocr_leases.values()}
@@ -2147,26 +2661,51 @@ async def acquire_controller_ocr_lease(model_id: str) -> dict:
 
 
 async def release_controller_ocr_lease(lease_id: str) -> bool:
-    async with model_runtime_lock:
-        require_controller_ocr_lease_store_ready()
-        if not prune_controller_ocr_leases():
-            raise HTTPException(
-                status_code=503,
-                detail="Controller OCR lease cleanup could not be persisted; release remains fail-closed.",
-            )
-        if lease_id not in controller_ocr_leases:
-            return False
-        next_leases = dict(controller_ocr_leases)
-        next_leases.pop(lease_id)
-        try:
-            _commit_controller_ocr_leases(next_leases)
-        except Exception as error:
-            logger.exception("Failed to persist controller OCR lease release")
-            raise HTTPException(
-                status_code=503,
-                detail="Controller OCR lease release could not be persisted; the lease remains active.",
-            ) from error
-        return True
+    # Without the lock that a switch holds for minutes. Nothing here waits, so
+    # no other request can change the leases in between.
+    require_controller_ocr_lease_store_ready()
+    if not prune_controller_ocr_leases():
+        raise HTTPException(
+            status_code=503,
+            detail="Controller OCR lease cleanup could not be persisted; release remains fail-closed.",
+        )
+    if lease_id not in controller_ocr_leases:
+        return False
+    next_leases = dict(controller_ocr_leases)
+    next_leases.pop(lease_id)
+    try:
+        _commit_controller_ocr_leases(next_leases)
+    except Exception as error:
+        logger.exception("Failed to persist controller OCR lease release")
+        raise HTTPException(
+            status_code=503,
+            detail="Controller OCR lease release could not be persisted; the lease remains active.",
+        ) from error
+    return True
+
+
+async def reconcile_controller_ocr_leases(active_lease_ids: list[str]) -> int:
+    """Drop leases the Web process no longer holds, for example after it was killed."""
+    active = set(active_lease_ids)
+    require_controller_ocr_lease_store_ready()
+    kept = {
+        lease_id: lease
+        for lease_id, lease in controller_ocr_leases.items()
+        if lease_id in active
+    }
+    released = len(controller_ocr_leases) - len(kept)
+    if not released:
+        return 0
+    try:
+        _commit_controller_ocr_leases(kept)
+    except Exception as error:
+        logger.exception("Failed to persist controller OCR lease reconciliation")
+        raise HTTPException(
+            status_code=503,
+            detail="Controller OCR lease reconciliation could not be persisted; the leases remain active.",
+        ) from error
+    logger.warning("Released %d OCR lease(s) that the Web process no longer holds", released)
+    return released
 
 
 async def wait_model_ready(model_id: str, timeout: float) -> None:
@@ -2175,18 +2714,35 @@ async def wait_model_ready(model_id: str, timeout: float) -> None:
         status = await model_runtime_status(model_id)
         if status["ready"]:
             return
+        if status.get("state") == "error":
+            health = status.get("health") or {}
+            reason = (health.get("transformers") or health).get("modelError")
+            raise RuntimeError(f"{model_id} could not load its model" + (f": {reason}" if reason else ""))
         await asyncio.sleep(3)
     raise TimeoutError(f"Timed out waiting for {model_id} to become ready")
 
 
 async def wait_container_runtime_ready(container_name: str, timeout: float) -> None:
     deadline = time.monotonic() + timeout
+    restarts = exit_code = None
     while time.monotonic() < deadline:
         status = await inspect_container(container_name)
         if not status["exists"]:
             raise RuntimeError(f"Docker container {container_name} is missing. Run docker compose up --no-start first.")
         if status["running"] and status["health"] in {"healthy", "none"}:
             return
+        count = int(status.get("restartCount") or 0)
+        restarts = count if restarts is None else restarts
+        # Docker keeps restarting a service that cannot start, and reports exit code 0 while it runs again.
+        ended = status.get("state") in {"exited", "dead"}
+        exit_code = status.get("exitCode") if ended else status.get("exitCode") or exit_code
+        if ended or count - restarts >= 2:
+            details = [f"exit code {exit_code}" if ended or exit_code else f"started {count - restarts + 1} times"]
+            if status.get("outOfMemory"):
+                details.append("out of memory")
+            if status.get("error"):
+                details.append(status["error"])
+            raise RuntimeError(f"Docker container {container_name} stopped while starting ({', '.join(details)})")
         await asyncio.sleep(3)
     raise TimeoutError(f"Timed out waiting for Docker container {container_name} to become healthy")
 
@@ -2197,7 +2753,7 @@ def unlimited_ocr_adapter_base_url() -> str:
 
 async def call_unlimited_ocr_adapter_control(path: str, *, timeout: float | None = None) -> dict:
     control_timeout = timeout if timeout is not None else MODEL_SWITCH_TIMEOUT
-    async with httpx.AsyncClient(timeout=control_timeout) as client:
+    async with internal_client(control_timeout) as client:
         response = await client.post(f"{unlimited_ocr_adapter_base_url()}{path}")
     if response.status_code >= 400:
         raise RuntimeError(f"Unlimited-OCR-2 adapter control failed ({response.status_code}): {response.text}")
@@ -2212,8 +2768,11 @@ async def wait_unlimited_ocr_backend_ready(backend: str, timeout: float) -> None
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         status = await model_runtime_status("unlimited-ocr")
-        if status.get("ready") and status.get("unlimitedOcrBackend") == backend:
-            return
+        if status.get("unlimitedOcrBackend") == backend:
+            if status.get("ready"):
+                return
+            if status.get("state") == "error":
+                raise RuntimeError(status.get("error") or f"Unlimited-OCR-2 {backend} backend could not be loaded")
         await asyncio.sleep(3)
     raise TimeoutError(f"Timed out waiting for Unlimited-OCR-2 {backend} backend to become ready")
 
@@ -2413,212 +2972,186 @@ async def stop_target_model_containers_for_restart(model_id: str) -> None:
     )
 
 
-async def activate_model_runtime(model_id: str) -> bool:
+async def start_model_containers(model_id: str) -> None:
+    """Start a model whose containers exist, after the GPU became free."""
+    deadline = time.monotonic() + MODEL_SWITCH_TIMEOUT
+
+    def remaining() -> float:
+        return max(3, deadline - time.monotonic())
+
+    # A partial or backend-mismatched target can itself retain VRAM. Stop and
+    # double-inspect it before the release samples so the gate measures a
+    # genuinely empty hand-off, then perform a clean start.
+    await stop_target_model_containers_for_restart(model_id)
+    if MODEL_RUNTIME_CONFIG[model_id].get("gpu_memory"):
+        probed = (cached_gpu_preflight() or {}).get("status") == "ready"
+        await ensure_model_gpu_compatible(model_id, refresh=not probed)
+        await wait_for_stable_gpu_release(model_id, timeout=remaining())
+    for container_name in MODEL_RUNTIME_CONFIG[model_id]["start_order"]:
+        await docker_container_action(container_name, "start")
+        await wait_container_runtime_ready(container_name, remaining())
+    if model_id == "unlimited-ocr":
+        await ensure_unlimited_ocr_backend_runtime(
+            unlimited_ocr_runtime_backend, remaining(), gpu_release_gate_passed=True,
+        )
+    await wait_model_ready(model_id, remaining())
+    await assert_non_target_model_containers_stopped(model_id)
+    await assert_target_model_ready_and_exclusive(model_id)
+
+
+async def restore_model_after_failed_switch(model_id: str, target_model_id: str, reason: str) -> str:
+    """Bring back the model that worked before; returns what to tell the user."""
+    set_model_runtime_operation("switching", f"{reason}; starting {model_id} again", target_model_id)
+    try:
+        await stop_non_target_model_containers(model_id)
+        await assert_non_target_model_containers_stopped(model_id)
+        await start_model_containers(model_id)
+        return f"{model_id} is running again"
+    except Exception as error:
+        logger.exception("The previous model %s could not be started again", model_id)
+        await cleanup_model_runtime_containers(model_id)
+        return f"{model_id} could not be started again: {describe_error(error)}"
+
+
+async def activate_model_runtime(model_id: str, *, backend: str | None = None, deploy: bool = False) -> bool:
+    """Make one model the only user of the GPU.
+
+    Everything that can fail without touching the running model comes first,
+    and a switch that fails later brings that model back.
+    """
+    global unlimited_ocr_runtime_backend
     if model_id not in MODEL_RUNTIME_CONFIG:
         raise ValueError(f"Unknown model id: {model_id}")
     if not model_control_available():
         raise RuntimeError("Docker model control is not available")
 
     async with model_runtime_lock:
-        set_model_runtime_operation("switching", f"Switching to {model_id}", model_id)
-        switch_started_at = time.monotonic()
-        target_start_attempted = False
-        retained_ready_target = False
-        non_target_exclusivity_confirmed = False
+        set_model_runtime_operation("switching", f"{'Deploying' if deploy else 'Switching to'} {model_id}", model_id)
+        began = time.time()
+        previous_backend = unlimited_ocr_runtime_backend
+        previous_model_id = None
+        containers_touched = False
         try:
+            # Whether a model is ready depends on the backend that is in use so far.
+            snapshot = await runtime_exclusivity_snapshot()
+            if backend:
+                unlimited_ocr_runtime_backend = normalize_unlimited_ocr_backend(backend)
+            services = services_for_model_deploy(model_id, unlimited_ocr_runtime_backend)
+            if not deploy and not any([(await inspect_container(name)).get("exists") for name in services]):
+                raise RuntimeError(f"{model_id} is not deployed yet")
+            if snapshot["exclusivityViolation"]:
+                # Two models share the GPU right now. Ending that comes first.
+                containers_touched = True
+                await stop_non_target_model_containers(model_id)
+                await assert_non_target_model_containers_stopped(model_id)
+            elif snapshot["readyModelIds"] and snapshot["runningModelIds"] == snapshot["readyModelIds"]:
+                previous_model_id = snapshot["readyModelIds"][0]
+
+            gpu_required = bool(MODEL_RUNTIME_CONFIG[model_id].get("gpu_memory"))
+            if gpu_required and previous_model_id != model_id and await gpu_probe_image(model_id):
+                await ensure_model_gpu_compatible(model_id)
+            # Replacing an outdated container of the running model stops it.
+            containers_touched = containers_touched or previous_model_id == model_id
+            await ensure_model_runtime_created(model_id, unlimited_ocr_runtime_backend)
+            model_runtime_operation["progress"] = None
+
+            containers_touched = True
             await stop_non_target_model_containers(model_id)
             await assert_non_target_model_containers_stopped(model_id)
-            non_target_exclusivity_confirmed = True
-            if model_id == "paddleocr-vl-1.8" and await model_images_need_upgrade(model_id):
-                await ensure_model_runtime_created(model_id)
-            if model_id == "unlimited-ocr" and await unlimited_ocr_generation_upgrade_needed():
-                await ensure_model_runtime_created(model_id, unlimited_ocr_runtime_backend)
-            if model_id == 'ovisocr2' and await ovisocr_generation_upgrade_needed():
-                await ensure_model_runtime_created(model_id)
-
-            # An idempotent request for the already unique, ready target must
-            # not compare free VRAM against a model that is intentionally still
-            # loaded.  Re-verify exclusivity after the two stopped samples and
-            # leave the healthy target untouched.
+            # A request for the model that already runs must not compare free
+            # VRAM against a model that is intentionally still loaded.
             if await target_model_is_unique_running_and_ready(model_id):
-                retained_ready_target = True
                 await assert_target_model_ready_and_exclusive(model_id)
-                set_model_runtime_operation("ready", f"{model_id} is ready", model_id)
-                return True
-
-            # A partial or backend-mismatched target can itself retain VRAM.
-            # Stop and double-inspect it before the release samples so the gate
-            # measures a genuinely empty hand-off, then perform a clean start.
-            await stop_target_model_containers_for_restart(model_id)
-
-            # Probe only after other logical runtimes are proven stopped.  This
-            # both prevents a failed preflight from preserving an exclusivity
-            # violation and avoids measuring the target alongside old GPU work.
-            if MODEL_RUNTIME_CONFIG[model_id].get("gpu_memory"):
-                await ensure_model_gpu_compatible(model_id)
-                remaining_timeout = MODEL_SWITCH_TIMEOUT - (time.monotonic() - switch_started_at)
-                await wait_for_stable_gpu_release(model_id, timeout=remaining_timeout)
-            for container_name in MODEL_RUNTIME_CONFIG[model_id]["start_order"]:
-                remaining_timeout = max(3, MODEL_SWITCH_TIMEOUT - (time.monotonic() - switch_started_at))
-                target_start_attempted = True
-                await docker_container_action(container_name, "start")
-                await wait_container_runtime_ready(container_name, remaining_timeout)
-
-            if model_id == "unlimited-ocr":
-                remaining_timeout = max(3, MODEL_SWITCH_TIMEOUT - (time.monotonic() - switch_started_at))
-                await ensure_unlimited_ocr_backend_runtime(
-                    unlimited_ocr_runtime_backend,
-                    remaining_timeout,
-                    gpu_release_gate_passed=True,
-                )
-
-            remaining_timeout = max(3, MODEL_SWITCH_TIMEOUT - (time.monotonic() - switch_started_at))
-            await wait_model_ready(model_id, remaining_timeout)
-            await assert_non_target_model_containers_stopped(model_id)
-            await assert_target_model_ready_and_exclusive(model_id)
+            else:
+                await start_model_containers(model_id)
+            if backend:
+                save_runtime_settings({"unlimitedOcrBackend": unlimited_ocr_runtime_backend})
             set_model_runtime_operation("ready", f"{model_id} is ready", model_id)
             return True
         except Exception as err:
             logger.exception("Model runtime switch failed")
-            cleanup_target = (
-                target_start_attempted
-                or retained_ready_target
-                or not non_target_exclusivity_confirmed
-            )
-            cleanup_errors = await cleanup_model_runtime_containers(model_id) if cleanup_target else []
-            message = str(err)
-            if cleanup_errors:
-                message += "; cleanup failed: " + "; ".join(cleanup_errors)
+            message = describe_error(err)
+            diagnostics = await model_failure_diagnostics(model_id, err, since=began)
+            if containers_touched:
+                cleanup_errors = await cleanup_model_runtime_containers(model_id)
+                if cleanup_errors:
+                    message += "; cleanup failed: " + "; ".join(cleanup_errors)
+            backend_changed = unlimited_ocr_runtime_backend != previous_backend
+            unlimited_ocr_runtime_backend = previous_backend
+            # Starting the same model with the same settings would only fail again.
+            if containers_touched and previous_model_id and (previous_model_id != model_id or backend_changed):
+                if previous_model_id == model_id:
+                    with contextlib.suppress(Exception):
+                        await ensure_model_runtime_created(model_id, previous_backend)
+                message += "; " + await restore_model_after_failed_switch(previous_model_id, model_id, message)
             set_model_runtime_operation("error", message, model_id)
-            model_runtime_operation["diagnostics"] = await model_failure_diagnostics(model_id, err)
+            model_runtime_operation["diagnostics"] = diagnostics
             return False
 
 
-async def schedule_model_runtime_activation(model_id: str) -> None:
+def require_idle_model_runtime(action: str) -> None:
+    require_controller_ocr_lease_store_ready()
+    if ocr_active_count > 0 or controller_ocr_lease_count() > 0:
+        raise HTTPException(status_code=409, detail=f"OCR is running. Wait for the active task before {action}.")
+    if model_runtime_task and not model_runtime_task.done():
+        raise HTTPException(status_code=409, detail="Model runtime is already busy. Wait for it to finish.")
+
+
+async def schedule_model_runtime_activation(
+    model_id: str, *, backend: str | None = None, deploy: bool = False, action: str = "switching models",
+) -> None:
     global model_runtime_task
     if model_id not in MODEL_RUNTIME_CONFIG:
         raise HTTPException(status_code=400, detail="Unknown model id")
     if not model_control_available():
         raise HTTPException(status_code=503, detail="Docker model control is not available")
+    # A switch holds the lock until it ends. Say so at once instead of waiting.
+    require_idle_model_runtime(action)
     async with model_runtime_lock:
-        require_controller_ocr_lease_store_ready()
-        if ocr_active_count > 0 or controller_ocr_lease_count() > 0:
-            raise HTTPException(status_code=409, detail="OCR is running. Wait for the active task before switching models.")
-        if model_runtime_task and not model_runtime_task.done():
-            raise HTTPException(status_code=409, detail="Model runtime is already busy. Wait for it to finish.")
-        if unlimited_ocr_backend_task and not unlimited_ocr_backend_task.done():
-            raise HTTPException(status_code=409, detail="Unlimited-OCR-2 backend is switching. Wait for it to finish.")
-        set_model_runtime_operation("switching", f"Switching to {model_id}", model_id)
-        model_runtime_task = asyncio.create_task(activate_model_runtime(model_id))
+        require_idle_model_runtime(action)
+        set_model_runtime_operation("switching", f"{'Deploying' if deploy else 'Switching to'} {model_id}", model_id)
+        model_runtime_task = asyncio.create_task(activate_model_runtime(model_id, backend=backend, deploy=deploy))
 
 
-async def deploy_and_activate_model_runtime(model_id: str, backend: str | None = None) -> None:
-    global unlimited_ocr_runtime_backend
-    previous_backend = unlimited_ocr_runtime_backend
-    requested_backend: str | None = None
-    try:
-        if model_id == "unlimited-ocr" and backend:
-            requested_backend = normalize_unlimited_ocr_backend(backend)
-            unlimited_ocr_runtime_backend = requested_backend
-        set_model_runtime_operation("switching", f"Deploying {model_id}", model_id)
-        await ensure_model_runtime_created(model_id, backend)
-        activated = await activate_model_runtime(model_id)
-        if activated is False:
-            raise RuntimeError(
-                model_runtime_operation.get("message")
-                or f"{model_id} failed final runtime verification"
-            )
-        if requested_backend:
-            save_runtime_settings({"unlimitedOcrBackend": requested_backend})
-    except Exception as err:
-        logger.exception("Model runtime deployment failed")
-        if requested_backend:
-            unlimited_ocr_runtime_backend = previous_backend
-            with contextlib.suppress(Exception):
-                save_runtime_settings({"unlimitedOcrBackend": previous_backend})
-        set_model_runtime_operation("error", str(err), model_id)
-        model_runtime_operation["diagnostics"] = await model_failure_diagnostics(model_id, err)
 
 
 async def schedule_model_runtime_deploy(model_id: str, backend: str | None = None) -> None:
-    global model_runtime_task
-    if model_id not in MODEL_RUNTIME_CONFIG:
-        raise HTTPException(status_code=400, detail="Unknown model id")
-    if not model_control_available():
-        raise HTTPException(status_code=503, detail="Docker model control is not available")
-    async with model_runtime_lock:
-        require_controller_ocr_lease_store_ready()
-        if ocr_active_count > 0 or controller_ocr_lease_count() > 0:
-            raise HTTPException(status_code=409, detail="OCR is running. Wait for the active task before deploying models.")
-        if model_runtime_task and not model_runtime_task.done():
-            raise HTTPException(status_code=409, detail="Model runtime is already busy. Wait for it to finish.")
-        if unlimited_ocr_backend_task and not unlimited_ocr_backend_task.done():
-            raise HTTPException(status_code=409, detail="Unlimited-OCR-2 backend is switching. Wait for it to finish.")
-        set_model_runtime_operation("switching", f"Deploying {model_id}", model_id)
-        model_runtime_task = asyncio.create_task(deploy_and_activate_model_runtime(model_id, backend))
+    backend = normalize_unlimited_ocr_backend(backend) if backend and model_id == "unlimited-ocr" else None
+    await schedule_model_runtime_activation(model_id, backend=backend, deploy=True, action="deploying models")
 
 
-async def activate_unlimited_ocr_backend(backend: str) -> None:
-    global unlimited_ocr_runtime_backend
-    try:
-        if await unlimited_ocr_generation_upgrade_needed():
-            status = await model_runtime_status("unlimited-ocr")
-            if status.get("running"):
-                # Full activation handles migration and the GPU release gate;
-                # entering the backend lock first would deadlock that activation.
-                await deploy_and_activate_model_runtime("unlimited-ocr", backend)
-                return
-    except Exception as err:
-        logger.exception("Unlimited-OCR-2 generation check failed")
-        set_model_runtime_operation("error", str(err), "unlimited-ocr")
-        return
-    previous_backend = unlimited_ocr_runtime_backend
-    async with model_runtime_lock:
-        set_model_runtime_operation("switching", f"Switching Unlimited-OCR-2 backend to {backend}", "unlimited-ocr")
-        switch_started_at = time.monotonic()
-        unlimited_ocr_runtime_backend = backend
-        try:
-            status = await model_runtime_status("unlimited-ocr")
-            if status.get("running"):
-                remaining_timeout = max(3, MODEL_SWITCH_TIMEOUT - (time.monotonic() - switch_started_at))
-                await ensure_unlimited_ocr_backend_runtime(backend, remaining_timeout)
-            save_runtime_settings({"unlimitedOcrBackend": backend})
-            set_model_runtime_operation("ready", f"Unlimited-OCR-2 {backend} backend is ready", "unlimited-ocr")
-        except Exception as err:
-            logger.exception("Unlimited-OCR-2 backend switch failed")
-            unlimited_ocr_runtime_backend = previous_backend
-            with contextlib.suppress(Exception):
-                remaining_timeout = max(3, MODEL_SWITCH_TIMEOUT - (time.monotonic() - switch_started_at))
-                await ensure_unlimited_ocr_backend_runtime(previous_backend, remaining_timeout)
-            set_model_runtime_operation("error", str(err), "unlimited-ocr")
 
 
 async def schedule_unlimited_ocr_backend_activation(backend: str) -> None:
-    global unlimited_ocr_backend_task
+    global unlimited_ocr_runtime_backend
     if not ENABLE_UNLIMITED_OCR:
         raise HTTPException(status_code=404, detail="Unlimited-OCR-2 is not enabled")
     resolved_backend = normalize_unlimited_ocr_backend(backend)
+    require_idle_model_runtime("switching backends")
     async with model_runtime_lock:
-        require_controller_ocr_lease_store_ready()
-        if ocr_active_count > 0 or controller_ocr_lease_count() > 0:
-            raise HTTPException(status_code=409, detail="OCR is running. Wait for the active task before switching backends.")
-        if model_runtime_task and not model_runtime_task.done():
-            raise HTTPException(status_code=409, detail="Model runtime is switching. Wait for it to finish before switching backends.")
-        if unlimited_ocr_backend_task and not unlimited_ocr_backend_task.done():
-            raise HTTPException(status_code=409, detail="Unlimited-OCR-2 backend is already switching.")
-        if unlimited_ocr_runtime_backend == resolved_backend:
+        require_idle_model_runtime("switching backends")
+        changed = unlimited_ocr_runtime_backend != resolved_backend
+        running = changed and (await model_runtime_status("unlimited-ocr")).get("running")
+        if not running or not model_control_available():
+            # The next start of the model uses it.
+            unlimited_ocr_runtime_backend = resolved_backend
             save_runtime_settings({"unlimitedOcrBackend": resolved_backend})
             return
-        set_model_runtime_operation("switching", f"Switching Unlimited-OCR-2 backend to {resolved_backend}", "unlimited-ocr")
-        unlimited_ocr_backend_task = asyncio.create_task(activate_unlimited_ocr_backend(resolved_backend))
+    await schedule_model_runtime_deploy("unlimited-ocr", resolved_backend)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    ensure_task_data_dir()
+    await run_in_threadpool(remove_leftover_files)
     if model_control_available():
         await schedule_model_runtime_activation(DEFAULT_RUNTIME_MODEL_ID)
+    if MODEL_CONTROL_MODE == "remote" and MODEL_CONTROLLER_URL:
+        # This process holds no leases yet, so anything the controller still
+        # remembers belongs to a Web process that was killed mid-request.
+        schedule_controller_lease_reconcile()
     yield
+    if _lease_reconcile_task:
+        _lease_reconcile_task.cancel()
 
 
 app = FastAPI(
@@ -2628,14 +3161,6 @@ app = FastAPI(
     redoc_url="/redoc" if ENABLE_API_DOCS else None,
     openapi_url="/api/openapi.json",
     lifespan=lifespan,
-)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=CORS_ORIGINS,
-    allow_credentials="*" not in CORS_ORIGINS,
-    allow_methods=["*"],
-    allow_headers=["*"],
 )
 
 # Windows registry MIME mappings may classify .mjs as plain text, preventing
@@ -2657,11 +3182,17 @@ BROWSER_CODE_ASSET_PATHS = {
 def normalize_origin(value: str) -> str:
     try:
         parsed = urlsplit(value.strip())
+        host, port = parsed.hostname, parsed.port
     except ValueError:
         return ""
-    if not parsed.scheme or not parsed.netloc:
+    if not parsed.scheme or not host:
         return ""
-    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    scheme = parsed.scheme.lower()
+    host = f"[{host}]" if ":" in host else host
+    # Browsers leave out the default port, configuration files often do not.
+    if port is None or (scheme, port) in (("http", 80), ("https", 443)):
+        return f"{scheme}://{host}"
+    return f"{scheme}://{host}:{port}"
 
 
 def configured_origins_for_request(request: Request) -> set[str]:
@@ -2670,64 +3201,163 @@ def configured_origins_for_request(request: Request) -> set[str]:
 
 
 def request_origin_is_allowed(request: Request) -> bool:
-    if not ENFORCE_ORIGIN_CHECK or not request.url.path.startswith("/api/"):
-        return True
-    if request.method in SAFE_API_METHODS:
+    if not ENFORCE_ORIGIN_CHECK or not request.scope["path"].startswith("/api/") or "*" in CORS_ORIGINS:
         return True
     origin = request.headers.get("origin")
-    if not origin:
+    if origin and normalize_origin(origin) in configured_origins_for_request(request):
         return True
-    if "*" in CORS_ORIGINS:
+    if request.method in SAFE_API_METHODS:
+        # Following a link to a document is fine. Another site must not embed it.
+        return (request.headers.get("sec-fetch-site") != "cross-site"
+                or request.headers.get("sec-fetch-mode") == "navigate" or bool(origin))
+    return not origin and request.headers.get("sec-fetch-site") != "cross-site"
+
+
+def request_host_is_allowed(request: Request) -> bool:
+    """Stop another site from renaming itself to this address (DNS rebinding).
+
+    Only names can be redirected that way, so addresses are always accepted.
+    A token protects against it as well, because browsers do not send it.
+    """
+    if API_TOKEN or not ENFORCE_ORIGIN_CHECK or "*" in CORS_ORIGINS or "*" in ALLOWED_HOSTS:
         return True
-    return normalize_origin(origin) in configured_origins_for_request(request)
+    try:
+        host = urlsplit(f"//{request.headers.get('host', '')}").hostname or ""
+    except ValueError:
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    names = {urlsplit(origin).hostname for origin in configured_origins_for_request(request)}
+    return host in names | ALLOWED_HOSTS or host == "localhost" or host.endswith(".localhost")
 
 
-@app.middleware("http")
-async def enforce_request_security(request: Request, call_next):
-    if not request_origin_is_allowed(request):
-        return JSONResponse(status_code=403, content={"detail": "Cross-origin API request is not allowed"})
+CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; "
+    # Lets PDF.js run its bundled image decoders. JavaScript eval stays blocked.
+    "script-src 'self' 'wasm-unsafe-eval'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; "
+    "font-src 'self' data:; "
+    "connect-src 'self'; "
+    "worker-src 'self' blob:; "
+    "object-src 'none'; "
+    "form-action 'none'; "
+    "base-uri 'self'; "
+    "frame-ancestors 'none'"
+)
+# FastAPI's optional documentation pages load their viewer from a CDN.
+API_DOCS_SECURITY_POLICY = (
+    "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+    "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com; "
+    "font-src https://fonts.gstatic.com; img-src 'self' data: https://fastapi.tiangolo.com; "
+    "worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+)
 
-    if API_TOKEN and request.url.path.startswith("/api/") and not request_is_authenticated(request):
-        return JSONResponse(status_code=401, content={"detail": "Missing or invalid API token"})
 
-    if request.method in {"POST", "PUT", "PATCH"} and MAX_HTTP_BODY_BYTES > 0:
-        content_length = request.headers.get("content-length")
-        if content_length:
-            try:
-                if int(content_length) > MAX_HTTP_BODY_BYTES:
-                    max_mb = MAX_HTTP_BODY_BYTES / 1024 / 1024
-                    return JSONResponse(
-                        status_code=413,
-                        content={"detail": f"Request body is too large. Max HTTP body size is {max_mb:.0f} MB."},
-                    )
-            except ValueError:
-                pass
+class RequestGuard:
+    """Check who sends a request, and how much, before any endpoint reads it."""
 
-    response = await call_next(request)
-    if request.url.path in BROWSER_CODE_ASSET_PATHS:
-        # Module imports can otherwise survive a normal browser reload after a
-        # container upgrade. Revalidate the small application assets so the UI
-        # and the running API always come from the same deployed revision.
-        response.headers["Cache-Control"] = "no-cache, must-revalidate"
-    response.headers.setdefault("X-Content-Type-Options", "nosniff")
-    response.headers.setdefault("X-Frame-Options", "DENY")
-    response.headers.setdefault("Referrer-Policy", "no-referrer")
-    if request.url.path.startswith("/api/") and not API_TOKEN:
-        response.headers.setdefault("X-Pandocr-Auth-Warning", "PANDOCR_API_TOKEN is not set")
-    response.headers.setdefault(
-        "Content-Security-Policy",
-        "default-src 'self'; "
-        "script-src 'self'; "
-        "style-src 'self' 'unsafe-inline'; "
-        "img-src 'self' data: blob:; "
-        "font-src 'self' data:; "
-        "connect-src 'self'; "
-        "worker-src 'self' blob:; "
-        "object-src 'none'; "
-        "base-uri 'self'; "
-        "frame-ancestors 'none'",
-    )
-    return response
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        request = Request(scope)
+        rejection = self.rejection(request)
+        if rejection:
+            status, detail = rejection
+            return await JSONResponse(status_code=status, content={"detail": detail})(scope, receive, send)
+        received = 0
+
+        async def limited_receive():
+            nonlocal received
+            message = await receive()
+            received += len(message.get("body", b""))
+            # Chunked requests announce no length, so count what arrives.
+            if MAX_HTTP_BODY_BYTES > 0 and received > MAX_HTTP_BODY_BYTES:
+                raise HTTPException(413, body_limit_message())
+            return message
+
+        await self.app(scope, limited_receive, send)
+
+    @staticmethod
+    def rejection(request: Request) -> tuple[int, str] | None:
+        # The routing path cannot be influenced by a malformed Host header.
+        is_api = request.scope["path"].startswith("/api/")
+        if is_api and not request_host_is_allowed(request):
+            return 403, "This host name is not allowed. Add it to PANDOCR_ALLOWED_HOSTS."
+        if not request_origin_is_allowed(request):
+            origin = normalize_origin(request.headers.get("origin", "")) or "another site"
+            return 403, (
+                f"Cross-origin API request is not allowed from {origin}. "
+                "Add this address to PANDOCR_CORS_ORIGINS if you open the workspace there."
+            )
+        # The API description contains no data; the documentation pages load it without the token.
+        is_public = ENABLE_API_DOCS and request.scope["path"] == app.openapi_url
+        if API_TOKEN and is_api and not is_public and not request_is_authenticated(request):
+            return 401, "Missing or invalid API token"
+        length = request.headers.get("content-length", "")
+        if MAX_HTTP_BODY_BYTES > 0 and length.isdigit() and int(length) > MAX_HTTP_BODY_BYTES:
+            return 413, body_limit_message()
+        return None
+
+
+def body_limit_message() -> str:
+    return f"Request body is too large. Max HTTP body size is {MAX_HTTP_BODY_BYTES / 1024 / 1024:.0f} MB."
+
+
+class ResponseHeaders:
+    """Add security headers to every response, including rejected requests."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        path = scope["path"]
+
+        async def send_with_headers(message):
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                if path in BROWSER_CODE_ASSET_PATHS:
+                    # Module imports can otherwise survive a normal browser reload after a
+                    # container upgrade. Revalidate the small application assets so the UI
+                    # and the running API always come from the same deployed revision.
+                    headers["Cache-Control"] = "no-cache, must-revalidate"
+                elif path.startswith("/api/"):
+                    # Shared computers must not keep documents after the token is gone.
+                    headers.setdefault("Cache-Control", "no-store")
+                    if not API_TOKEN:
+                        headers.setdefault("X-Pandocr-Auth-Warning", "PANDOCR_API_TOKEN is not set")
+                headers.setdefault("X-Content-Type-Options", "nosniff")
+                headers.setdefault("X-Frame-Options", "DENY")
+                headers.setdefault("Referrer-Policy", "no-referrer")
+                headers.setdefault(
+                    "Content-Security-Policy",
+                    API_DOCS_SECURITY_POLICY if path in ("/docs", "/redoc") else CONTENT_SECURITY_POLICY,
+                )
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+# The last one added runs first. Preflight requests carry no token, so CORS
+# answers them before the guard, and rejections still carry CORS headers.
+app.add_middleware(RequestGuard)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"] if "*" in CORS_ORIGINS else [origin for origin in map(normalize_origin, CORS_ORIGINS) if origin],
+    allow_credentials="*" not in CORS_ORIGINS,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+app.add_middleware(ResponseHeaders)
+app.add_middleware(RequestLog, level=os.getenv("PANDOCR_LOG_LEVEL", ""))
 
 
 @app.get("/")
@@ -2738,6 +3368,43 @@ async def read_root():
     )
 
 
+@app.get("/healthz", include_in_schema=False)
+async def healthz():
+    return {"status": "ok"}
+
+
+readiness_cache: dict = {"checked_at": 0.0, "problems": []}
+
+
+@app.get("/readyz", include_in_schema=False)
+async def readyz():
+    """Whether documents can be stored and models controlled. A stopped model is not a fault."""
+    if time.monotonic() - readiness_cache["checked_at"] > 5:
+        problems = []
+        try:
+            await run_in_threadpool(check_task_storage)
+        except OSError as error:
+            logger.error("The task storage is not usable: %s", error)
+            problems.append("task storage is not writable")
+        if MODEL_CONTROL_MODE == "remote":
+            try:
+                if (await controller_api_request("GET", "/health")).get("status") != "ok":
+                    problems.append("model controller reports a problem")
+            except HTTPException as error:
+                logger.error("The model controller is not usable: %s", error.detail)
+                problems.append("model controller is not usable")
+        readiness_cache.update(checked_at=time.monotonic(), problems=problems)
+    problems = readiness_cache["problems"]
+    return JSONResponse({"status": "unavailable" if problems else "ok", "version": APP_VERSION, "problems": problems},
+                        status_code=503 if problems else 200)
+
+
+def check_task_storage() -> None:
+    ensure_task_data_dir()
+    with tempfile.TemporaryFile(dir=TASK_DATA_DIR):
+        pass
+
+
 @app.get("/api/models")
 async def get_models():
     """Return OCR models available through this proxy."""
@@ -2746,6 +3413,7 @@ async def get_models():
         "data": model_catalog(),
         "version": APP_VERSION,
         "commit": APP_COMMIT or None,
+        "sourceDigest": source_digest(),
         "maxUploadBytes": MAX_REQUEST_BYTES,
         "authRequired": bool(API_TOKEN),
         "originProtection": ENFORCE_ORIGIN_CHECK,
@@ -2825,7 +3493,8 @@ def request_is_authenticated(request: Request) -> bool:
     if header.lower().startswith("bearer "):
         token = header.split(" ", 1)[1].strip()
     token = token or request.headers.get("x-pandocr-token", "").strip()
-    return bool(token) and secrets.compare_digest(token, API_TOKEN)
+    # Comparing text fails on characters outside ASCII instead of saying no.
+    return bool(token) and secrets.compare_digest(token.encode(), API_TOKEN.encode())
 
 
 def validate_task_data_dir() -> None:
@@ -2856,10 +3525,6 @@ def safe_task_id(task_id: str) -> str:
 
 def task_file_path(task_id: str) -> Path:
     return TASK_DATA_DIR / safe_task_id(task_id) / "task.json"
-
-
-def task_summary_path(task_id: str) -> Path:
-    return task_dir_path(task_id) / TASK_SUMMARY_FILE
 
 
 def task_result_path(task_id: str) -> Path:
@@ -2974,6 +3639,7 @@ def task_summary(task: dict) -> dict:
         "size": task.get("size"),
         "createdAt": task.get("createdAt"),
         "updatedAt": task.get("updatedAt"),
+        "revision": task.get("revision"),
         "status": task.get("status"),
         "pageCount": task.get("pageCount"),
         "pdfBatchSize": task.get("pdfBatchSize"),
@@ -3006,15 +3672,36 @@ def read_task_file(path: Path) -> dict:
     return read_json_file(path)
 
 
+def replace_path(source: Path, target: Path) -> None:
+    """Rename, waiting briefly for a scanner or sync client to let go of the file."""
+    for delay in (0.05, 0.1, 0.2, 0.4, 0.8):
+        try:
+            source.replace(target)
+            return
+        except PermissionError:
+            if os.name != "nt":
+                raise
+            time.sleep(delay)
+    source.replace(target)
+
+
+def storage_error(error: OSError, detail: str) -> HTTPException:
+    if error.errno in (errno.ENOSPC, errno.EDQUOT):
+        return HTTPException(507, "The disk that stores the tasks is full. Free some space and try again.")
+    return HTTPException(500, detail)
+
+
 def write_json_file(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    # Encoding in one step is several times faster than writing token by token.
+    content = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
     try:
-        with temp_path.open("x", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, allow_nan=False)
+        with temp_path.open("xb") as f:
+            f.write(content)
             f.flush()
             os.fsync(f.fileno())
-        temp_path.replace(path)
+        replace_path(temp_path, path)
     finally:
         temp_path.unlink(missing_ok=True)
 
@@ -3036,7 +3723,7 @@ def _recover_task_write(directory: Path) -> None:
         backup = directory / f".{name}.previous"
         if existed:
             if backup.exists():
-                backup.replace(directory / name)
+                replace_path(backup, directory / name)
         else:
             (directory / name).unlink(missing_ok=True)
     marker.unlink()
@@ -3055,7 +3742,7 @@ def _commit_task_files(directory: Path, files: dict[str, dict | None]) -> None:
         for name, payload in files.items():
             path = directory / name
             if changes[name]:
-                path.replace(backups[name])
+                replace_path(path, backups[name])
             if payload is not None:
                 write_json_file(path, payload)
         marker.unlink()
@@ -3069,12 +3756,41 @@ def _commit_task_files(directory: Path, files: dict[str, dict | None]) -> None:
             logger.warning("Could not remove old task component %s", backup)
 
 
+class TaskConflict(ValueError):
+    """The saved task is not the version this change was made to."""
+
+
+class TaskDeleted(ValueError):
+    """The task was deleted after this change was started."""
+
+
+def _next_task_revision(task_id: str, task: dict) -> int:
+    path = task_file_path(task_id)
+    try:
+        saved = read_task_file(path).get("revision") if path.is_file() else None
+    except ValueError:
+        saved = 0
+    current = saved if type(saved) is int else 0
+    expected = task.get("revision")
+    # Clients that do not track revisions keep the last-writer-wins behaviour.
+    if type(expected) is int and expected != current:
+        if not path.is_file():
+            raise TaskDeleted("The task was deleted.")
+        raise TaskConflict("The task was changed in another window. Reload it before saving.")
+    return current + 1
+
+
 def write_task_bundle(task_id: str, task: dict) -> dict:
     ensure_task_data_dir()
     with _task_lock(task_id):
         directory = task_dir_path(task_id)
         _recover_task_write(directory)
+        revision = _next_task_revision(task_id, task)
         stored_task, result_payload = split_task_for_storage(task)
+        stored_task["revision"] = revision
+        # Never read by anything, and as large as the picture itself.
+        if len(str(stored_task.get("thumbnail") or "")) > 256 * 1024:
+            del stored_task["thumbnail"]
         files = {}
         if result_payload is not None:
             files[TASK_RESULT_FILE] = result_payload if stored_task["_storage"]["resultPath"] else None
@@ -3108,8 +3824,9 @@ def hydrate_task_detail(task_id: str, task: dict) -> dict:
         source_path = task_source_path(task_id)
         if source_path.exists():
             try:
-                from ovisocr3_pdf import enrich_ovis_pdf_result
-                enrich_ovis_pdf_result(task, source_path)
+                from ovisocr3_pdf import enrich_ovis_pdf_result, needs_source_recovery
+                if needs_source_recovery(task):
+                    enrich_ovis_pdf_result(task, source_path)
                 original_images = task.pop('originalImages', {})
                 if original_images:
                     task.setdefault('ovisResult', {}).setdefault('originalImages', {}).update(original_images)
@@ -3156,38 +3873,63 @@ def _task_directories():
             yield path
 
 
+def _read_task_summary(directory: Path) -> dict | None:
+    # The summary is replaced in one step, so reading it needs no lock and does
+    # not wait for a task that is being exported or saved.
+    if not (directory / _TASK_JOURNAL).exists():
+        try:
+            summary = read_json_file(directory / TASK_SUMMARY_FILE)
+            if summary.get("id") == directory.name:
+                return summary
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            logger.warning("Rebuilding invalid task summary in %s", directory)
+    with _task_lock(directory.name):
+        _recover_task_write(directory)
+        path = directory / "task.json"
+        if not path.is_file():
+            return None
+        task = read_task_file(path)
+        if task.get("id") != directory.name:
+            return None
+        try:
+            if task_needs_compaction(task) and not _has_stored_result(directory.name, task):
+                task = write_task_bundle(directory.name, task)
+            else:
+                write_json_file(directory / TASK_SUMMARY_FILE, task_summary(task))
+        except OSError as err:
+            # The summary only speeds up the next listing.
+            logger.warning("Could not store the summary of task %s: %s", directory.name, err)
+        return task_summary(task)
+
+
 def list_task_summaries() -> list[dict]:
     ensure_task_data_dir()
     tasks = []
     for directory in _task_directories():
-        path = directory / "task.json"
         try:
-            with _task_lock(directory.name):
-                _recover_task_write(directory)
-                if not path.is_file():
-                    continue
-                summary_path = directory / TASK_SUMMARY_FILE
-                if summary_path.is_file():
-                    try:
-                        summary = read_json_file(summary_path)
-                        if summary.get("id") == directory.name:
-                            tasks.append(summary)
-                            continue
-                    except (OSError, ValueError):
-                        logger.warning("Rebuilding invalid task summary %s", summary_path)
-
-                task = read_task_file(path)
-                if task.get("id") != directory.name:
-                    continue
-                if task_needs_compaction(task) and not _has_stored_result(directory.name, task):
-                    task = write_task_bundle(directory.name, task)
-                else:
-                    write_json_file(summary_path, task_summary(task))
-                tasks.append(task_summary(task))
+            if summary := _read_task_summary(directory):
+                tasks.append(summary)
         except (OSError, ValueError) as err:
-            logger.warning("Skipping invalid task file %s: %s", path, err)
+            logger.warning("Skipping invalid task directory %s: %s", directory, err)
     tasks.sort(key=task_sort_timestamp, reverse=True)
     return tasks
+
+
+TRASH_PREFIX = ".trash-"
+ORPHAN_AGE_SECONDS = 24 * 60 * 60
+
+
+def _discard_directory(path: Path) -> None:
+    """Take a task away in one step. A file in use must not leave half of it behind."""
+    trash = TASK_DATA_DIR / f"{TRASH_PREFIX}{uuid.uuid4().hex}"
+    try:
+        replace_path(path, trash)
+    except PermissionError as error:
+        raise HTTPException(409, "The document is in use. Close it and try again.") from error
+    # Whatever cannot be removed now is removed at the next start.
+    shutil.rmtree(trash, ignore_errors=True)
 
 
 def remove_task_dir(task_id: str) -> None:
@@ -3197,41 +3939,60 @@ def remove_task_dir(task_id: str) -> None:
         if path.resolve().parent != TASK_DATA_DIR or path.resolve() != path.absolute():
             raise HTTPException(status_code=400, detail="Invalid task path")
         if path.exists():
-            shutil.rmtree(path)
+            _discard_directory(path)
 
 
-def clear_task_dirs() -> None:
+def _is_unsaved_upload(directory: Path) -> bool:
+    """An upload whose task was never saved: only this application's source files."""
+    names = [entry.name for entry in directory.iterdir()]
+    return bool(names) and all(
+        name == "source.bin" or re.fullmatch(r"\.source\.[0-9a-f]{32}\.tmp", name) for name in names
+    )
+
+
+def clear_task_dirs() -> list[str]:
+    """Remove every task and unsaved upload. Return the tasks that are still in use."""
     ensure_task_data_dir()
+    kept = []
     for path in _task_directories():
         with _task_lock(path.name):
             try:
                 _recover_task_write(path)
                 metadata = path / "task.json"
-                if metadata.is_file() and read_task_file(metadata).get("id") == path.name:
+                owned = (read_task_file(metadata).get("id") == path.name if metadata.is_file()
+                         else _is_unsaved_upload(path))
+                if owned:
                     remove_task_dir(path.name)
+            except HTTPException:
+                kept.append(path.name)
             except (OSError, ValueError) as err:
                 logger.warning("Keeping unreadable task directory %s: %s", path, err)
+    return kept
 
+
+def remove_leftover_files() -> None:
+    """Finish interrupted deletions and drop uploads that never became a task."""
+    ensure_task_data_dir()
+    for path in TASK_DATA_DIR.glob(f"{TRASH_PREFIX}*"):
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path, ignore_errors=True)
+    for path in _task_directories():
+        try:
+            if (path / "task.json").is_file():
+                for leftover in path.glob(".source.*.tmp"):
+                    leftover.unlink(missing_ok=True)
+            elif _is_unsaved_upload(path) and time.time() - path.stat().st_mtime > ORPHAN_AGE_SECONDS:
+                remove_task_dir(path.name)
+        except (OSError, HTTPException) as err:
+            logger.warning("Could not remove unsaved upload %s: %s", path, err)
 
 
 def extract_pdf_pages(source_path: Path, start_page: int, end_page: int) -> bytes:
-    from pypdf import PdfReader, PdfWriter
-
-    reader = PdfReader(str(source_path))
-    total_pages = len(reader.pages)
-    if total_pages <= 0:
-        raise ValueError("Source PDF has no pages")
+    """Return a page range that looks exactly as it does in the whole document."""
+    total_pages = pdf_page_count(source_path)
     if start_page < 1 or end_page < start_page or start_page > total_pages:
         raise ValueError(f"Invalid page range {start_page}-{end_page} for {total_pages} pages")
-
-    end_page = min(end_page, total_pages)
-    writer = PdfWriter()
-    for page_index in range(start_page - 1, end_page):
-        writer.add_page(reader.pages[page_index])
-
-    output = io.BytesIO()
-    writer.write(output)
-    return output.getvalue()
+    return pdf_slice(source_path, start_page - 1, min(end_page, total_pages))
 
 
 def clone_task_source_file(source_task_id: str, target_task_id: str) -> int:
@@ -3255,7 +4016,7 @@ def clone_task_source_file(source_task_id: str, target_task_id: str) -> int:
 
 def _publish_task_source(task_id: str, temp_path: Path):
     with _task_lock(task_id):
-        temp_path.replace(task_source_path(task_id))
+        replace_path(temp_path, task_source_path(task_id))
 
 
 @app.post("/api/tasks/{task_id}/source")
@@ -3265,6 +4026,9 @@ async def upload_task_source(task_id: str, file: UploadFile = File(...)):
     try:
         size = await write_upload_to_path(file, temp_path, MAX_REQUEST_BYTES)
         await run_in_threadpool(_publish_task_source, task_id, temp_path)
+    except OSError as err:
+        logger.exception("Could not store the source of task %s", task_id)
+        raise storage_error(err, "Could not store the uploaded file") from err
     finally:
         temp_path.unlink(missing_ok=True)
     return {
@@ -3286,16 +4050,25 @@ def _task_source_response(task_id: str) -> FileResponse:
             task = read_task_file(task_file_path(task_id))
         except (OSError, ValueError):
             task = {}
+        # Office documents and TIFF scans are stored as the PDF made from them.
+        original = str(task.get("originalName") or "")
+        name = str(task.get("name") or "")
+        if not original or (task.get("mimeType") == "application/pdf" and not original.lower().endswith(".pdf")):
+            original = name or original
         return FileResponse(
             source_path,
             media_type=task.get("mimeType") or "application/octet-stream",
-            filename=task.get("originalName") or task.get("name") or "source",
+            filename=original or "source",
+            headers={"Cache-Control": "private, no-cache", "Vary": "Authorization, X-Pandocr-Token"},
         )
 
 
 @app.get("/api/tasks/{task_id}/source")
 async def get_task_source(task_id: str):
-    """Return the original uploaded source file for previewing or resumable parsing."""
+    """Return the stored source for previewing or resumable parsing.
+
+    Office documents and multi-page TIFF scans are stored as converted PDFs.
+    """
     return await run_in_threadpool(_task_source_response, task_id)
 
 
@@ -3312,7 +4085,7 @@ async def clone_task_source(source_task_id: str, target_task_id: str):
         raise HTTPException(status_code=409, detail=str(err)) from err
     except OSError as err:
         logger.exception("Failed to clone task source")
-        raise HTTPException(status_code=500, detail=f"Failed to clone task source: {err}") from err
+        raise storage_error(err, "Failed to clone task source") from err
     return {"ok": True, "url": task_source_url(target_task_id), "size": size}
 
 
@@ -3331,20 +4104,50 @@ async def get_task_source_pages(
 
     try:
         pdf_content = await run_in_threadpool(extract_pdf_pages, source_path, start_page, end_page)
+    except HTTPException:
+        raise
     except ValueError as err:
         raise HTTPException(status_code=400, detail=str(err)) from err
     except Exception as err:
         logger.exception("Failed to extract PDF pages")
-        raise HTTPException(status_code=500, detail=f"Failed to extract PDF pages: {err}") from err
+        raise HTTPException(status_code=500, detail="Failed to extract PDF pages") from err
 
     return Response(content=pdf_content, media_type="application/pdf")
 
 
+def search_tasks(query: str) -> list[dict]:
+    """Tasks whose name or recognized text contains the query, with the place in the text."""
+    needle = " ".join(query.split()).casefold()
+    found = []
+    for summary in list_task_summaries():
+        name = " ".join(str(summary.get(key) or "") for key in ("name", "originalName", "comparisonSourceName"))
+        excerpt = None
+        try:
+            path = task_result_path(summary["id"])
+            text = " ".join(str(read_json_file(path).get("markdown") or "").split()) if path.is_file() else ""
+        except (OSError, ValueError, HTTPException):
+            text = ""
+        position = text.casefold().find(needle)
+        if position >= 0:
+            start = max(0, position - 8)
+            excerpt = ("…" if start else "") + text[start:position + len(needle) + 40]
+        if excerpt or needle in name.casefold():
+            found.append({**summary, "excerpt": excerpt})
+    return found
+
+
 @app.get("/api/tasks")
-async def list_tasks():
+async def list_tasks(q: Optional[str] = Query(None, max_length=200, description="Only tasks whose name or text contains this")):
     """List locally persisted document parsing task summaries."""
+    if q and q.strip():
+        async with task_search_lock:
+            return {"tasks": await run_in_threadpool(search_tasks, q)}
     tasks = await run_in_threadpool(list_task_summaries)
     return {"tasks": tasks}
+
+
+# A search reads every saved result. One at a time is enough for a local tool.
+task_search_lock = asyncio.Lock()
 
 
 def read_task_detail(task_id: str) -> dict:
@@ -3362,26 +4165,33 @@ def read_task_detail(task_id: str) -> dict:
 @app.get("/api/tasks/{task_id}")
 async def get_task(task_id: str):
     """Return one full locally persisted task."""
+    def encoded_task() -> bytes:
+        # A long document takes seconds to encode, which must not stop other requests.
+        task = {**read_task_detail(task_id), "detailLoaded": True}
+        return json.dumps(task, ensure_ascii=False, allow_nan=False).encode("utf-8")
+
     try:
-        task = await run_in_threadpool(read_task_detail, task_id)
+        content = await run_in_threadpool(encoded_task)
     except FileNotFoundError as err:
         raise HTTPException(status_code=404, detail="Task not found") from err
     except (OSError, ValueError) as err:
         logger.warning("Failed to read task %s: %s", task_id, err)
         raise HTTPException(status_code=500, detail="Failed to read task") from err
-    task["detailLoaded"] = True
-    return task
+    return Response(content=content, media_type="application/json")
 
 
-ExportFormat = Literal["docx", "xlsx", "searchable-pdf"]
+ExportFormat = Literal["docx", "xlsx", "csv", "searchable-pdf"]
 TASK_EXPORT_METADATA = {
     "docx": ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "docx"),
     "xlsx": ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xlsx"),
+    "csv": ("text/csv; charset=utf-8", "csv"),
     "searchable-pdf": ("application/pdf", "searchable.pdf"),
 }
+# A document with several tables is exported as one archive of CSV files.
+CSV_ARCHIVE_METADATA = ("application/zip", "csv.zip")
 TASK_EXPORT_RESPONSE_CONTENT = {
-    media_type: {"schema": {"type": "string", "format": "binary"}}
-    for media_type, _suffix in TASK_EXPORT_METADATA.values()
+    media_type.partition(";")[0]: {"schema": {"type": "string", "format": "binary"}}
+    for media_type, _suffix in (*TASK_EXPORT_METADATA.values(), CSV_ARCHIVE_METADATA)
 }
 
 
@@ -3391,29 +4201,48 @@ class ExportDependenciesUnavailable(RuntimeError):
 
 def task_exporter(export_format: ExportFormat):
     try:
-        from exporters import build_docx, build_searchable_pdf, build_xlsx
+        from exporters import build_csv, build_docx, build_searchable_pdf, build_xlsx
     except ImportError as error:
         raise ExportDependenciesUnavailable(
-            "Export dependencies are unavailable. Rebuild the pandocr-web image before using DOCX, XLSX, or searchable PDF export."
+            "Export dependencies are unavailable. Rebuild the pandocr-web image before using DOCX, XLSX, CSV, or searchable PDF export."
         ) from error
     return {
         "docx": build_docx,
         "xlsx": build_xlsx,
+        "csv": build_csv,
         "searchable-pdf": build_searchable_pdf,
     }[export_format]
+
+
+@contextmanager
+def task_snapshot(task_id: str):
+    """The saved task with the source it belongs to, without locking it for a long export."""
+    with _task_lock(task_id):
+        task = read_task_detail(task_id)
+        source = task_source_path(task_id)
+        copy = source.with_name(f".source.{uuid.uuid4().hex}.tmp")
+        if source.is_file():
+            try:
+                os.link(source, copy)
+            except OSError:  # Not every file system has hard links.
+                shutil.copyfile(source, copy)
+    try:
+        yield task, copy if copy.exists() else source
+    finally:
+        copy.unlink(missing_ok=True)
 
 
 def build_task_export(task_id: str, export_format: ExportFormat) -> tuple[bytes, str, str]:
     exporter = task_exporter(export_format)
     media_type, suffix = TASK_EXPORT_METADATA[export_format]
     if export_format == "searchable-pdf":
-        # Unlike Office exports, this reads source.bin after loading the OCR text.
-        with _task_lock(task_id):
-            task = read_task_detail(task_id)
-            content = exporter(task, task_source_path(task_id))
+        with task_snapshot(task_id) as (task, source):
+            content = exporter(task, source)
     else:
         task = read_task_detail(task_id)
         content = exporter(task)
+        if export_format == "csv" and content.startswith(b"PK"):
+            media_type, suffix = CSV_ARCHIVE_METADATA
     base_name = Path(str(task.get("name") or "ocr-result")).stem
     safe_name = re.sub(r"[^\w.-]+", "-", base_name, flags=re.UNICODE).strip(".-") or "ocr-result"
     return content, media_type, f"{safe_name}.{suffix}"
@@ -3433,7 +4262,7 @@ def build_task_export(task_id: str, export_format: ExportFormat) -> tuple[bytes,
     },
 )
 async def export_task(task_id: str, export_format: ExportFormat):
-    """Export a saved OCR task as DOCX, XLSX, or a searchable PDF."""
+    """Export a saved OCR task as DOCX, XLSX, CSV, or a searchable PDF."""
     safe_task_id(task_id)
     try:
         content, media_type, filename = await run_in_threadpool(build_task_export, task_id, export_format)
@@ -3484,11 +4313,15 @@ async def save_task(task_id: str, request: Request):
         task = await run_in_threadpool(json.loads, await request.body())
         _validate_task_update(task_id, task)
         stored_task = await run_in_threadpool(write_task_bundle, task_id, task)
+    except TaskConflict as err:
+        raise HTTPException(status_code=409, detail=str(err)) from err
+    except TaskDeleted as err:
+        raise HTTPException(status_code=410, detail=str(err)) from err
     except ValueError as err:
         raise HTTPException(status_code=400, detail="Invalid task JSON") from err
     except OSError as err:
         logger.exception("Could not persist task %s", task_id)
-        raise HTTPException(status_code=500, detail="Could not persist task") from err
+        raise storage_error(err, "Could not persist task") from err
     return {"ok": True, "task": task_summary(stored_task)}
 
 
@@ -3501,45 +4334,55 @@ async def delete_task(task_id: str):
 
 @app.delete("/api/tasks")
 async def clear_tasks():
-    """Delete all locally persisted tasks."""
-    await run_in_threadpool(clear_task_dirs)
-    return {"ok": True}
+    """Delete all locally persisted tasks. `kept` lists those whose files are in use."""
+    kept = await run_in_threadpool(clear_task_dirs)
+    return {"ok": not kept, "kept": kept}
+
+
+OFFICE_ERRORS = {
+    413: "The Office file is too large",
+    422: "The Office file could not be opened. It may be damaged or protected by a password",
+    503: "The Office converter is busy or unavailable. Try again shortly",
+    504: "File conversion timed out",
+    507: "Not enough temporary space to convert this file",
+}
 
 
 @app.post("/api/convert/to-pdf")
 async def convert_to_pdf(file: UploadFile = File(...)):
-    """Convert PPT/PPTX/DOC/DOCX to PDF using LibreOffice."""
-    extension = office_extension(file.filename)
-    filename = "document" + extension
-    if OFFICE_CONVERTER_URL:
+    """Convert PPT/PPTX/DOC/DOCX, or a scanned TIFF, to PDF."""
+    if Path(file.filename or "").suffix.lower() in (".tif", ".tiff"):
+        # Browsers cannot display TIFF, and most models read only its first page.
         content = await read_upload_bytes(file, MAX_REQUEST_BYTES)
+        return Response(content=await run_in_threadpool(image_to_pdf, content), media_type="application/pdf")
+    extension = office_extension(file.filename)
+    if OFFICE_CONVERTER_URL:
+        if MAX_REQUEST_BYTES > 0 and (file.size or 0) > MAX_REQUEST_BYTES:
+            raise HTTPException(413, OFFICE_ERRORS[413])
         timeout = None if PADDLE_REQUEST_TIMEOUT <= 0 else PADDLE_REQUEST_TIMEOUT
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
+            async with internal_client(timeout) as client:
                 response = await client.post(
                     OFFICE_CONVERTER_URL,
-                    files={"file": (filename, content, file.content_type or "application/octet-stream")},
+                    # Sent from its temporary file, never held in memory.
+                    files={"file": (f"document{extension}", file.file, "application/octet-stream")},
                 )
         except httpx.TimeoutException as error:
-            raise HTTPException(504, "File conversion timed out") from error
+            raise HTTPException(504, OFFICE_ERRORS[504]) from error
         except httpx.HTTPError as error:
             raise HTTPException(503, "Office converter is unavailable") from error
         if response.status_code != 200:
-            status = response.status_code if response.status_code in {400, 413, 422, 503, 504} else 502
-            raise HTTPException(status, "Office conversion failed")
+            status = response.status_code if response.status_code in OFFICE_ERRORS else 502
+            raise HTTPException(status, OFFICE_ERRORS.get(status, "Office conversion failed"))
         return Response(content=checked_pdf(response.content), media_type="application/pdf")
 
-    if not shutil.which("soffice"):
+    if not find_soffice():
         raise HTTPException(
             status_code=503,
-            detail="LibreOffice (soffice) not found on server. Please install it to support Office conversion.",
+            detail="LibreOffice was not found. Install it, or set PANDOCR_SOFFICE_PATH to the soffice program.",
         )
     try:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            source = Path(temp_dir) / filename
-            await write_upload_to_path(file, source, MAX_REQUEST_BYTES)
-            pdf = await run_in_threadpool(convert_document, source)
-            return Response(content=pdf, media_type="application/pdf")
+        return Response(content=await convert_upload(upload_chunks(file, MAX_REQUEST_BYTES), extension), media_type="application/pdf")
     except HTTPException:
         raise
     except Exception as error:
@@ -3565,10 +4408,14 @@ class OCRRequest(CompatibleModelRequest):
     formatBlockContent: bool = True
     showFormulaNumber: bool = True
     markdownIgnoreLabels: List[str] = Field(default_factory=list)
-    layoutThreshold: Optional[float] = None
+    # A value for all kinds of blocks, or one for each class number.
+    layoutThreshold: Optional[Union[float, dict[str, float]]] = None
     layoutNms: Optional[bool] = None
-    layoutUnclipRatio: Optional[float] = None
-    layoutMergeBboxesMode: Optional[str] = None
+    layoutUnclipRatio: Optional[Union[float, list[float], dict[str, Union[float, list[float]]]]] = None
+    layoutMergeBboxesMode: Optional[Union[str, dict[str, str]]] = None
+    pages: Optional[str] = Field(default=None, max_length=2000, description="Pages of a PDF to recognize, for example 1-3,8,20-")
+    promptLabel: Optional[Literal["ocr", "formula", "table", "chart", "seal", "spotting"]] = Field(
+        default=None, description="What the whole picture shows, for useLayoutDetection=false.")
     repetitionPenalty: Optional[float] = None
     temperature: Optional[float] = None
     topP: Optional[float] = None
@@ -3580,6 +4427,25 @@ class OCRRequest(CompatibleModelRequest):
     crossPageTables: bool = False
     enhanceOnly: bool = False
     pageResults: list = Field(default_factory=list)
+    _unknown: list[str] = PrivateAttr(default_factory=list)
+    _pages: list[int] = PrivateAttr(default_factory=list)
+
+    @field_validator("layoutThreshold", "layoutUnclipRatio", "layoutMergeBboxesMode", mode="before")
+    @classmethod
+    def decode_form_value(cls, value):
+        return json.loads(value) if isinstance(value, str) and value.lstrip().startswith(("{", "[")) else value
+
+    @classmethod
+    def read(cls, values: dict) -> "OCRRequest":
+        """Check the parameters of a request. Name the wrong ones, but not their values."""
+        try:
+            parsed = cls.model_validate(values)
+        except ValidationError as error:
+            problems = {".".join(map(str, item["loc"][:1])) or "body": item["msg"] for item in error.errors()}
+            raise HTTPException(422, "Invalid OCR request parameters: " + "; ".join(
+                f"{name}: {message}" for name, message in problems.items())) from error
+        parsed._unknown = sorted(set(values) - set(cls.model_fields))
+        return parsed
 
 
 RawOCRInput = Union[bytes, str]
@@ -3645,32 +4511,6 @@ def unified_parse_openapi_extra() -> dict:
     }
 
 
-def parse_bool(value, default: bool = False) -> bool:
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        return value
-    return str(value).strip().lower() in ("1", "true", "yes", "on")
-
-
-def parse_optional_float(value) -> Optional[float]:
-    if value in (None, ""):
-        return None
-    return float(value)
-
-
-def parse_optional_int(value) -> Optional[int]:
-    if value in (None, ""):
-        return None
-    return int(value)
-
-
-def parse_optional_string(value) -> Optional[str]:
-    if value in (None, ""):
-        return None
-    return str(value)
-
-
 def parse_markdown_ignore_labels(value) -> List[str]:
     if value in (None, ""):
         return []
@@ -3707,7 +4547,7 @@ def parse_ovis_json_field(value, expected):
 async def ovisocr3_capabilities():
     from ovisocr3_tasks import TASKS
     return {'tasks': list(TASKS.values()), 'crossPageTables': True,
-            'maxPages': int(OVISOCR2_MAX_PAGES_PER_REQUEST), 'maxDocumentPages': int(ovis_env('MAX_DOCUMENT_PAGES', '400'))}
+            **OVISOCR3_PAGE_LIMITS}
 
 
 @app.post('/api/ovisocr3/crosspage')
@@ -3722,15 +4562,19 @@ async def proxy_ovisocr3_pair(request: Request):
         pair = PairRequest.model_validate_json(body)
     except ValidationError as exc:
         raise HTTPException(422, 'Expected two base64 images and two page Markdown strings') from exc
-    lease = await acquire_ocr_slot('ovisocr2', 'OvisOCR3 service is not ready')
-    try:
-        async with httpx.AsyncClient(timeout=PADDLE_REQUEST_TIMEOUT or None) as client:
-            response = await client.post(OVISOCR2_SERVICE_URL.rsplit('/', 1)[0] + '/crosspage', json=pair.model_dump())
-            if response.status_code != 200:
-                raise HTTPException(response.status_code, response.text)
-            return response.json()
-    finally:
-        await release_ocr_slot(lease)
+
+    async def recognize_pair():
+        lease = await acquire_ocr_slot('ovisocr2', 'OvisOCR3 service is not ready')
+        try:
+            async with internal_client(PADDLE_REQUEST_TIMEOUT or None) as client:
+                response = await client.post(OVISOCR2_SERVICE_URL.rsplit('/', 1)[0] + '/crosspage', json=pair.model_dump())
+                if response.status_code != 200:
+                    raise HTTPException(response.status_code, response.text)
+                return response.json()
+        finally:
+            await release_ocr_slot(lease)
+
+    return await until_disconnected(request, recognize_pair())
 
 
 async def parse_ocr_input(request: Request) -> tuple[OCRRequest, RawOCRInput]:
@@ -3743,17 +4587,14 @@ async def parse_ocr_input(request: Request) -> tuple[OCRRequest, RawOCRInput]:
             upload = form.get("file")
             if not upload or not hasattr(upload, "read"):
                 raise HTTPException(status_code=400, detail="Missing multipart field: file")
-            values = {name: value for name, value in form.items()
-                      if name in OCRRequest.model_fields and name != "image" and value != ""}
+            values = {name: value for name, value in form.items() if name not in ("file", "image") and value != ""}
             labels = (form.getlist("markdownIgnoreLabels") if hasattr(form, "getlist")
                       else form.get("markdownIgnoreLabels"))
             values["markdownIgnoreLabels"] = parse_markdown_ignore_labels(labels)
             values["taskOptions"] = parse_ovis_json_field(form.get("taskOptions"), dict)
             values["pageResults"] = parse_ovis_json_field(form.get("pageResults"), list)
-            parsed = OCRRequest.model_validate(values)
+            parsed = OCRRequest.read(values)
             content = await read_upload_bytes(upload, MAX_REQUEST_BYTES)
-        except ValidationError as exc:
-            raise HTTPException(422, "Invalid OCR request parameters") from exc
         finally:
             if hasattr(form, "close"):
                 await form.close()
@@ -3767,10 +4608,9 @@ async def parse_ocr_input(request: Request) -> tuple[OCRRequest, RawOCRInput]:
             if MAX_REQUEST_BYTES > 0 and len(body) > MAX_REQUEST_BYTES:
                 raise HTTPException(413, "OCR input is too large") from exc
             raise HTTPException(400, "Invalid JSON payload") from exc
-        try:
-            parsed = OCRRequest.model_validate(payload)
-        except ValidationError as exc:
-            raise HTTPException(422, "Invalid OCR request parameters") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(422, "The JSON body must be an object")
+        parsed = OCRRequest.read(payload)
         if not parsed.image:
             raise HTTPException(400, "Missing JSON field: image")
         validate_proxy_input_size(parsed.image)
@@ -3780,6 +4620,12 @@ async def parse_ocr_input(request: Request) -> tuple[OCRRequest, RawOCRInput]:
 
     if not content:
         raise HTTPException(400, "The OCR input is empty")
+    content, parsed.fileType = await run_in_threadpool(normalize_input, content, parsed.fileType)
+    if parsed.pages:
+        if parsed.fileType != 0:
+            raise HTTPException(422, "pages: only a PDF has pages to choose from")
+        parsed._pages = select_pages(parsed.pages, await run_in_threadpool(pdf_page_count, content))
+        content = await run_in_threadpool(pdf_pages, content, [page - 1 for page in parsed._pages])
     return parsed, content
 
 
@@ -3802,40 +4648,8 @@ def raw_input_to_bytes(raw_input: RawOCRInput) -> bytes:
 
 
 def prepare_service_input(ocr_request: OCRRequest, raw_input: RawOCRInput) -> tuple[str, int]:
-    base64_data = normalize_raw_input_to_base64(raw_input)
-    file_type = ocr_request.fileType
-
-    if file_type is None:
-        if isinstance(raw_input, bytes):
-            if raw_input.startswith(b"%PDF-"):
-                file_type = 0
-                logger.info("Auto-detected PDF input")
-            else:
-                file_type = 1
-                logger.info("Auto-detected Image input")
-        elif base64_data.startswith("JVBERi0"):
-            file_type = 0
-            logger.info("Auto-detected PDF input")
-        else:
-            file_type = 1
-            logger.info("Auto-detected Image input")
-
-    if file_type == 1:
-        try:
-            img_bytes = raw_input_to_bytes(raw_input)
-            img = Image.open(io.BytesIO(img_bytes))
-            if img.format == "GIF":
-                logger.info("GIF detected, converting to static JPEG for OCR")
-                img.seek(0)
-                rgb_img = img.convert("RGB")
-                buffer = io.BytesIO()
-                rgb_img.save(buffer, format="JPEG", quality=95)
-                base64_data = base64.b64encode(buffer.getvalue()).decode("utf-8")
-                logger.info("GIF conversion successful")
-        except Exception as gif_err:
-            logger.info("GIF conversion skipped: %s", gif_err)
-
-    return base64_data, file_type
+    content, file_type = normalize_input(raw_input_to_bytes(raw_input), ocr_request.fileType)
+    return base64.b64encode(content).decode("ascii"), file_type
 
 
 def build_pipeline_payload(request: OCRRequest, base64_data: str, file_type: int) -> dict:
@@ -3861,6 +4675,7 @@ def build_pipeline_payload(request: OCRRequest, base64_data: str, file_type: int
         "layoutNms",
         "layoutUnclipRatio",
         "layoutMergeBboxesMode",
+        "promptLabel",
         "repetitionPenalty",
         "temperature",
         "topP",
@@ -3883,8 +4698,9 @@ def build_ppocr_payload(request: OCRRequest, base64_data: str, file_type: int) -
         "useDocUnwarping": request.useDocUnwarping,
         "useTextlineOrientation": request.useTextlineOrientation,
     }
-    if request.visualize is not None:
-        payload["visualize"] = request.visualize
+    # Page pictures would make up nearly all of a stored task. They are also
+    # scaled down, so they do not tell the size that the positions refer to.
+    payload["visualize"] = bool(request.visualize)
     return payload
 
 
@@ -3969,6 +4785,59 @@ def pick_indexed_value(values, index):
     return None
 
 
+def order_tilted_lines(pruned_result: dict) -> None:
+    """Put the lines of a slightly turned page in reading order.
+
+    PP-OCR sorts lines by height. On a photo that is one degree askew, the right
+    end of a row is higher than its left end, and rows of a table come out
+    reversed. All lists are kept in step because edits refer to positions in them.
+    """
+    polys = pruned_result.get("rec_polys")
+    texts = pruned_result.get("rec_texts")
+    if not isinstance(polys, list) or not isinstance(texts, list) or len(polys) != len(texts):
+        return
+    try:
+        corners = [[(float(x), float(y)) for x, y in poly] for poly in polys]
+        slopes = []
+        for (x0, y0), (x1, y1), _, (x3, y3) in corners:
+            width, height = math.hypot(x1 - x0, y1 - y0), math.hypot(x3 - x0, y3 - y0)
+            if width > 4 * height > 0 and x1 > x0:  # The direction of short words is unreliable.
+                slopes.append((math.atan2(y1 - y0, x1 - x0), width))
+    except (TypeError, ValueError):
+        return
+    if len(slopes) < 3:
+        return
+    slopes.sort()
+    middle, passed = sum(width for _, width in slopes) / 2, 0.0
+    for angle, width in slopes:
+        passed += width
+        if passed >= middle:
+            break
+    xs = [x for poly in corners for x, _ in poly]
+    # Below ten pixels PP-OCR itself treats lines as one row.
+    if not 10 < abs(math.tan(angle)) * (max(xs) - min(xs)) or abs(angle) > math.radians(20):
+        return
+
+    cos, sin = math.cos(angle), math.sin(angle)
+    places = []
+    for index, poly in enumerate(corners):
+        level = [(x * cos + y * sin, y * cos - x * sin) for x, y in poly]
+        top, bottom = min(y for _, y in level), max(y for _, y in level)
+        places.append(((top + bottom) / 2, min(x for x, _ in level), bottom - top, index))
+    places.sort()
+    rows: list[list[tuple]] = []
+    for place in places:
+        if rows and place[0] - rows[-1][0][0] < min(place[2], rows[-1][0][2]) / 2:
+            rows[-1].append(place)
+        else:
+            rows.append([place])
+    order = [place[3] for row in rows for place in sorted(row, key=lambda place: place[1])]
+    for name in ("rec_texts", "rec_scores", "rec_polys", "rec_boxes", "textline_orientation_angles"):
+        values = pruned_result.get(name)
+        if isinstance(values, list) and len(values) == len(order):
+            pruned_result[name] = [values[index] for index in order]
+
+
 def extract_ppocr_lines(pruned_result: dict) -> list[dict]:
     texts = pruned_result.get("rec_texts") if isinstance(pruned_result.get("rec_texts"), list) else []
     scores = pruned_result.get("rec_scores") if isinstance(pruned_result.get("rec_scores"), list) else []
@@ -4001,12 +4870,14 @@ def parse_ppocr_response(data: dict) -> dict:
     if not isinstance(results, list) or not results:
         raise HTTPException(502, "PP-OCR service returned no document pages")
 
+    sizes = _ppocr_page_sizes(result.get("dataInfo"))
     pages = []
     for page_index, page_result in enumerate(results):
         pruned = page_result.get("prunedResult") if isinstance(page_result, dict) else None
         if not isinstance(pruned, dict):
             raise HTTPException(502, "PP-OCR service returned an invalid document page")
         pruned = as_jsonable(pruned)
+        order_tilted_lines(pruned)
         lines = extract_ppocr_lines(pruned)
         markdown_text = "\n".join(line["text"] for line in lines if line.get("text"))
         pages.append(
@@ -4023,8 +4894,25 @@ def parse_ppocr_response(data: dict) -> dict:
                 "prunedResult": pruned,
             }
         )
+        if page_index < len(sizes) and sizes[page_index]:
+            width, height = sizes[page_index]
+            # Positions refer to the page as it was read, after it was turned.
+            if source_rotation(pages[-1]) in (90, 270):
+                width, height = height, width
+            pages[-1].update(width=width, height=height)
 
     return _ppocr_document(pages)
+
+
+def _ppocr_page_sizes(info) -> list[tuple[int, int] | None]:
+    if not isinstance(info, dict):
+        return []
+    entries = info["pages"] if isinstance(info.get("pages"), list) else [info]
+    sizes = []
+    for entry in entries:
+        size = (entry.get("width"), entry.get("height")) if isinstance(entry, dict) else (None, None)
+        sizes.append(size if all(isinstance(value, int) and value > 0 for value in size) else None)
+    return sizes
 
 
 def _ppocr_document(pages: list[dict]) -> dict:
@@ -4129,6 +5017,59 @@ def _normalize_unlimited_document(result: dict, expected_pages: int | None) -> d
     return {**result, "markdown": clean_unlimited_ocr_markdown(result["markdown"]), "layoutParsingResults": pages}
 
 
+# Controller leases never expire by default, because an expiry could allow a
+# model switch during a long OCR job. The Web process therefore reports the
+# leases it still holds whenever the two sides may disagree: after a restart, a
+# failed release, or an acquisition whose response was lost.
+_held_controller_leases: set[str] = set()
+_controller_leases_dirty = False
+_lease_reconcile_task: asyncio.Task | None = None
+LEASE_RECONCILE_RETRY_SECONDS = (1, 2, 5, 10, 30)
+
+
+async def _reconcile_held_controller_leases() -> None:
+    """Caller must hold model_runtime_lock so no lease is being acquired meanwhile."""
+    global _controller_leases_dirty
+    # Clear the flag first: a failure reported while the request is in flight
+    # is not covered by this snapshot and must trigger another round.
+    _controller_leases_dirty = False
+    try:
+        await controller_api_request(
+            "POST",
+            "/ocr-leases/reconcile",
+            json={"activeLeaseIds": sorted(_held_controller_leases)},
+            timeout=30,
+        )
+    except BaseException as error:
+        if isinstance(error, HTTPException) and error.status_code == 404:
+            logger.warning("The model controller is too old to reconcile OCR leases; update it")
+            return
+        _controller_leases_dirty = True
+        raise
+
+
+async def _reconcile_controller_leases_until_done() -> None:
+    attempt = 0
+    while _controller_leases_dirty:
+        try:
+            async with model_runtime_lock:
+                if _controller_leases_dirty:
+                    await _reconcile_held_controller_leases()
+            continue
+        except Exception as error:
+            log = logger.warning if attempt == 0 else logger.debug
+            log("Could not reconcile controller OCR leases yet, retrying: %s", error)
+        await asyncio.sleep(LEASE_RECONCILE_RETRY_SECONDS[min(attempt, len(LEASE_RECONCILE_RETRY_SECONDS) - 1)])
+        attempt += 1
+
+
+def schedule_controller_lease_reconcile() -> None:
+    global _controller_leases_dirty, _lease_reconcile_task
+    _controller_leases_dirty = True
+    if _lease_reconcile_task is None or _lease_reconcile_task.done():
+        _lease_reconcile_task = asyncio.create_task(_reconcile_controller_leases_until_done())
+
+
 async def acquire_ocr_slot(model_id: str, not_ready_message: str) -> str | None:
     if ENGINE_SETTINGS:
         raise HTTPException(409, "External engines use /api/parse with modelId")
@@ -4137,6 +5078,7 @@ async def acquire_ocr_slot(model_id: str, not_ready_message: str) -> str | None:
     global ocr_active_count
     await ocr_semaphore.acquire()
     controller_lease_id: str | None = None
+    lease_requested = False
     try:
         async with model_runtime_lock:
             operation = model_runtime_operation
@@ -4144,27 +5086,41 @@ async def acquire_ocr_slot(model_id: str, not_ready_message: str) -> str | None:
                 target = operation.get("targetModelId") or "requested model"
                 raise HTTPException(status_code=409, detail=f"Model runtime is switching to {target}. Try again when it is ready.")
             if MODEL_CONTROL_MODE == "remote":
+                if _controller_leases_dirty:
+                    await _reconcile_held_controller_leases()
+                lease_requested = True
                 lease = await controller_api_request(
                     "POST", "/ocr-leases/acquire", json={"modelId": model_id}
                 )
                 controller_lease_id = str(lease.get("leaseId") or "")
                 if not controller_lease_id:
                     raise HTTPException(status_code=502, detail="Model controller omitted the OCR lease id")
+                _held_controller_leases.add(controller_lease_id)
             else:
                 runtime = await model_runtime_status(model_id)
                 if not runtime["ready"]:
                     raise HTTPException(status_code=503, detail=not_ready_message)
             ocr_active_count += 1
         return controller_lease_id
-    except BaseException:
+    except BaseException as error:
         # Cancellation while probing readiness/acquiring a remote lease must
         # release the local slot too, or all later OCR requests can hang.
-        if controller_lease_id:
-            with contextlib.suppress(Exception):
-                await controller_api_request(
-                    "DELETE", f"/ocr-leases/{quote(controller_lease_id, safe='')}"
-                )
-        ocr_semaphore.release()
+        # A 4xx answer proves that the controller granted nothing.
+        lease_unknown = lease_requested and not (
+            isinstance(error, HTTPException) and error.status_code < 500
+        )
+        try:
+            if controller_lease_id:
+                _held_controller_leases.discard(controller_lease_id)
+                with contextlib.suppress(Exception):
+                    await controller_api_request(
+                        "DELETE", f"/ocr-leases/{quote(controller_lease_id, safe='')}"
+                    )
+                    lease_unknown = False
+        finally:
+            ocr_semaphore.release()
+            if lease_unknown:
+                schedule_controller_lease_reconcile()
         raise
 
 
@@ -4185,14 +5141,17 @@ async def _finish_ocr_slot_release(controller_lease_id: str | None) -> None:
     async with model_runtime_lock:
         try:
             if MODEL_CONTROL_MODE == "remote" and controller_lease_id:
+                _held_controller_leases.discard(controller_lease_id)
                 await controller_api_request(
                     "DELETE", f"/ocr-leases/{quote(controller_lease_id, safe='')}"
                 )
         except Exception:
             # Keep the controller lease fail-closed.  By default leases do not
             # expire, so a transient release failure cannot permit an unsafe
-            # switch while OCR may still be using GPU memory.
+            # switch while OCR may still be using GPU memory. This request has
+            # ended, so reconciliation releases it once the controller answers.
             logger.exception("Failed to release controller OCR lease %s", controller_lease_id)
+            schedule_controller_lease_reconcile()
         finally:
             ocr_active_count = max(0, ocr_active_count - 1)
             ocr_semaphore.release()
@@ -4245,6 +5204,17 @@ class OCRSlotStreamingResponse(StreamingResponse):
 PPOCR_PDF_WINDOW = 10
 
 
+def _upstream_error(name: str, response: httpx.Response) -> HTTPException:
+    """Pass on why one of our own adapters failed, for example the page number."""
+    try:
+        detail = response.json().get("detail")
+    except (ValueError, AttributeError):
+        detail = None
+    reason = f": {detail.strip()[:500]}" if isinstance(detail, str) and detail.strip() else ""
+    status = response.status_code
+    return HTTPException(status if 400 <= status < 600 else 502, f"{name} service returned HTTP {status}{reason}")
+
+
 async def _post_ocr_json(client, service_url, payload, name):
     try:
         response = await client.post(
@@ -4255,8 +5225,7 @@ async def _post_ocr_json(client, service_url, payload, name):
     except httpx.RequestError as exc:
         raise HTTPException(502, f"Could not connect to {name} service") from exc
     if response.status_code != 200:
-        status = response.status_code
-        raise HTTPException(status if 400 <= status < 600 else 502, f"{name} service returned HTTP {status}")
+        raise _upstream_error(name, response)
     try:
         data = response.json()
     except ValueError as exc:
@@ -4331,10 +5300,10 @@ async def _run_paddle_request(ocr_request: OCRRequest, raw_input: RawOCRInput, *
     )
     try:
         content = raw_input if isinstance(raw_input, bytes) else await run_in_threadpool(raw_input_to_bytes, raw_input)
-        is_pdf = ocr_request.fileType == 0 or (ocr_request.fileType is None and content.startswith(b"%PDF-"))
-        count = await run_in_threadpool(pdf_page_count, content) if is_pdf else None
+        has_pages = ocr_request.fileType == 0 or (ocr_request.fileType is None and is_pdf(content))
+        count = await run_in_threadpool(pdf_page_count, content) if has_pages else None
         timeout = PADDLE_REQUEST_TIMEOUT if PADDLE_REQUEST_TIMEOUT > 0 else None
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with internal_client(timeout) as client:
             if layout or count is None or count <= PPOCR_PDF_WINDOW:
                 # VL uses its native multi-page layout batch. Do not split it.
                 encoded, file_type = await run_in_threadpool(prepare_service_input, ocr_request, content)
@@ -4395,24 +5364,73 @@ async def _run_document_adapter(request, raw_input, model_id, name, enabled, url
         model_id, f"{name} service is not ready. Switch to this model and wait for it to become ready.",
     )
     try:
-        encoded, file_type, count = await run_in_threadpool(_prepare_adapter_input, request, raw_input)
-        payload = build(request, encoded, file_type)
-        if inspect.isawaitable(payload):
-            payload = await payload
+        content, file_type = await run_in_threadpool(
+            lambda: normalize_input(raw_input_to_bytes(raw_input), request.fileType))
+        # A reconstruction of the whole document needs all of its pages at once.
+        limit = None if request.enhanceOnly else document_page_limit(model_id)
+        count = await run_in_threadpool(pdf_page_count, content) if file_type == 0 else 1
+        across_parts = limit is not None and count > limit and model_id == "ovisocr2" and (
+            request.task is None or request.crossPageTables)
+        if across_parts:
+            # Tables may also continue from one part to the next.
+            options = request.model_copy(update={"task": request.task or "document_auto", "crossPageTables": False})
+        else:
+            options = request
         timeout = PADDLE_REQUEST_TIMEOUT if PADDLE_REQUEST_TIMEOUT > 0 else None
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            data = await _post_ocr_json(client, url, payload, name)
-        if model_id == "unlimited-ocr":
-            return parse_unlimited_ocr_response(data, count)
-        if model_id == "ovisocr2":
-            if request.task and data.get("task") != request.task:
-                raise HTTPException(503, "OvisOCR3 model service is outdated; rebuild/redeploy the OvisOCR3 image to enable document parsing")
-            if request.enhanceOnly:
-                # This request only regenerates the merged document from cached pages.
-                count = 0
-        return _check_document_result(data, name, count)
+        async with internal_client(timeout) as client:
+            async def recognize_part(part, pages, options=options):
+                encoded = await run_in_threadpool(base64.b64encode, part)
+                payload = build(options, encoded.decode("ascii"), file_type)
+                if inspect.isawaitable(payload):
+                    payload = await payload
+                data = await _post_ocr_json(client, url, payload, name)
+                if model_id == "unlimited-ocr":
+                    return parse_unlimited_ocr_response(data, pages)
+                if model_id == "ovisocr2":
+                    if options.task and data.get("task") != options.task:
+                        raise HTTPException(503, "OvisOCR3 model service is outdated; rebuild/redeploy the OvisOCR3 image to enable document parsing")
+                    if options.enhanceOnly:
+                        # This request only regenerates the merged document from cached pages.
+                        pages = 0
+                return _check_document_result(data, name, pages)
+
+            result = await in_parts(content, file_type, limit, recognize_part)
+            if across_parts:
+                await _join_tables_across_parts(result, content, options, recognize_part)
+            return result
     finally:
         await release_ocr_slot(lease)
+
+
+def document_page_limit(model_id: str) -> int | None:
+    """How many pages the service of a model accepts in one request."""
+    model = next((item for item in model_catalog() if item["id"] == model_id), {})
+    limit = model.get("capabilities", {}).get("maxPages")
+    return min(limit, model.get("recommendedPdfBatchSize") or limit) if limit else None
+
+
+async def _join_tables_across_parts(result: dict, content: bytes, options, recognize_part) -> None:
+    """Let OvisOCR3 reconstruct the tables of a document that was recognized in parts."""
+    cached = [
+        {key: page.get(key) for key in ("pageIndex", "task", "sourceHash", "rawOutput", "documentExtras")}
+        for page in result["layoutParsingResults"]
+    ]
+    try:
+        if len(cached) > OVISOCR3_PAGE_LIMITS["maxDocumentPages"]:
+            raise HTTPException(413, f"Tables are only joined across pages in documents of up to {OVISOCR3_PAGE_LIMITS['maxDocumentPages']} pages")
+        whole = await recognize_part(content, 0, options.model_copy(update={"enhanceOnly": True, "pageResults": cached}))
+    except HTTPException as error:
+        if error.status_code == 499:
+            raise
+        # The recognized pages are complete without this step.
+        result["enhancement"] = {"status": "partial", "crossPageTables": [], "warnings": [{"message": str(error.detail)}]}
+        return
+    result["enhancement"] = whole.get("enhancement", {})
+    if result["enhancement"].get("crossPageTables"):
+        result["originalMarkdown"], result["markdown"] = result["markdown"], whole["markdown"]
+        for key in ("images", "originalImages"):
+            if whole.get(key):
+                result.setdefault(key, {}).update(whole[key])
 
 
 async def run_unlimited_ocr_request(ocr_request: OCRRequest, raw_input: RawOCRInput) -> dict:
@@ -4456,7 +5474,7 @@ async def stream_unlimited_ocr_events(
         stream_url = UNLIMITED_OCR_SERVICE_URL.rsplit("/", 1)[0] + "/ocr/stream"
         timeout = PADDLE_REQUEST_TIMEOUT if PADDLE_REQUEST_TIMEOUT > 0 else None
 
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with internal_client(timeout) as client:
             async with client.stream(
                 "POST",
                 stream_url,
@@ -4464,7 +5482,8 @@ async def stream_unlimited_ocr_events(
                 headers={"Content-Type": "application/json"},
             ) as resp:
                 if resp.status_code != 200:
-                    raise HTTPException(502, f"Unlimited-OCR-2 service returned HTTP {resp.status_code}")
+                    await resp.aread()
+                    raise _upstream_error("Unlimited-OCR-2", resp)
                 async for line in resp.aiter_lines():
                     if not line.strip():
                         continue
@@ -4504,10 +5523,19 @@ def validate_proxy_input_size(raw_input: RawOCRInput) -> int:
     return encoded_size
 
 
+def parse_response(result: dict, ocr_request: OCRRequest) -> dict:
+    """Add which pages were chosen, and misspelled parameters, which older versions ignored silently."""
+    if ocr_request._pages:
+        result = {**result, "pages": ocr_request._pages}
+    if ocr_request._unknown:
+        warning = f"Unknown parameters were ignored: {', '.join(ocr_request._unknown)}"
+        result = {**result, "warnings": [*result.get("warnings", []), warning]}
+    return result
+
+
 @app.post("/api/parse", openapi_extra=unified_parse_openapi_extra())
 async def parse_with_selected_model(request: Request):
     """Stable model-agnostic OCR endpoint selected by the modelId field."""
-    global ocr_active_count
     try:
         ocr_request, raw_input = await parse_ocr_input(request)
         model_id = ocr_request.modelId or (ENGINE_SETTINGS.default if ENGINE_SETTINGS else DEFAULT_RUNTIME_MODEL_ID)
@@ -4519,15 +5547,23 @@ async def parse_with_selected_model(request: Request):
             content = raw_input_to_bytes(raw_input)
             file_type = ocr_request.fileType
             if file_type is None:
-                file_type = 0 if content.startswith(b"%PDF-") else 1
+                file_type = 0 if is_pdf(content) else 1
             # External services have no local lifecycle or controller lease.
             # Keep the same bounded request concurrency as managed models.
-            async with ocr_semaphore:
-                ocr_active_count += 1
-                try:
-                    return await recognize(engine, content, file_type, ocr_request.model_dump(exclude_none=True))
-                finally:
-                    ocr_active_count -= 1
+            async def recognize_externally():
+                global ocr_active_count
+                async with ocr_semaphore:
+                    ocr_active_count += 1
+                    try:
+                        options = ocr_request.model_dump(exclude_none=True)
+                        return await in_parts(
+                            content, file_type, engine.maxPages,
+                            lambda part, _: recognize(engine, part, file_type, options),
+                        )
+                    finally:
+                        ocr_active_count -= 1
+
+            return parse_response(await until_disconnected(request, recognize_externally()), ocr_request)
         runners = {
             "paddleocr-vl-1.8": run_ocr_request,
             "pp-ocrv6": run_ppocrv6_request,
@@ -4540,7 +5576,7 @@ async def parse_with_selected_model(request: Request):
         if runner is None or model_id not in MODEL_CATALOG_IDS:
             raise HTTPException(status_code=400, detail=f"Unknown or disabled modelId: {model_id}")
         logger.info("Received unified OCR request for model %s", model_id)
-        return await runner(ocr_request, raw_input)
+        return parse_response(await until_disconnected(request, runner(ocr_request, raw_input)), ocr_request)
     except HTTPException:
         raise
     except Exception as err:
@@ -4552,7 +5588,8 @@ async def _proxy_document(request: Request, runner):
     try:
         options, raw = await parse_ocr_input(request)
         validate_proxy_input_size(raw)
-        return await runner(options, raw)
+        # Closing the page or a client timeout must free the graphics card.
+        return await until_disconnected(request, runner(options, raw))
     except HTTPException:
         raise
     except Exception as error:
@@ -4632,4 +5669,6 @@ if __name__ == "__main__":
     import uvicorn
 
     logger.info("Starting server. Target Pipeline: %s", PADDLE_SERVICE_URL)
-    uvicorn.run(app, host=PANDOCR_HOST, port=PANDOCR_PORT)
+    # Recognition can take long. Cancel it before Docker kills the process after
+    # ten seconds, so that the model is released.
+    uvicorn.run(app, host=PANDOCR_HOST, port=PANDOCR_PORT, timeout_graceful_shutdown=6)

@@ -13,6 +13,7 @@ CONTROLLER_TOKEN = os.getenv("PANDOCR_MODEL_CONTROLLER_TOKEN", "").strip()
 UNSAFE_CONTROLLER_TOKENS = {
     "pandocr-internal-controller-v1",
     "change-this-to-a-random-long-value",
+    "local-dev-controller-token",
     "请替换为随机长值",
 }
 
@@ -42,9 +43,11 @@ app = FastAPI(title="PaddleOCR Model Controller", docs_url=None, redoc_url=None,
 @app.middleware("http")
 async def authenticate_controller(request: Request, call_next):
     if not CONTROLLER_TOKEN or CONTROLLER_TOKEN in UNSAFE_CONTROLLER_TOKENS:
-        return JSONResponse(status_code=503, content={"detail": "Controller token is not configured"})
+        return JSONResponse(status_code=503, content={
+            "detail": "Controller token is not configured. Run scripts/prepare-runtime-env and restart with its env file."
+        })
     supplied = request.headers.get("x-pandocr-controller-token", "")
-    if not supplied or not secrets.compare_digest(supplied, CONTROLLER_TOKEN):
+    if not secrets.compare_digest(supplied.encode(), CONTROLLER_TOKEN.encode()):
         return JSONResponse(status_code=401, content={"detail": "Invalid controller token"})
     return await call_next(request)
 
@@ -67,6 +70,11 @@ async def model_runtime():
 @app.post("/ocr-leases/acquire")
 async def acquire_ocr_lease(request: server.OCRLeaseRequest):
     return await server.acquire_controller_ocr_lease(request.modelId)
+
+
+@app.post("/ocr-leases/reconcile")
+async def reconcile_ocr_leases(request: server.OCRLeaseReconcileRequest):
+    return {"ok": True, "released": await server.reconcile_controller_ocr_leases(request.activeLeaseIds)}
 
 
 @app.delete("/ocr-leases/{lease_id}")

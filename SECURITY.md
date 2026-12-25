@@ -19,5 +19,10 @@ days and coordinate disclosure after a fix is available.
 
 The public Web container does not receive the Docker socket. Docker access is
 isolated in `pandocr-controller`, which exposes only model lifecycle actions on
-an internal network. Keep all published ports bound to loopback unless an API
-token, TLS reverse proxy, and explicit CORS origins are configured.
+an internal network and requires its own token. The controller can do anything
+Docker can do on the host, so never publish its port.
+
+All ports are bound to loopback. The model ports have no authentication. To
+reach the WebUI from other computers, put a TLS reverse proxy in front of it and
+set `PANDOCR_API_TOKEN` and `PANDOCR_CORS_ORIGINS` as described in
+[DOCKER_DEPLOY.md](DOCKER_DEPLOY.md).

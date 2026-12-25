@@ -1,6 +1,5 @@
 import asyncio
-import subprocess
-from pathlib import Path
+import io
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -8,9 +7,11 @@ import fitz
 import pytest
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse
+from fastapi.testclient import TestClient
 from starlette.requests import Request
 
 import controller
+import office_conversion
 import office_converter
 import ovisocr2_adapter as ovis
 import server
@@ -180,10 +181,8 @@ def test_controller_request_and_office_proxy():
     ), patch.object(server.httpx, "AsyncClient", lambda *a, **k: FakeHttpClient(FakeResponse(payload={"ok": True}))):
         assert run(server.controller_api_request("GET", "/health")) == {"ok": True}
 
-    upload = SimpleNamespace(filename="sample.docx", content_type="application/octet-stream")
-    with patch.object(server, "OFFICE_CONVERTER_URL", "http://converter/convert"), patch.object(
-        server, "read_upload_bytes", AsyncMock(return_value=b"doc")
-    ), patch.object(server.httpx, "AsyncClient", lambda *a, **k: FakeHttpClient(FakeResponse())):
+    upload = SimpleNamespace(filename="sample.docx", size=3, file=io.BytesIO(b"doc"))
+    with patch.object(server, "OFFICE_CONVERTER_URL", "http://converter/convert"), patch.object(server.httpx, "AsyncClient", lambda *a, **k: FakeHttpClient(FakeResponse())):
         response = run(server.convert_to_pdf(upload))
         assert response.media_type == "application/pdf"
 
@@ -199,7 +198,8 @@ def test_ovis_pdf_pages_are_processed_incrementally():
     with patch.object(ovis, "read_input", AsyncMock(return_value=(pdf, 0))), patch.object(
         ovis, "get_parser", AsyncMock(return_value=parser)
     ):
-        result = run(ovis.ocr(SimpleNamespace(headers={}, json=AsyncMock(return_value={}))))
+        result = run(ovis.ocr(SimpleNamespace(
+            headers={}, json=AsyncMock(return_value={}), is_disconnected=AsyncMock(return_value=False))))
     assert [item["pageIndex"] for item in result["layoutParsingResults"]] == [0, 1]
     assert result["markdown"] == "page text\n\n---\n\npage text"
 
@@ -226,11 +226,7 @@ class FakeUpload:
 
 
 def test_office_converter_guards_and_controller_handlers(tmp_path):
-    upload = FakeUpload([b"abc", b""])
-    run(office_converter.write_upload(upload, tmp_path / "input.docx"))
-    assert (tmp_path / "input.docx").read_bytes() == b"abc"
-
-    with patch.object(office_converter.shutil, "which", return_value=None):
+    with patch.object(office_converter, "find_soffice", return_value=None):
         with pytest.raises(HTTPException) as error:
             run(office_converter.convert(FakeUpload([])))
         assert error.value.status_code == 503
@@ -311,39 +307,148 @@ def test_controller_auth_lifespan_and_remaining_handlers():
         }
 
 
-def test_office_converter_limit_health_and_conversion_paths(tmp_path):
-    with patch.object(office_converter, "MAX_REQUEST_BYTES", 2):
-        with pytest.raises(HTTPException) as error:
-            run(office_converter.write_upload(FakeUpload([b"abc"]), tmp_path / "large.docx"))
-        assert error.value.status_code == 413
-    with patch.object(office_converter.shutil, "which", return_value="soffice"):
-        assert run(office_converter.health())["soffice"] is True
-        unsupported = FakeUpload([])
-        unsupported.filename = "sample.txt"
-        with pytest.raises(HTTPException) as error:
-            run(office_converter.convert(unsupported))
-        assert error.value.status_code == 400
+def test_office_converter_health_and_extension(monkeypatch):
+    monkeypatch.setattr(office_conversion.shutil, "which", lambda _: "soffice")
+    assert run(office_converter.health())["soffice"] is True
+    unsupported = FakeUpload([])
+    unsupported.filename = "sample.txt"
+    with pytest.raises(HTTPException) as error:
+        run(office_converter.convert(unsupported))
+    assert error.value.status_code == 400
 
-        def successful_run(command, **kwargs):
-            Path(command[-1]).with_suffix(".pdf").write_bytes(b"%PDF-result")
-            return SimpleNamespace(returncode=0)
 
-        with patch.object(subprocess, "run", successful_run):
-            response = run(office_converter.convert(FakeUpload([b"doc", b""])))
-            assert response.body == b"%PDF-result"
+@pytest.fixture
+def lease_web(monkeypatch):
+    """The Web side of remote model control with fresh lease bookkeeping."""
+    monkeypatch.setattr(server, "MODEL_CONTROL_MODE", "remote")
+    monkeypatch.setattr(server, "MODEL_CONTROLLER_URL", "http://controller")
+    monkeypatch.setattr(server, "model_runtime_operation", {"state": "idle"})
+    monkeypatch.setattr(server, "model_runtime_lock", asyncio.Lock())
+    monkeypatch.setattr(server, "ocr_semaphore", asyncio.Semaphore(1))
+    monkeypatch.setattr(server, "ocr_active_count", 0)
+    monkeypatch.setattr(server, "_held_controller_leases", set())
+    monkeypatch.setattr(server, "_controller_leases_dirty", False)
+    monkeypatch.setattr(server, "_lease_reconcile_task", None)
+    monkeypatch.setattr(server, "LEASE_RECONCILE_RETRY_SECONDS", (0,))
+    return monkeypatch
 
-        def failed_run(*args, **kwargs):
-            return SimpleNamespace(returncode=1)
 
-        with patch.object(subprocess, "run", failed_run):
-            with pytest.raises(HTTPException) as error:
-                run(office_converter.convert(FakeUpload([b"doc", b""])))
-            assert error.value.status_code == 500
+def test_web_restart_reports_that_it_holds_no_leases_and_retries(lease_web):
+    calls = []
 
-        def timed_out(*args, **kwargs):
-            raise subprocess.TimeoutExpired("soffice", 180)
+    async def api(method, path, **kwargs):
+        calls.append((method, path, kwargs.get("json")))
+        if len(calls) == 1:
+            raise HTTPException(503, "controller is still starting")
+        return {"ok": True}
 
-        with patch.object(subprocess, "run", timed_out):
-            with pytest.raises(HTTPException) as error:
-                run(office_converter.convert(FakeUpload([b"doc", b""])))
-            assert error.value.status_code == 504
+    async def scenario():
+        async with server.lifespan(server.app):
+            await asyncio.wait_for(server._lease_reconcile_task, 5)
+
+    lease_web.setattr(server, "remove_leftover_files", lambda: None)
+    lease_web.setattr(server, "controller_api_request", api)
+    run(scenario())
+    assert calls == [("POST", "/ocr-leases/reconcile", {"activeLeaseIds": []})] * 2
+    assert not server._controller_leases_dirty
+
+
+def test_failed_release_is_reconciled_without_dropping_leases_still_in_use(lease_web):
+    reported = []
+
+    async def api(method, path, **kwargs):
+        if method == "DELETE":
+            raise HTTPException(503, "controller restarting")
+        reported.append(kwargs["json"]["activeLeaseIds"])
+        return {"ok": True}
+
+    async def scenario():
+        server._held_controller_leases.update({"finished", "still-running"})
+        server.ocr_active_count = 1
+        await server.ocr_semaphore.acquire()
+        await server.release_ocr_slot("finished")
+        await asyncio.wait_for(server._lease_reconcile_task, 5)
+
+    lease_web.setattr(server, "controller_api_request", api)
+    run(scenario())
+    assert reported == [["still-running"]]
+
+
+def test_next_request_reconciles_before_it_acquires(lease_web):
+    paths = []
+
+    async def api(method, path, **kwargs):
+        paths.append(path)
+        return {"leaseId": "new"}
+
+    lease_web.setattr(server, "controller_api_request", api)
+    lease_web.setattr(server, "_controller_leases_dirty", True)
+    assert run(server.acquire_ocr_slot("paddleocr-vl-1.8", "not ready")) == "new"
+    assert paths == ["/ocr-leases/reconcile", "/ocr-leases/acquire"]
+    assert server._held_controller_leases == {"new"}
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [(HTTPException(503, "timeout"), 1), (asyncio.CancelledError(), 1), (HTTPException(429, "busy"), 0)],
+)
+def test_only_an_acquisition_with_unknown_outcome_is_reconciled(lease_web, failure, expected):
+    paths = []
+
+    async def api(method, path, **kwargs):
+        paths.append(path)
+        if path.endswith("acquire"):
+            raise failure
+        return {"ok": True}
+
+    async def scenario():
+        with pytest.raises(type(failure)):
+            await server.acquire_ocr_slot("paddleocr-vl-1.8", "not ready")
+        if server._lease_reconcile_task:
+            await asyncio.wait_for(server._lease_reconcile_task, 5)
+
+    lease_web.setattr(server, "controller_api_request", api)
+    run(scenario())
+    assert paths.count("/ocr-leases/reconcile") == expected
+    assert server.ocr_semaphore._value == 1
+
+
+def test_failure_reported_during_reconciliation_triggers_another_round(lease_web):
+    rounds = []
+
+    async def api(method, path, **kwargs):
+        rounds.append(kwargs["json"]["activeLeaseIds"])
+        if len(rounds) == 1:
+            server._held_controller_leases.discard("lost")
+            server.schedule_controller_lease_reconcile()
+        return {"ok": True}
+
+    async def scenario():
+        server._held_controller_leases.add("lost")
+        server.schedule_controller_lease_reconcile()
+        await asyncio.wait_for(server._lease_reconcile_task, 5)
+
+    lease_web.setattr(server, "controller_api_request", api)
+    run(scenario())
+    assert rounds == [["lost"], []]
+
+
+def test_controller_without_reconcile_endpoint_is_not_retried(lease_web):
+    api = AsyncMock(side_effect=HTTPException(404, "Not Found"))
+
+    async def scenario():
+        server.schedule_controller_lease_reconcile()
+        await asyncio.wait_for(server._lease_reconcile_task, 5)
+
+    lease_web.setattr(server, "controller_api_request", api)
+    run(scenario())
+    api.assert_awaited_once()
+
+
+def test_browser_may_run_bundled_pdf_decoders_but_not_eval():
+    response = TestClient(server.app).get("/static/vendor/pdfjs/wasm/jbig2.wasm")
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/wasm"
+    policy = response.headers["content-security-policy"]
+    assert "script-src 'self' 'wasm-unsafe-eval';" in policy
+    assert "'unsafe-eval'" not in policy

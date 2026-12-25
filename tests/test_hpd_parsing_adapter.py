@@ -1,7 +1,6 @@
 import asyncio
 import base64
 import io
-import re
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -219,11 +218,6 @@ def test_official_markdown_postprocess_defaults():
         r"<BLOCK>chart [10,220,900,500]<CHILD>ignored"
         r"<BLOCK>figure [10,520,900,800]<CHILD>Figure text"
     )
-    assert adapter.remove_block_fork_tags(raw) == (
-        "Heading\n\n"
-        r"\(a\div b\)"
-        "\n\nFigure text"
-    )
     blocks = adapter.parse_blocks(raw)
     assert [block["text"] for block in blocks] == [
         "Heading",
@@ -344,6 +338,9 @@ def test_ocr_processes_pdf_in_bounded_chunks():
         async def json(self):
             return {"file": base64.b64encode(b"pdf").decode("ascii"), "fileType": 0}
 
+        async def is_disconnected(self):
+            return False
+
     load_calls = []
 
     def load_chunk(_raw, _file_type, start_page=0, page_limit=None):
@@ -351,7 +348,7 @@ def test_ocr_processes_pdf_in_bounded_chunks():
         count = min(page_limit, 5 - start_page)
         return [Image.new("RGB", (10, 10), "white") for _ in range(count)]
 
-    async def parse_stub(_client, _page, _semaphore):
+    async def parse_stub(_client, _page, _semaphore, _number):
         return "Body", [{"type": "text", "bbox": [0, 0, 1000, 1000], "text": "Body"}]
 
     with (
@@ -368,13 +365,11 @@ def test_ocr_processes_pdf_in_bounded_chunks():
     assert result["markdown"].count("Body") == 5
 
 
-def test_one_click_and_runtime_include_hpd_parsing():
+def test_runtime_includes_hpd_parsing():
     root = Path(__file__).resolve().parents[1]
-    script = (root / "scripts" / "windows-one-click.ps1").read_text(encoding="utf-8")
     server = (root / "server.py").read_text(encoding="utf-8")
     compose = (root / "docker-compose.yml").read_text(encoding="utf-8")
     launcher = (root / "start-hpd-parsing.sh").read_text(encoding="utf-8")
-    assert '"hpd-parsing"' in script
     assert 'MODEL_RUNTIME_CONFIG["hpd-parsing"]' in server
     assert "hpd-parsing-server:" in compose
     assert "hpd-parsing-api:" in compose
@@ -382,15 +377,6 @@ def test_one_click_and_runtime_include_hpd_parsing():
     assert "HPD_PARSING_GPU_MEMORY_TARGET_MIB:-6656" in compose
     assert 'GPU_MEMORY_UTILIZATION="${HPD_PARSING_GPU_MEMORY_UTILIZATION:-auto}"' in launcher
     assert 'target="$TARGET_GPU_MEMORY_MIB"' in launcher
-    legacy_all = re.search(r'\{ \$_ -in @\("8".*?\n\s*\}', script, re.DOTALL)
-    legacy_sglang = re.search(r'\{ \$_ -in @\("9".*?\n\s*\}', script, re.DOTALL)
-    assert legacy_all and 'Add-DeploymentModel -Models $selected -ModelId "hpd-parsing"' not in legacy_all.group(0)
-    assert legacy_sglang and 'Add-DeploymentModel -Models $selected -ModelId "hpd-parsing"' not in legacy_sglang.group(0)
-    assert '$script:ModelCatalogIds = @("paddleocr-vl-1.8", "pp-ocrv6", "unlimited-ocr", "ovisocr2", "hpd-parsing", "navidc-ocr")' in script
-    assert '$script:RuntimeModelCatalogIds = @($script:ModelCatalogIds)' in script
-    assert '"6", "navi", "navidc", "navidc-ocr"' in script
-    assert '"11", "all-five", "full-five", "all", "full"' in script
-    assert '$createArguments += "--no-build"' in script
 
     local_check = (root / "scripts" / "check-local.sh").read_text(encoding="utf-8")
     coverage_check = (root / "scripts" / "check-coverage.sh").read_text(encoding="utf-8")
@@ -417,20 +403,18 @@ def test_caption_and_structured_text_survive_malformed_image_block():
     blocks = adapter.parse_blocks("<BLOCK>image [0,0,500,500]<BLOCK>figure_caption [0,500,900,600]"
                                   "<CHILD>Fig. 2. Accuracy [mean]. Extra details.")
     assert adapter.image_alt_text(blocks, 0, "image", 1) == "Accuracy mean."
-    assert adapter.remove_block_fork_tags("<BLOCK>text [1,2,3,4]<BLOCK>text <CHILD>ok") == "ok"
-    assert adapter.remove_block_fork_tags("<BLOCK>text <CHILD>[Non-Text]") == ""
     assert adapter.normalize_prose("  \n") == ""
     assert adapter.heading_level("title", "References", None) == 2
-    assert adapter.clean_block_text("<table><tr></tr>").endswith("</table>")
+    assert adapter.clean_document_text("<table><tr></tr>", "table").endswith("</table>")
 
 
 def test_formula_cleaning_balances_delimiters_without_changing_dates():
-    assert adapter.clean_block_text(r"\[x+y\]") == r"\[x+y\]"
-    assert adapter.clean_block_text(r"\[x+y").endswith(r"\]")
+    assert adapter.clean_document_text(r"\[x+y\]", "formula") == r"\[x+y\]"
+    assert adapter.clean_document_text(r"\[x+y", "formula").endswith(r"\]")
     assert adapter.display_formula("$$a$$") == "$$\na\n$$"
-    assert adapter.clean_block_text("2026-12-23") == "2026-12-23"
-    assert adapter.clean_block_text("2026/12/23") == "2026/12/23"
-    assert adapter.clean_block_text("3÷2") == r"\( 3\div 2 \)"
+    assert adapter.clean_document_text("2026-12-23", "formula") == "2026-12-23"
+    assert adapter.clean_document_text("2026/12/23", "formula") == "2026/12/23"
+    assert adapter.clean_document_text("3÷2", "formula") == r"\( 3\div 2 \)"
     assert adapter.normalize_arith("sin(x)+2") == r"\( sin(x)+2 \)"
     assert adapter.normalize_arith("a-test") == "a-test"
     assert adapter.simplify_left_right(r"\left(x+\left(y\right)\right)") == "(x+(y))"
@@ -470,7 +454,8 @@ def test_hpd_adapter_rejects_bad_input_and_incomplete_models(monkeypatch):
     assert client.post("/ocr",content="{").status_code == 400
     assert client.post("/ocr",json={"image":"eA=="}).status_code == 400
     monkeypatch.setattr(adapter,"MAX_RENDER_PIXELS", 1000)
-    assert client.post("/ocr",json=payload).status_code == 413
+    with adapter.load_pages(buf.getvalue(), 1)[0] as reduced:
+        assert reduced.size == (31, 31)
     monkeypatch.setattr(adapter,"MAX_RENDER_PIXELS", 2000)
     with patch.object(adapter, "parse_page", AsyncMock(side_effect=HTTPException(502,"backend offline"))):
         assert client.post("/ocr", json=payload).status_code == 502
@@ -482,3 +467,22 @@ def test_hpd_adapter_rejects_bad_input_and_incomplete_models(monkeypatch):
     with Image.new("RGB", (3, 3)) as image:
         with pytest.raises(HTTPException, match="invalid text"):
             asyncio.run(adapter.parse_page(upstream,image,asyncio.Semaphore(1)))
+
+
+def test_document_text_is_not_rewritten_as_formulas():
+    prose = [
+        "第一章-概述", "电话:010-12345678", "2024-2025学年", "收入/支出", "- 项目一", "- 12 -", "12/24/2026",
+        "2026-12-24 10:30:00", "费用 $5.00 和 $6.00 合计", "1+1=2",
+        "<table><tr><td>$5.00 元</td><td>男/女</td><td>$6.00</td></tr></table>",
+    ]
+    raw = "".join(f"<BLOCK>text [1,2,3,4]<CHILD>{text}" for text in prose)
+    assert [block["text"] for block in adapter.parse_blocks(raw)] == prose
+
+
+def test_document_formulas_keep_their_number_and_symbols():
+    raw = (r"<BLOCK>formula [1,2,3,4]<CHILD>\[A \supset B \tag{3}\]"
+           r"<BLOCK>text [1,2,3,4]<CHILD>因为 \(a÷b\) 成立，所以 3÷2 不变")
+    formula, text = (block["text"] for block in adapter.parse_blocks(raw))
+    assert formula == r"\[A \supset B \quad (3)\]"
+    assert text == r"因为 \(a\div b\) 成立，所以 3÷2 不变"
+    assert adapter.parse_blocks("<BLOCK>text [1,2,3,4]<CHILD>[Non-Text]")[0]["text"] == ""

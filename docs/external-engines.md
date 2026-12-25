@@ -44,9 +44,12 @@ instead of silently starting a local model. Keep the file under operator control
 | `model` | Served model name; required for `openai`; optional upstream modelId for `unified` |
 | `apiKeyEnv` | Optional environment variable containing the upstream bearer token |
 | `healthUrl` | Optional health endpoint; a successful HTTP response means reachable |
-| `timeout` | Total recognition deadline in seconds, including all PDF pages; default 300 |
-| `prompt`, `maxTokens` | OpenAI vision instruction and output token limit |
-| `pdfDpi`, `maxPages`, `maxPixels` | OpenAI PDF rendering limits; defaults 150, 50, 20,000,000 |
+| `timeout` | Deadline in seconds for one request of up to `maxPages` pages; default 300 |
+| `prompt`, `maxTokens` | OpenAI vision instruction and output token limit. Use the prompt of the model card. `""` sends the picture alone, which models such as LightOnOCR expect |
+| `temperature`, `topP` | OpenAI sampling; default temperature 0 for repeatable text. `null` leaves it to the service |
+| `extraBody` | More OpenAI request fields, for example `{"repetition_penalty": 1.05}`. Set `max_completion_tokens` here for models that reject `max_tokens` |
+| `maxPages` | Most pages in one request, for every protocol; default 50 |
+| `pdfDpi`, `maxPixels` | OpenAI page rendering; defaults 150, 20,000,000. Larger pages and pictures are reduced to `maxPixels` |
 
 For authenticated services, add `"apiKeyEnv": "MY_OCR_API_KEY"` to the engine
 and set that environment variable on the WebUI server. Credentials and service
@@ -65,7 +68,8 @@ An offline health endpoint marks only its own service unavailable.
   Suitable for independently deployed vLLM/llama.cpp services that implement
   this contract and run an image-capable model. PDFs are rendered lazily and
   recognized one page at a time, in order. Configure a model-appropriate prompt.
-  The service must return `choices[0].message.content` as nonempty text.
+  The service must return `choices[0].message.content` as text. Empty text is a
+  blank page when `finish_reason` is `stop`, otherwise an error.
   Truncated output is reported as an error. No bounding boxes or figure crops
   are invented; layout-specific UI options are disabled.
 - **paddle**: posts base64 `file`, `fileType` (0 PDF, 1 image) and parsing options
@@ -80,8 +84,10 @@ An offline health endpoint marks only its own service unavailable.
 All adapters produce `{markdown, images, layoutParsingResults}` for the existing
 preview, task persistence and export pipeline. Generic vision APIs do not
 guarantee the same OCR accuracy or layout information as dedicated OCR pipelines.
-`maxPages` and `maxPixels` apply to the local OpenAI renderer; document services
-enforce their own PDF limits. The WebUI upload/concurrency limits still apply.
+`maxPages` limits every protocol: a longer PDF is sent in parts of this size, and
+the results are joined in page order. The WebUI reduces its batch size to this
+value. Raise it when a document service accepts more pages per request. `maxPixels` applies to the local OpenAI
+renderer only. The WebUI upload and concurrency limits still apply.
 
 ## API and deployment
 

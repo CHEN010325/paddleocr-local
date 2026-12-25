@@ -37,9 +37,8 @@ def test_ocr_formula_variants_remain_visible(formula):
 
 def test_formula_fallback_when_rasterizer_is_missing(monkeypatch):
     monkeypatch.setattr(ex, '_load_formula_rasterizer', lambda: (None, None))
-    image = ex._render_mathtext_piece(r'\alpha+\unknowncommand{x}')
-    assert image.width > 8 and image.getchannel('A').getbbox()
-    monkeypatch.setattr(ex, '_formula_image', lambda *args, **kwargs: None)
+    ex._formula_image.cache_clear()
+    assert ex._formula_image(r'\alpha+x') is None
     monkeypatch.setattr(ex, '_formula_omml', lambda *args, **kwargs: None)
     doc = Document()
     paragraph = doc.add_paragraph()
@@ -74,9 +73,9 @@ def test_native_math_rejects_invalid_converter_output(monkeypatch):
 
 def test_html_ocr_tables_tolerate_bad_spans_and_preserve_cell_text():
     html = '<table><tr><td rowspan="oops" colspan="bad">First<br>Second</td><td>42</td></tr><tr></tr></table>'
-    specs = ex.extract_html_table_specs(html)
+    specs = ex._prepare_html_table_markers(html)[1]
     assert specs[0].rows == [['First\nSecond', '42']]
-    assert ex.extract_html_table_specs('<table><tr></tr></table>') == []
+    assert ex._prepare_html_table_markers('<table><tr></tr></table>')[1] == []
     doc = Document(io.BytesIO(ex.build_docx({'markdown': html + '\n\n<img src="missing.png" alt="Footnote figure" width="300px">'})))
     assert 'First' in doc.tables[0].cell(0, 0).text
     assert 'Footnote figure' in '\n'.join(p.text for p in doc.paragraphs)
@@ -90,11 +89,12 @@ def test_image_aliases_resolve_across_batches_without_network():
             'images': {'ocr_images/batch_figure.png': encoded},
             'ocrResults': [None, {'markdown': {'images': {'./imgs/figure.png': 'ocr_images/batch_figure.png'}}}],
             'batchMarkdown': {'1': {'markdown': {'images': {'imgs/figure.png': 'ocr_images/batch_figure.png'}}}}}
-    assert ex._image_bytes(task, 'imgs/figure.png') == out.getvalue()
+    assert ex._TaskImages(task).data('imgs/figure.png') == out.getvalue()
     doc = Document(io.BytesIO(ex.build_docx(task)))
     assert len(doc.inline_shapes) == 1
     assert ex._parse_html_image_line('<img alt="missing">') is None
-    assert ex._parse_html_image_line('<img src="x" width="1191px">')[2] == 6.25
+    assert ex._image_width_hint(ex._parse_html_image_line('<img src="x" width="1191px">')[2]) == 6.25
+    assert ex._image_width_hint('auto') is None and ex._image_width_hint('0') is None
 
 
 def test_searchable_pdf_retains_raw_footnote_blocks(tmp_path):
@@ -108,12 +108,6 @@ def test_searchable_pdf_retains_raw_footnote_blocks(tmp_path):
     ]}
     result = ex.build_searchable_pdf(task, source)
     assert 'Retained footnote 12345' in PdfReader(io.BytesIO(result)).pages[0].extract_text()
-
-
-def test_formula_text_rendering_survives_missing_system_fonts(monkeypatch):
-    monkeypatch.setattr(ex.Path, 'exists', lambda _: False)
-    image = ex._render_formula_text_image('x + y')
-    assert image.width > 8 and image.height > 8
 
 
 def test_math_renderer_load_failure_does_not_break_exports(monkeypatch):
@@ -172,9 +166,9 @@ def test_missing_or_corrupt_export_images_preserve_captions(monkeypatch):
     document = Document(io.BytesIO(ex.build_docx({'markdown': '![Caption](missing.png)\n\n<img src="bad.png" alt="Other">',
                                                  'images': {'bad.png': 'bad base64'}})))
     assert 'Caption' in document._element.xml and 'Other' in document._element.xml
-    monkeypatch.setattr(ex, '_image_bytes', lambda *args: b'bad image')
+    monkeypatch.setattr(ex, '_decode_picture', lambda *args: b'bad image')
     doc = Document()
-    assert not ex._add_markdown_image(doc, {}, 'caption', 'bad')
+    assert not ex._add_markdown_image(doc, ex._TaskImages({'images': {'bad': 'x'}}), 'caption', 'bad')
     assert not doc.paragraphs
 
 
@@ -206,44 +200,17 @@ def test_native_equation_tag_is_preserved(monkeypatch):
 
 
 def test_large_text_overlay_and_empty_html_table():
-    reader = PdfReader(io.BytesIO(ex._invisible_overlay((72, 12), ['x' * 2000, 'tail'])))
-    assert 'tail' in reader.pages[0].extract_text()
     assert ex._layout_html_table([]) is None
     assert ex._layout_html_table([[]]) is None
     doc = Document(io.BytesIO(ex.build_docx({'markdown':'<table></table>\n\nStill readable'})))
     assert 'Still readable' in doc._element.xml
 
 
-def test_searchable_pdf_reports_decryption_errors(tmp_path, monkeypatch):
+def test_searchable_pdf_reports_damaged_sources(tmp_path):
     source = tmp_path / 'encrypted.pdf'
     source.write_bytes(b'%PDF-')
-    class BrokenReader:
-        is_encrypted = True
-        def decrypt(self, password):
-            raise ValueError('bad encryption metadata')
-    monkeypatch.setattr(ex, 'PdfReader', lambda _: BrokenReader())
     with pytest.raises(ex.ExportError, match='encrypted'):
         ex.build_searchable_pdf({'markdown':'text', 'mimeType':'application/pdf'}, source)
-
-
-def test_formula_fallback_skips_unreadable_font(monkeypatch):
-    from PIL import ImageFont
-    original = ImageFont.truetype
-    calls = []
-    # Exercise a broken candidate on every OS, including macOS runners where
-    # none of the Linux/Windows font paths exist. Do not accidentally break
-    # Pillow's bundled fallback as the first truetype call instead.
-    candidate = ex.Path('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf')
-    monkeypatch.setattr(ex.Path, 'exists', lambda path: path == candidate)
-    def broken_first(*args, **kwargs):
-        calls.append(args[0])
-        if len(calls) == 1:
-            raise OSError('font unavailable')
-        return original(*args, **kwargs)
-    monkeypatch.setattr(ImageFont, 'truetype', broken_first)
-    assert ex._render_formula_text_image('x+y').width > 8
-    assert calls[0] == str(candidate)
-    assert len(calls) == 2
 
 
 @pytest.mark.parametrize("blank", ["", " ", r"\;", r"\,", r"\quad"])

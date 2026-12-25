@@ -1,7 +1,6 @@
 name: Hardware Report
 description: 分享某个模型在你的硬件上的成功或失败结果
 title: "[Hardware] "
-labels: ["hardware", "community-report"]
 body:
   - type: input
     id: version

@@ -112,7 +112,7 @@ def test_default_docker_catalog_exposes_six_managed_models(tmp_path):
         check = subprocess.run([sys.executable, "-c", (
             "import server; from fastapi.testclient import TestClient; "
             "assert server.ENGINE_SETTINGS is None; "
-            "models=TestClient(server.app).get('/api/models').json()['data']; "
+            "models=TestClient(server.app, base_url='http://localhost').get('/api/models').json()['data']; "
             f"assert [m['id'] for m in models] == {expected!r}; "
             "assert all(m.get('managed', True) for m in models)"
         )], env=runtime_env, capture_output=True, text=True)

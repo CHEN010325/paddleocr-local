@@ -4,7 +4,8 @@ batch_size: 64
 
 use_queues: True
 
-use_doc_preprocessor: False
+# Requests always say whether they want it, so it costs nothing while it is off.
+use_doc_preprocessor: True
 use_layout_detection: True
 use_layout_deform: False
 # Match PaddleX 3.8's automatic bundle selection for opt-in restructurePages.

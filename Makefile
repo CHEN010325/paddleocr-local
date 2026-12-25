@@ -1,9 +1,10 @@
-.PHONY: help doctor check check-controller-token build deploy up down restart logs test clean mac-one-click mac-setup mac-setup-mlx mac-setup-unlimited-ocr mac-up mac-up-mlx mac-up-unlimited-ocr mac-down mac-test mac-test-mlx mac-test-unlimited-ocr mac-logs
+.PHONY: help doctor check build deploy up down restart logs logs-web logs-api test clean status shell-web shell-api mac-one-click mac-setup mac-setup-mlx mac-setup-unlimited-ocr mac-up mac-up-mlx mac-up-unlimited-ocr mac-down mac-test mac-test-mlx mac-test-unlimited-ocr mac-logs
 
-RUNTIME_ENV ?= tmp/pandocr-runtime.env
-COMPOSE_CORE = docker compose --env-file env.txt --env-file $(RUNTIME_ENV) --profile paddleocr-vl --profile pp-ocrv6
-COMPOSE_ALL = $(COMPOSE_CORE) --profile unlimited-ocr --profile ovisocr2 --profile hpd-parsing --profile navidc-ocr
-CORE_SERVICES = pandocr-controller pandocr-office-converter pandocr-web paddleocr-vlm-server paddleocr-vl-api paddleocr-ocr-api
+# 环境文件：默认沿用当前部署，否则按显卡选择。指定其他文件：make deploy ENV=my.env
+ENV ?=
+# macOS 模型：paddleocr-vl-1.8、pp-ocrv6、unlimited-ocr、ovisocr3、hpd-parsing
+MODEL ?= paddleocr-vl-1.8
+COMPOSE = bash scripts/compose.sh
 
 # 默认目标
 help:
@@ -18,7 +19,7 @@ help:
 	@echo "  make restart    - 重启 NVIDIA Docker 服务"
 	@echo "  make logs       - 查看 NVIDIA Docker 实时日志"
 	@echo "  make test       - 测试 NVIDIA Docker 服务连接"
-	@echo "  make clean      - 清理 Docker 资源"
+	@echo "  make clean      - 删除本项目的容器和本地镜像（保留数据）"
 	@echo "  make mac-one-click - Apple Silicon 一键部署并打开 WebUI"
 	@echo "  make mac-setup  - 安装 Apple Silicon 本地环境"
 	@echo "  make mac-setup-mlx - 安装 Apple Silicon MLX-VLM 提速环境"
@@ -39,73 +40,56 @@ doctor:
 check:
 	bash scripts/check-local.sh
 
-check-controller-token:
-	@bash scripts/prepare-runtime-env.sh env.txt $(RUNTIME_ENV) >/dev/null
-
 # 构建镜像
-build: check-controller-token
-	@echo "🔨 构建 Docker 镜像..."
-	$(COMPOSE_CORE) pull paddleocr-vlm-server paddleocr-vl-api
-	$(COMPOSE_CORE) build paddleocr-ocr-api pandocr-web pandocr-office-converter
+build:
+	bash build.sh $(ENV)
 
 # 部署（构建 + 启动）
 deploy: build up
-	@echo "🎉 部署完成！"
-	@echo "访问地址: http://localhost:8000"
 
 # 启动服务
-up: check-controller-token
-	@echo "▶️  启动服务..."
-	$(COMPOSE_CORE) up -d --no-start --force-recreate $(CORE_SERVICES)
-	$(COMPOSE_CORE) start pandocr-controller pandocr-office-converter pandocr-web
-	@echo "⏳ 等待服务就绪..."
-	@sleep 5
-	@make test
+up:
+	bash deploy.sh $(ENV)
 
 # 停止服务
-down: check-controller-token
-	@echo "🛑 停止服务..."
-	$(COMPOSE_ALL) down
+down:
+	$(COMPOSE) down
 
 # 重启服务
-restart: check-controller-token
-	@echo "🔄 重启服务..."
-	$(COMPOSE_CORE) restart pandocr-web
+restart:
+	$(COMPOSE) restart pandocr-web
 
 # 查看日志
-logs: check-controller-token
-	$(COMPOSE_ALL) logs -f
+logs:
+	$(COMPOSE) logs -f
 
 # 只查看前端日志
-logs-web: check-controller-token
-	$(COMPOSE_CORE) logs -f pandocr-web
+logs-web:
+	$(COMPOSE) logs -f pandocr-web
 
 # 只查看 API 日志
-logs-api: check-controller-token
-	$(COMPOSE_CORE) logs -f paddleocr-vl-api
+logs-api:
+	$(COMPOSE) logs -f paddleocr-vl-api
 
 # 测试连接
 test:
-	@echo "🔍 测试服务连接..."
-	@bash test-connection.sh
+	bash test-connection.sh $(ENV)
 
-# 清理资源
-clean: check-controller-token
-	@echo "🧹 清理所有资源..."
-	$(COMPOSE_ALL) down -v
-	docker system prune -f
+# 只删除本项目的容器、网络和本地构建的镜像，任务数据和模型缓存保留
+clean:
+	$(COMPOSE) down --remove-orphans --rmi local
 
 # 查看服务状态
-status: check-controller-token
-	$(COMPOSE_ALL) ps
+status:
+	$(COMPOSE) ps -a
 
 # 进入前端容器
-shell-web: check-controller-token
-	$(COMPOSE_CORE) exec pandocr-web /bin/bash
+shell-web:
+	$(COMPOSE) exec pandocr-web /bin/bash
 
 # 进入 API 容器
-shell-api: check-controller-token
-	$(COMPOSE_CORE) exec paddleocr-vl-api /bin/bash
+shell-api:
+	$(COMPOSE) exec paddleocr-vl-api /bin/bash
 
 # Apple Silicon 本地部署
 mac-one-click:
@@ -121,25 +105,25 @@ mac-setup-unlimited-ocr:
 	bash scripts/setup-macos-unlimited-ocr.sh
 
 mac-up:
-	PANDOCR_ENABLE_PADDLEOCR_VL=1 PANDOCR_ENABLE_PPOCRV6=0 PANDOCR_ENABLE_UNLIMITED_OCR=0 PANDOCR_ENABLE_OVISOCR2=0 PANDOCR_ACTIVE_MODEL_ON_START=paddleocr-vl-1.8 PANDOCR_MODEL_CATALOG=paddleocr-vl-1.8 bash scripts/start-macos.sh
+	PANDOCR_ACTIVE_MODEL_ON_START=$(MODEL) bash scripts/start-macos.sh
 
 mac-up-mlx:
-	PANDOCR_ENABLE_PADDLEOCR_VL=1 PANDOCR_ENABLE_PPOCRV6=0 PANDOCR_ENABLE_UNLIMITED_OCR=0 PANDOCR_ENABLE_OVISOCR2=0 PANDOCR_ACTIVE_MODEL_ON_START=paddleocr-vl-1.8 PANDOCR_MODEL_CATALOG=paddleocr-vl-1.8 PANDOCR_MACOS_BACKEND=mlx bash scripts/start-macos.sh
+	PANDOCR_ACTIVE_MODEL_ON_START=paddleocr-vl-1.8 PANDOCR_MACOS_BACKEND=mlx bash scripts/start-macos.sh
 
 mac-up-unlimited-ocr:
-	PANDOCR_ENABLE_PADDLEOCR_VL=0 PANDOCR_ENABLE_PPOCRV6=0 PANDOCR_ENABLE_UNLIMITED_OCR=1 PANDOCR_ENABLE_OVISOCR2=0 PANDOCR_ACTIVE_MODEL_ON_START=unlimited-ocr PANDOCR_MODEL_CATALOG=unlimited-ocr PANDOCR_MACOS_BACKEND=mlx bash scripts/start-macos.sh
+	PANDOCR_ACTIVE_MODEL_ON_START=unlimited-ocr bash scripts/start-macos.sh
 
 mac-down:
 	bash scripts/stop-macos.sh
 
 mac-test:
-	PANDOCR_ENABLE_PADDLEOCR_VL=1 PANDOCR_ENABLE_PPOCRV6=0 PANDOCR_ENABLE_UNLIMITED_OCR=0 PANDOCR_ENABLE_OVISOCR2=0 bash scripts/test-macos.sh
+	PANDOCR_ACTIVE_MODEL_ON_START=$(MODEL) bash scripts/test-macos.sh
 
 mac-test-mlx:
-	PANDOCR_ENABLE_PADDLEOCR_VL=1 PANDOCR_ENABLE_PPOCRV6=0 PANDOCR_ENABLE_UNLIMITED_OCR=0 PANDOCR_ENABLE_OVISOCR2=0 PANDOCR_MACOS_BACKEND=mlx bash scripts/test-macos.sh
+	PANDOCR_ACTIVE_MODEL_ON_START=paddleocr-vl-1.8 PANDOCR_MACOS_BACKEND=mlx bash scripts/test-macos.sh
 
 mac-test-unlimited-ocr:
-	PANDOCR_ENABLE_PADDLEOCR_VL=0 PANDOCR_ENABLE_PPOCRV6=0 PANDOCR_ENABLE_UNLIMITED_OCR=1 PANDOCR_ENABLE_OVISOCR2=0 PANDOCR_MACOS_BACKEND=mlx bash scripts/test-macos.sh
+	PANDOCR_ACTIVE_MODEL_ON_START=unlimited-ocr bash scripts/test-macos.sh
 
 mac-logs:
-	tail -f logs/paddlex.log logs/pandocr-web.log logs/mlx-vlm.log logs/unlimited-ocr.log
+	tail -F logs/*.log

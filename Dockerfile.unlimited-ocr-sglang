@@ -43,3 +43,7 @@ RUN python -m venv /opt/venv && \
 WORKDIR /app
 COPY unlimited_ocr_adapter.py /app/unlimited_ocr_adapter.py
 COPY ocr_pages.py /app/ocr_pages.py
+ARG CUDA_BASE_IMAGE
+LABEL io.pandocr.build-args="${CUDA_BASE_IMAGE}|${UNLIMITED_OCR_SGLANG_WHEEL_URL}"
+# The controller compares this copy with the current file to find outdated images.
+COPY Dockerfile.unlimited-ocr-sglang /app/Dockerfile.unlimited-ocr-sglang

@@ -5,12 +5,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 libgli
     && rm -rf /var/lib/apt/lists/*
 COPY requirements-bootstrap.txt ./
 RUN python -m pip install --no-cache-dir --require-hashes -r requirements-bootstrap.txt
-COPY requirements-paddle-serving.txt ./
-RUN python -m pip install --no-cache-dir paddlepaddle==3.3.0 \
-    --index-url https://www.paddlepaddle.org.cn/packages/stable/cpu/ \
-    && python -m pip install --no-cache-dir -r requirements-paddle-serving.txt \
+COPY requirements-cpu.lock ./
+# The package index of Paddle offers old versions of other packages as well.
+RUN python -m pip install --no-cache-dir --no-deps paddlepaddle==3.3.0 \
+      --index-url https://www.paddlepaddle.org.cn/packages/stable/cpu/ \
+    && python -m pip install --no-cache-dir --require-hashes --only-binary :all: -r requirements-cpu.lock \
     && python -m pip check
-COPY pipeline_config_ocr_cpu.yaml /app/pipeline.yaml
+COPY pipeline_config_ocr_cpu.yaml /app/pipeline-medium.yaml
+RUN sed 's/PP-OCRv6_medium_/PP-OCRv6_small_/' /app/pipeline-medium.yaml > /app/pipeline-small.yaml \
+    && test "$(grep -c PP-OCRv6_small_ /app/pipeline-small.yaml)" = 2
 ENV PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True
 EXPOSE 8080
-CMD ["paddlex", "--serve", "--pipeline", "/app/pipeline.yaml", "--device", "cpu", "--host", "0.0.0.0", "--port", "8080"]
+CMD ["paddlex", "--serve", "--pipeline", "/app/pipeline-medium.yaml", "--device", "cpu", "--host", "0.0.0.0", "--port", "8080"]

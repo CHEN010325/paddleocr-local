@@ -82,7 +82,7 @@ Windows GPU 测试使用 TITAN V 12 GB、sm70、驱动 582.78、PyTorch 2.14.0+c
 | 任务中断与旧数据 | [任务事务测试](../tests/test_task_transactions.py)覆盖写入回滚、缺失结果、旧版内嵌数据迁移和预览恢复。并发替换原件时，可搜索 PDF 必须使用与文字相符的原文件。任务锁作用于单个服务进程，多进程共享同一任务目录未验收。 |
 | 批处理和文档合并 | [前端交互测试](../tests/test_frontend_dom.mjs)覆盖 Ovis 切换模型后的断点续跑及无名称任务搜索。[适配测试](../tests/test_paddle_pagination.py)要求普通和流式的最终文本采用相同清理规则，并拒绝缺页结果。 |
 | 表格、图片与文件输出 | [表格测试](../tests/test_table_integrity.py)同时保留合并范围内的空行、去掉范围外的空行。[复杂度测试](../tests/test_text_complexity.py)覆盖未闭合 HTML 表格。[命令行测试](../tests/test_pandocr_cli.py)检查模型默认值、同名文件、图片链接和写入失败后的回滚。 |
-| 启动与依赖 | [macOS 脚本测试](../tests/test_macos_bootstrap.py)模拟重复启动、端口变更和令牌轮换。在隔离副本去掉 npm 版本覆盖后，审计重新报告 glob 和 minimatch 告警。保留的覆盖仅作用于测试工具 test-exclude 8.0.0。 |
+| 启动与依赖 | [macOS 脚本测试](../tests/test_macos_launchers.py)模拟重复启动、端口变更和令牌轮换。在隔离副本去掉 npm 版本覆盖后，审计重新报告 glob 和 minimatch 告警。保留的覆盖仅作用于测试工具 test-exclude 8.0.0。 |
 
 ### PP-OCRv6 校对界面
 

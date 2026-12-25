@@ -1,6 +1,6 @@
-# 60 秒体验指南
+# 第一次使用
 
-这份指南用于第一次了解项目，不要求先下载模型权重。请按所在平台先执行下面对应的诊断或 Dry Run 命令。
+这份指南带你完成部署并解析第一份文档。首次部署需要下载镜像或模型权重，按模型不同约为几 GB 到几十 GB，耗时取决于网络。诊断和 Dry Run 命令不下载任何内容，可以先用它们确认环境。
 
 ## 你会得到什么
 
@@ -22,8 +22,8 @@
 
 ```bash
 make doctor
-./macos-one-click.command --model ovisocr2 --dry-run
-./macos-one-click.command --model ovisocr2
+./macos-one-click.command --model ovisocr3 --dry-run
+./macos-one-click.command --model ovisocr3
 ```
 
 ### Windows + NVIDIA
@@ -37,9 +37,8 @@ make doctor
 
 ```bash
 make doctor
-cp env.docker env.txt
-./build.sh
-./deploy.sh
+bash build.sh
+bash deploy.sh
 ```
 
 服务启动后打开 <http://localhost:8000>，上传一份不含敏感信息的 PDF，先使用默认模型完成一次单页解析。

@@ -73,8 +73,14 @@ def compose(*files, **options):
             ("PANDOCR_", "OVISOCR", "UNLIMITED_OCR", "PADDLE", "HPD_PARSING", "NAVIDC_OCR", "COMPOSE_")
         )
     }
-    env.update(PANDOCR_MODEL_CONTROLLER_TOKEN="test-token", **options)
-    args = [docker, "compose", "--profile", "*", "--env-file", "env.docker"]
+    args = [docker, "compose", "--profile", "*"]
+    if "docker-compose.yml" in files:
+        # The CPU deployment has neither. It must start without them.
+        env.update(PANDOCR_MODEL_CONTROLLER_TOKEN="test-token", PANDOCR_IMAGE_TAG="v0.0.0")
+        args += ["--env-file", "env.docker"]
+    else:
+        args += ["--env-file", os.devnull]
+    env.update(options)
     for name in files:
         args += ["-f", name]
     run = subprocess.run(
@@ -86,7 +92,7 @@ def compose(*files, **options):
         check=True,
         timeout=40,
     )
-    return json.loads(run.stdout)["services"]
+    return json.loads(run.stdout.replace("$$", "$"))["services"]  # Compose escapes it in what it prints.
 
 
 def test_vl18_defaults_do_not_depend_on_env_file():
@@ -103,62 +109,101 @@ def test_vl18_defaults_do_not_depend_on_env_file():
         assert options["PANDOCR_VLLM_PREFERRED_MIB"] == "8704"
 
 
-def test_controller_and_compose_share_selectors_render_limits_and_gpu(tmp_path):
-    services = compose("docker-compose.yml", **OPTIONS)
+MODEL_SERVICES = [
+    "paddleocr-vlm-server", "paddleocr-vl-api", "paddleocr-ocr-api", "hpd-parsing-server", "hpd-parsing-api",
+    "ovisocr2-api", "unlimited-ocr-api", "unlimited-ocr-sglang", "navidc-ocr-api",
+]
+
+
+def seconds(duration):
+    units = {"h": 3600, "m": 60, "s": 1}
+    return sum(int(number) * units[unit] for number, unit in re.findall(r"(\d+)([hms])", duration))
+
+
+def described_by_compose(service):
+    """The settings of a Compose service, in the words of the Docker API."""
+    devices = (service.get("deploy") or {}).get("resources", {}).get("reservations", {}).get("devices") or [{}]
+    health = service["healthcheck"]
+    return {
+        "image": service["image"],
+        "environment": service["environment"],
+        "command": service.get("command"),
+        "user": service.get("user"),
+        "mounts": {
+            (Path(volume["source"]).as_posix(), volume["target"], volume.get("read_only", False))
+            for volume in service["volumes"]
+        } if service.get("volumes") else set(),
+        "ports": {(port["host_ip"], port["published"], port["target"]) for port in service.get("ports", [])},
+        "gpu": devices[0].get("device_ids"),
+        "capabilities": (service.get("cap_drop"), sorted(service.get("cap_add") or [])),
+        "security": service.get("security_opt"),
+        "restart": service["restart"],
+        "logging": (service["logging"]["driver"], service["logging"]["options"]),
+        "shared memory": int(service.get("shm_size") or 0),
+        "health": (health["test"], seconds(health["interval"]), seconds(health["timeout"]), health["retries"], seconds(health["start_period"])),
+    }
+
+
+def described_by_controller(payload):
+    host, health = payload["HostConfig"], payload["Healthcheck"]
+    mounts = set()
+    for bind in host["Binds"]:
+        source, target, mode = re.fullmatch(r"(.+?):(/[^:]*)(:ro)?", bind).groups()
+        mounts.add((source, target, bool(mode)))
+    return {
+        "image": payload["Image"],
+        "environment": dict(item.split("=", 1) for item in payload["Env"]),
+        "command": payload.get("Cmd"),
+        "user": payload.get("User"),
+        "mounts": mounts,
+        "ports": {
+            (binding["HostIp"], binding["HostPort"], int(port.partition("/")[0]))
+            for port, bindings in (host.get("PortBindings") or {}).items() for binding in bindings
+        },
+        "gpu": (host.get("DeviceRequests") or [{}])[0].get("DeviceIDs"),
+        "capabilities": (host["CapDrop"], sorted(host.get("CapAdd") or [])),
+        "security": host["SecurityOpt"],
+        "restart": host["RestartPolicy"]["Name"],
+        "logging": (host["LogConfig"]["Type"], host["LogConfig"]["Config"]),
+        "shared memory": host.get("ShmSize", 0),
+        "health": (health["Test"], *(health[key] // 10**9 for key in ("Interval", "Timeout")), health["Retries"], health["StartPeriod"] // 10**9),
+    }
+
+
+@pytest.mark.parametrize("options", [{}, OPTIONS], ids=["defaults", "custom"])
+@pytest.mark.parametrize("files", [["docker-compose.yml"], ["docker-compose.yml", "docker-compose.release.yml"]], ids=["checkout", "release"])
+def test_controller_creates_the_containers_that_compose_describes(tmp_path, options, files):
+    services = compose(*files, **options)
     controller = services["pandocr-controller"]["environment"]
+    importlib.import_module("server")  # Its compiled dependencies can only be loaded once.
     with (
         patch.dict(os.environ, {**controller, "PANDOCR_TASK_DATA_DIR": str(tmp_path)}, clear=True),
         patch.dict(sys.modules),
     ):
         sys.modules.pop("server", None)
         server = importlib.import_module("server")
-        assert server.MAX_CONCURRENT_OCR == 3
-        for name in [
-            "paddleocr-vlm-server",
-            "paddleocr-vl-api",
-            "paddleocr-ocr-api",
-            "hpd-parsing-server",
-            "hpd-parsing-api",
-            "ovisocr2-api",
-            "unlimited-ocr-api",
-            "unlimited-ocr-sglang",
-            "navidc-ocr-api",
-        ]:
-            service = services[name]
-            expected = service["environment"]
-            actual = server.container_payload_for(name, host_root="/host", network_name="test")
-            assert actual["Image"] == service["image"]
-            values = dict(item.split("=", 1) for item in actual["Env"])
-            if name == "paddleocr-vlm-server":
-                assert values.get("PANDOCR_VLLM_PREFERRED_MIB") == OPTIONS["PANDOCR_VLLM_PREFERRED_MIB"]
-            for key, value in expected.items():
-                if key in {
-                    "OVISOCR3_DOCKERFILE",
-                    "OVISOCR3_IMAGE",
-                    "OVISOCR3_MODEL_NAME",
-                    "OVISOCR3_MODEL_REVISION",
-                }:
-                    continue  # image metadata and legacy model variables already resolved
-                if key == "UNLIMITED_OCR_SUPPORTED_BACKENDS":
-                    assert set(values[key].split(",")) == set(value.split(","))
-                else:
-                    assert values.get(key) == value, (name, key)
-            if "CUDA_VISIBLE_DEVICES" in values:
-                assert values["CUDA_VISIBLE_DEVICES"] == "0"
-                assert actual["HostConfig"]["DeviceRequests"][0]["DeviceIDs"] == ["3"]
-                devices = service["deploy"]["resources"]["reservations"]["devices"]
-                assert devices[0]["device_ids"] == ["3"]
+        for name in MODEL_SERVICES:
+            expected = described_by_compose(services[name])
+            actual = described_by_controller(server.container_payload_for(name, host_root=ROOT.as_posix(), network_name="test"))
+            if expected["command"] is None:  # Compose uses the command of the image.
+                recipe = server.dockerfile_path_for(name).read_text(encoding="utf-8")
+                expected["command"] = json.loads(re.search(r"^CMD (.+)$", recipe, re.M)[1])
+            for backends in (expected["environment"], actual["environment"]):
+                if "UNLIMITED_OCR_SUPPORTED_BACKENDS" in backends:
+                    backends["UNLIMITED_OCR_SUPPORTED_BACKENDS"] = " ".join(sorted(backends["UNLIMITED_OCR_SUPPORTED_BACKENDS"].split(",")))
+            environment, created = expected.pop("environment"), actual.pop("environment")
+            differences = {key: (value, actual[key]) for key, value in expected.items() if value != actual[key]}
+            differences |= {
+                key: (environment.get(key), created.get(key))
+                for key in environment.keys() | created.keys() if environment.get(key) != created.get(key)
+            }
+            assert not differences, name
 
-        for key, value in OPTIONS.items():
-            if key.startswith(("PANDOCR_", "HF_")):
-                continue
-            prefix = key.replace("OVISOCR3_", "OVISOCR2_")
-            assert any(
-                service.get("environment", {}).get(key) == value
-                or service.get("environment", {}).get(prefix) == value
-                for name, service in services.items()
-                if name.endswith(("-api", "-server"))
-            ), key
+    used = {value for name in MODEL_SERVICES for value in services[name]["environment"].values()}
+    for key, value in options.items():
+        # The rest configures the controller, or names an image.
+        if not key.startswith(("PANDOCR_", "OVISOCR3_IMAGE", "OVISOCR3_DOCKERFILE")):
+            assert value in used, key
 
 
 def test_docker_build_context_includes_all_copied_sources():
@@ -183,6 +228,8 @@ def test_docker_build_context_includes_all_copied_sources():
 
 def test_compose_development_mounts_and_release_layout():
     services = compose("docker-compose.yml")
+    # The adapter needs no access to documents and tasks.
+    assert "/app/data" not in {volume["target"] for volume in services["unlimited-ocr-api"]["volumes"]}
     for name in ["pandocr-controller", "pandocr-web", "unlimited-ocr-api"]:
         targets = {volume["target"] for volume in services[name]["volumes"]}
         assert "/app/ocr_pages.py" in targets
@@ -198,7 +245,7 @@ def test_compose_development_mounts_and_release_layout():
             assert "/app/Dockerfile.ovisocr3-transformers" in targets
     assert services["hpd-parsing-server"]["environment"]["HPD_PARSING_MODEL_REVISION"] == REVISION
     release = compose("docker-compose.yml", "docker-compose.release.yml")
-    for name in ["pandocr-controller", "pandocr-web", "hpd-parsing-api", "navidc-ocr-api"]:
+    for name in ["pandocr-controller", "pandocr-web", "pandocr-office-converter", "hpd-parsing-api"]:
         assert "build" not in release[name]
         assert release[name]["image"].startswith("ghcr.io/")
     assert set(compose("docker-compose.cpu.yml")) == {"ocr", "web"}
@@ -211,6 +258,9 @@ def test_cpu_office_is_optional_and_has_only_the_private_document_network():
     services = compose("docker-compose.cpu.yml", "docker-compose.cpu-office.yml")
     assert set(services) == {"ocr", "web", "office"}
     converter = services["office"]
+    shared = compose("docker-compose.yml")["pandocr-office-converter"]
+    names = {"image", "container_name", "pull_policy"}
+    assert {key: value for key, value in shared.items() if key not in names} == converter
     assert not converter.get("ports") and not converter.get("container_name")
     # Never overwrite an unrelated GPU installation's Office image when
     # building a CPU-only project under a different Compose project name.
@@ -245,7 +295,8 @@ def test_cpu_macos_and_gpu_refer_to_the_same_paddle_release():
     assert "paddleocr[doc-parser]==3.8.0" in mac
     assert "paddlex==3.8.0" in gpu
     assert "-r requirements-paddle-serving.txt" in mac
-    assert "-r requirements-paddle-serving.txt" in cpu
+    assert "-r requirements-cpu.lock" in cpu
+    assert "\npaddlex==3.8.0 " in (ROOT / "requirements-cpu.lock").read_text()
     assert "pip check" in cpu
     for filename in ("pipeline_config_ocr_v6.yaml", "pipeline_config_ocr_cpu.yaml"):
         # A direct PaddleX client should not silently lose the last pages either.
@@ -261,7 +312,8 @@ def test_windows_later_ovis_switch_uses_selected_gpu_and_utf8(tmp_path, shell, c
     source = ROOT / "scripts"
     scripts = tmp_path / "scripts"
     scripts.mkdir()
-    shutil.copyfile(source / "prepare-runtime-env.ps1", scripts / "prepare-runtime-env.ps1")
+    for name in ("prepare-runtime-env.ps1", "deployment-common.ps1"):
+        shutil.copyfile(source / name, scripts / name)
     base = tmp_path / "settings.env"
     extra = "PANDOCR_WORKDIR=E:/文档/청구서"
     base.write_text((ROOT / "env.docker").read_text(encoding="utf-8") + "\n" + extra + "\n", encoding="utf-8")
@@ -329,3 +381,22 @@ def test_ocr2_uses_the_verified_transformers_stack_across_native_and_cuda():
     for package in ("transformers==5.27.1", "huggingface-hub==2.8.0", "tokenizers==0.23.3", "requests==2.34.2"):
         assert package in dockerfile and package in native, package
     assert "python -m pip check" in dockerfile
+
+
+def test_ocr2_can_compile_its_attention():
+    """Triton calls gcc with the Python headers when the first page is read."""
+    packages = (ROOT / "Dockerfile.unlimited-ocr").read_text().split()
+    for package in ("gcc", "libc6-dev", "python3-dev"):
+        assert package in packages, package
+
+
+def test_the_controller_has_every_file_of_the_images_it_builds():
+    import server
+
+    recipe = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    copied = {name.removeprefix("./").rstrip("/") for line in re.findall(r"^COPY (?!--)(.+) \S+$", recipe, re.M) for name in line.split()}
+    mounted = {volume["target"] for volume in compose("docker-compose.yml")["pandocr-controller"]["volumes"]}
+    for service, files in server.IMAGE_SOURCES.items():
+        for name in [*files, server.dockerfile_path_for(service).name]:
+            assert name in copied, name
+            assert f"/app/{name}" in mounted, name

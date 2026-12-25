@@ -2,13 +2,14 @@
 
 import base64
 import io
+import time
 
 import fitz
 import pytest
 from PIL import Image
 from pypdf import PdfReader
 
-from exporters import build_searchable_pdf, ExportError, _task_page_text
+from exporters import build_searchable_pdf, ExportError, _task_lines
 
 
 def source_pdf(tmp_path, rotation=0, pages=1):
@@ -36,10 +37,37 @@ def boxes(page, text):
     return [rect * page.rotation_matrix for rect in page.search_for(text)]
 
 
+def page_text(task, page_count):
+    return [[line.text for line in page] for page in _task_lines(task, page_count)]
+
+
 def assert_at(page, text, expected):
     (found,) = boxes(page, text)
     w, h = page.rect.width, page.rect.height
     assert [found.x0 / w, found.y0 / h, found.x1 / w, found.y1 / h] == pytest.approx(expected, abs=0.012)
+
+
+@pytest.mark.parametrize("known_size", [True, False])
+@pytest.mark.parametrize("angle", [0, 90, 180, 270])
+def test_pp_lines_of_a_turned_page_are_found_where_they_are_printed(angle, known_size):
+    from exporters import _result_lines
+    from ocr_text_layer import unrotated_box
+
+    # The model read a page of 400 x 600 after turning it.
+    width, height = (600, 400) if angle in (90, 270) else (400, 600)
+    buffer = io.BytesIO()
+    Image.new("RGB", (400, 600), "white").save(buffer, "PNG")
+    printed = (0.1, 0.1, 0.6, 0.15)
+    x0, y0, x1, y1 = unrotated_box(printed, (360 - angle) % 360)
+    result = {
+        "parser": "pp-ocrv6",
+        "ocrLines": [{"text": "一行", "box": [x0 * width, y0 * height, x1 * width, y1 * height]}],
+        "prunedResult": {"doc_preprocessor_res": {"model_settings": {}, "angle": angle}},
+        **({"width": width, "height": height} if known_size
+           else {"pageImage": base64.b64encode(buffer.getvalue()).decode()}),
+    }
+    [line] = _result_lines(result)
+    assert line.box == pytest.approx(printed)
 
 
 @pytest.mark.parametrize("rotation", [0, 90, 180, 270])
@@ -119,7 +147,7 @@ def test_manually_deleted_text_never_reappears_and_extra_separators_do_not_trunc
         "markdown": "Corrected\n\n---\n\nAfter thematic break",
         "ocrResults": [{"text": "stale"}],
     }
-    assert _task_page_text(task, 1) == [["Corrected", "After thematic break"]]
+    assert page_text(task, 1) == [["Corrected", "After thematic break"]]
     task["markdown"] = ""
     with pytest.raises(ExportError, match="no OCR text"):
         build_searchable_pdf(task, source_pdf(tmp_path))
@@ -146,7 +174,7 @@ def test_duplicate_representation_is_skipped_but_duplicate_real_rows_survive():
     lines = [{"text": "Total"}, {"text": "Total"}]
     layout = [{"block_content": "Total\nTotal\nContinuation"}]
     task = {"ocrResults": [{"ocrLines": lines, "parsing_res_list": layout}]}
-    assert _task_page_text(task, 1) == [["Total", "Total", "Continuation"]]
+    assert page_text(task, 1) == [["Total", "Total", "Continuation"]]
 
 
 def test_out_of_range_page_does_not_get_silently_mapped_to_the_last_page(tmp_path):
@@ -226,7 +254,7 @@ def test_vl18_titles_and_html_rows_are_searchable_without_markup(tmp_path):
         ]
     }
     expected = ["INVOICE", "Item Qty Amount", "Note&book 2 20.00", "Pen 3 15.00"]
-    assert _task_page_text(task, 1) == [expected]
+    assert page_text(task, 1) == [expected]
     with fitz.open(stream=build_searchable_pdf(task, source_pdf(tmp_path)), filetype="pdf") as doc:
         text = doc[0].get_text()
         for line in expected:
@@ -237,7 +265,7 @@ def test_vl18_titles_and_html_rows_are_searchable_without_markup(tmp_path):
 
 def test_raw_ocr_and_source_code_are_not_markdown_but_user_tables_are():
     literal = "## C# **literal** <b>test</b>"
-    assert _task_page_text({"ocrResults": [{"ocrLines": [{"text": literal}]}]}, 1) == [[literal]]
+    assert page_text({"ocrResults": [{"ocrLines": [{"text": literal}]}]}, 1) == [[literal]]
     task = {
         "manualEditedAt": 1,
         "markdown": (
@@ -246,6 +274,71 @@ def test_raw_ocr_and_source_code_are_not_markdown_but_user_tables_are():
             "![decoration](images/x.png)\n[Spec](https://example.invalid/spec)"
         ),
     }
-    assert _task_page_text(task, 1) == [
+    assert page_text(task, 1) == [
         ["Summary", "Name Price", "A|B $12", "# keep <b>code</b>", "##no-heading", "Spec"]
     ]
+
+
+def edited_task(markdown, *pages):
+    """A task whose pages hold one block per line, stacked from top to bottom."""
+    return {
+        "manualEditedAt": 1,
+        "markdown": markdown,
+        "ocrResults": [{
+            "sourcePage": number, "width": 100, "height": 100, "markdown": {"text": "\n\n".join(lines)},
+            "parsing_res_list": [
+                {"block_content": line, "block_bbox": [10, 10 * index, 90, 10 * index + 8]}
+                for index, line in enumerate(lines)
+            ],
+        } for number, lines in enumerate(pages, start=1)],
+    }
+
+
+def test_edited_multipage_text_stays_on_its_page_and_position(tmp_path):
+    task = edited_task("Alpha\n\nBravo fixed\n\nCharlie\n\nAdded\n\nDelta\n\nFoxtrot",
+                       ["Alpha", "Brovo"], ["Charlie", "Delta"], ["Echo", "Foxtrot"])
+    pages = _task_lines(task, 3)
+    assert [[line.text for line in page] for page in pages] == [
+        ["Alpha", "Bravo fixed"], ["Charlie", "Added", "Delta"], ["Foxtrot"]
+    ]
+    assert pages[0][1].box == (0.1, 0.1, 0.9, 0.18)
+    assert pages[1][1].box is None
+    assert pages[2][0].box == (0.1, 0.1, 0.9, 0.18)
+    with fitz.open(stream=build_searchable_pdf(task, source_pdf(tmp_path, pages=3)), filetype="pdf") as doc:
+        assert [bool(page.search_for("Foxtrot")) for page in doc] == [False, False, True]
+        assert not any(page.search_for("Echo") for page in doc)
+
+
+def test_edited_paragraph_covers_the_ocr_lines_it_joins():
+    task = edited_task("First half second half\n\nTail", ["unused"], ["Tail"])
+    page = task["ocrResults"][0]
+    page["markdown"]["text"] = "First half second half"
+    page["parsing_res_list"] = []
+    page["ocrLines"] = [{"text": "First half", "box": [10, 10, 90, 20]}, {"text": "second half", "box": [10, 30, 60, 40]}]
+    first, second = _task_lines(task, 2)
+    assert [(line.text, line.box) for line in first] == [
+        ("First half", (0.1, 0.1, 0.9, 0.2)), ("second half", (0.1, 0.3, 0.6, 0.4))
+    ]
+    assert [line.text for line in second] == ["Tail"]
+    task["markdown"] = "First half, second part\n\nTail"
+    first, second = _task_lines(task, 2)
+    assert [(line.text, line.box) for line in first] == [("First half, second part", (0.1, 0.1, 0.9, 0.4))]
+
+
+def test_edited_text_survives_reordering_repeats_and_unusable_pages():
+    task = edited_task("Repeat\n\nRepeat\n\nUnlisted\n\nTop", ["Top", "Repeat"], ["Repeat"])
+    task["ocrResults"][0]["markdown"]["text"] = "Repeat\n\nTop"
+    task["ocrResults"].append("damaged")
+    lines = [line for page in _task_lines(task, 2) for line in page]
+    assert sorted(line.text for line in lines) == ["Repeat", "Repeat", "Top", "Unlisted"]
+    with pytest.raises(ExportError, match="outside the 1-page"):
+        _task_lines(task, 1)
+
+
+def test_editing_a_long_document_is_fast():
+    pages = [[f"Page {page} line {line}" if line % 5 else "Common row" for line in range(60)] for page in range(200)]
+    edited = [line + ("!" if index % 3 == 0 else "") for index, line in enumerate(line for page in pages for line in page)]
+    started = time.perf_counter()
+    result = _task_lines(edited_task("\n\n".join(edited), *pages), 200)
+    assert time.perf_counter() - started < 20
+    assert [len(page) for page in result] == [60] * 200

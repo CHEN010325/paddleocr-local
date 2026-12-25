@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import time
 
 import httpx
@@ -65,6 +66,20 @@ def cases(f):
     ]
 
 
+def is_expected_formula(text):
+    """E = mc^2 in any of its usual spellings, and with the exponent."""
+    compact=re.sub(r'\\+(?:mathrm|text|displaystyle|left|right|[,;! ])|[\s{}$]','',text).replace('²','^2')
+    return 'E=mc^2' in compact
+
+
+def has_expected_bars(text):
+    """Each value belongs to its own label, in rows as well as in columns."""
+    places=[re.search(rf'(?<![A-Za-z0-9]){value}(?![A-Za-z0-9])',text) for value in ('A','B','10','20')]
+    if not all(places): return False
+    a,b,ten,twenty=(place.start() for place in places)
+    return (a<b)==(ten<twenty)
+
+
 def run(args):
     output=Path(args.output);output.mkdir(parents=True,exist_ok=True)
     data=fixtures(output/'fixtures')
@@ -90,7 +105,8 @@ def run(args):
                 missing=[value for value in expected if value.lower() not in text.lower()]
                 checks={'http200':response.status_code==200,'expectedMarkers':not missing}
                 if task=='document_layout': checks['layoutBoxes']=bool(payload.get('taskResults',[[]])[0])
-                if task=='formula_recognition':checks['latexDelimiters']='$$' in text
+                if task=='formula_recognition':checks.update(latexDelimiters='$$' in text,formula=is_expected_formula(text))
+                if task=='chart_parsing':checks['valuesOfBars']=has_expected_bars(text)
                 if task=='crosspage_table':
                     enhanced=payload.get('enhancement',{})
                     checks.update(enhancementComplete=enhanced.get('status')=='complete',positiveMerge=bool(enhanced.get('crossPageTables')))

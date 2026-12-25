@@ -1,4 +1,6 @@
-ARG CUDA_BASE_IMAGE=nvidia/cuda:13.0.2-cudnn-devel-ubuntu24.04@sha256:e071e85c52ad91fc9ea24158ff5330876b2d1a5c4ac83ccc6066976835873c01
+# The wheels need no CUDA toolkit. The attention of the model needs a C compiler
+# and the Python headers: Triton builds it for the graphics card on the first page.
+ARG CUDA_BASE_IMAGE=nvidia/cuda:13.0.2-cudnn-runtime-ubuntu24.04@sha256:14d94b039cb94bbd5da559f303b46bc4b0d5d6c24ab1a9d7b186e566ed3400dc
 FROM ${CUDA_BASE_IMAGE}
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -8,13 +10,12 @@ ENV DEBIAN_FRONTEND=noninteractive \
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
       ca-certificates \
-      build-essential \
       curl \
-      git \
+      gcc \
+      libc6-dev \
       libglib2.0-0 \
       libgl1 \
       libnuma1 \
-      pkg-config \
       python-is-python3 \
       python3 \
       python3-dev \
@@ -50,3 +51,5 @@ RUN python -m venv /opt/venv && \
 WORKDIR /app
 COPY unlimited_ocr_adapter.py /app/unlimited_ocr_adapter.py
 COPY ocr_pages.py /app/ocr_pages.py
+# The controller compares this copy with the current file to find outdated images.
+COPY Dockerfile.unlimited-ocr /app/Dockerfile.unlimited-ocr

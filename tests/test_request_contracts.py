@@ -156,14 +156,12 @@ def test_missing_or_invalid_pages_are_upstream_errors_not_successful_blank_docum
         assert exc.value.status_code == 502
 
 
-@pytest.mark.parametrize("endpoint", ["web", "office"])
-def test_cancelled_upload_cleans_partial_file_and_keeps_existing_target(endpoint, tmp_path):
-    import office_converter
+def test_cancelled_upload_cleans_partial_file_and_keeps_existing_target(tmp_path):
     import server
 
     destination = tmp_path / "new" / "upload.docx"
     destination.parent.mkdir()
-    write = server.write_upload_to_path if endpoint == "web" else office_converter.write_upload
+    write = server.write_upload_to_path
 
     async def run():
         stream = AsyncMock()
@@ -180,18 +178,16 @@ def test_cancelled_upload_cleans_partial_file_and_keeps_existing_target(endpoint
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("endpoint", ["web", "office"])
-def test_upload_destination_does_not_write_on_the_request_loop(endpoint, tmp_path, monkeypatch):
+def test_upload_destination_does_not_write_on_the_request_loop(tmp_path, monkeypatch):
     import io
     import threading
     from pathlib import Path
 
-    import office_converter
     import server
     from fastapi import UploadFile
 
     destination = tmp_path / "file.docx"
-    write = server.write_upload_to_path if endpoint == "web" else office_converter.write_upload
+    write = server.write_upload_to_path
     main_thread = threading.get_ident()
     opens = []
     original = Path.open

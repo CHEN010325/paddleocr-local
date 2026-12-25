@@ -39,14 +39,16 @@ def runtime(monkeypatch):
         aio_two_step_extract=AsyncMock(return_value=single),
         batch_two_step_extract=Mock(return_value=batch),
         aio_batch_two_step_extract=AsyncMock(return_value=batch),
+        # The published client starts with True and only prints a warning.
+        client=NS(allow_truncated_content=True),
     )
     config = NS()
     engine = Mock()
     vllm = NS(from_engine_args=Mock(return_value=engine))
     torch = NS(cuda=NS(is_available=lambda: True), float16="half", float32="single", bfloat16="bf")
     api = NS(
-        DEFAULT_PROMPTS={"text": "OCR"},
-        DEFAULT_SAMPLING_PARAMS={"text": NS(max_new_tokens=256)},
+        DEFAULT_PROMPTS={"text": "OCR", "formula": "LaTeX"},
+        DEFAULT_SAMPLING_PARAMS={"text": NS(max_new_tokens=256), "formula": NS(max_new_tokens=128)},
         NaviOCRClient=Mock(return_value=client),
     )
     hf = NS(AutoModelForImageTextToText=Mock(), AutoProcessor=Mock())
@@ -61,6 +63,8 @@ def runtime(monkeypatch):
         "vllm.v1.engine.async_llm": NS(AsyncLLM=vllm),
     }.items():
         monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(adapter, "gpu_limits", lambda: {"gpu_memory_utilization": 0.5, "max_model_len": 32768})
+    monkeypatch.setattr(adapter, "pinned_model", lambda name, revision: f"/models/{name}@{revision}")
     monkeypatch.setattr(adapter, "PARSER", None)
     monkeypatch.setattr(adapter, "PARSER_ERROR", None)
     monkeypatch.setattr(adapter, "PARSER_LOCK", asyncio.Lock())
@@ -77,10 +81,15 @@ def test_startup_single_and_batch_dispatch_and_shutdown(runtime, monkeypatch, ba
     monkeypatch.setenv("NAVIDC_OCR_LAYOUT_MODE", "Detection")
     with TestClient(adapter.app) as client:
         assert client.get("/health").json()["backend"] == backend
+        assert runtime.client.client.allow_truncated_content is False
         kwargs = runtime.api.NaviOCRClient.call_args.kwargs
         assert kwargs["sampling_params"]["text"].max_new_tokens == 2048
         assert runtime.api.DEFAULT_SAMPLING_PARAMS["text"].max_new_tokens == 256
         assert runtime.config.LAYOUT_MODE == "Detection"
+        # The regions of the layout step are named "equation".
+        assert kwargs["prompts"] == {"text": "OCR", "formula": "LaTeX", "equation": "LaTeX"}
+        assert kwargs["sampling_params"]["equation"].max_new_tokens == 2048
+        assert "equation" not in runtime.api.DEFAULT_PROMPTS
         result = client.post(
             "/ocr",
             files={"file": ("x.png", png())},
@@ -94,6 +103,10 @@ def test_startup_single_and_batch_dispatch_and_shutdown(runtime, monkeypatch, ba
         pdf = client.post("/ocr", json={"file": base64.b64encode(document()).decode()})
         assert pdf.json()["markdown"] == "# Heading\n\n---\n\n$a$"
         assert [page["pageIndex"] for page in pdf.json()["layoutParsingResults"]] == [0, 1]
+        if backend == "vllm-async-engine":
+            engine = runtime.vllm.from_engine_args.call_args.args[0]
+            assert engine.max_num_seqs == kwargs["max_concurrency"] == 8
+            assert engine.max_model_len == 32768
         if backend == "transformers":
             model = runtime.hf.AutoModelForImageTextToText.from_pretrained
             assert model.call_args.kwargs["torch_dtype"] == "half"
@@ -103,7 +116,8 @@ def test_startup_single_and_batch_dispatch_and_shutdown(runtime, monkeypatch, ba
             runtime.client.batch_two_step_extract.assert_called_once()
         else:
             args = runtime.vllm.from_engine_args.call_args.args[0]
-            assert args.revision == adapter.MODEL_REVISION and args.dtype == "float16"
+            assert args.model == f"/models/{adapter.MODEL_NAME}@{adapter.MODEL_REVISION}" and args.dtype == "float16"
+            assert args.limit_mm_per_prompt == {"image": 1, "video": 0}
             assert kwargs["vllm_async_llm"] is runtime.engine
             runtime.client.aio_two_step_extract.assert_awaited_once()
             runtime.client.aio_batch_two_step_extract.assert_awaited_once()

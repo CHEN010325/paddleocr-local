@@ -15,9 +15,12 @@ def test_volta_auto_dtype_uses_fp16_instead_of_unsupported_bf16():
 
 def test_controller_rebuilds_selected_compatible_dockerfile_and_passes_dtype():
     import server
-    with patch.dict('os.environ',{'OVISOCR3_DOCKERFILE':'Dockerfile.ovisocr3-transformers','OVISOCR3_TRANSFORMERS_DTYPE':'float16','OVISOCR3_DOCUMENT_TOOL_MAX_TOKENS':'1024'}):
+    image = 'pandocr-ovisocr3-transformers-cu126:latest'
+    with patch.object(server, 'OVISOCR3_DOCKERFILE', 'Dockerfile.ovisocr3-transformers'), patch.dict('os.environ', {
+        'OVISOCR3_IMAGE': image, 'OVISOCR3_TRANSFORMERS_DTYPE': 'float16', 'OVISOCR3_DOCUMENT_TOOL_MAX_TOKENS': '1024',
+    }):
         assert server.dockerfile_path_for('ovisocr2-api').name=='Dockerfile.ovisocr3-transformers'
-        assert server.docker_image_name_for('ovisocr2-api')=='pandocr-ovisocr3-transformers-cu126:latest'
+        assert server.docker_image_name_for('ovisocr2-api') == image
         payload=server.container_payload_for('ovisocr2-api',host_root=str(server.PROJECT_ROOT),network_name='test')
         assert 'OVISOCR3_TRANSFORMERS_DTYPE=float16' in payload['Env']
         assert 'OVISOCR3_DOCUMENT_TOOL_MAX_TOKENS=1024' in payload['Env']

@@ -52,7 +52,7 @@ def test_cached_enhancement_preserves_latex_delimiters_when_projecting_native_or
         pdf=doc.tobytes()
     raw=json.dumps([{'category':'display_formula','bbox':[100,130,500,170],'content':r'x=\frac{a}{b}'}])
     cached=[{'pageIndex':0,'task':'figure_captioning','sourceHash':'h','rawOutput':raw}]
-    with patch.object(adapter,'get_parser',AsyncMock(return_value=object())),patch('ovisocr3_crosspage.PDFPages',return_value=[]),patch('ovisocr3_crosspage.enhance_document',return_value={'markdown':'Original model body','images':{},'status':'complete','crossPageTables':[]}):
+    with patch.object(adapter,'get_parser',AsyncMock(return_value=object())),patch('ovisocr3_crosspage.PDFPages',return_value=[]),patch('ovisocr3_crosspage.enhance_document',return_value={'pages':['Original model body'],'images':{},'status':'complete','crossPageTables':[],'warnings':[]}):
         r=TestClient(adapter.app).post('/ocr',json={'file':base64.b64encode(pdf).decode(),'task':'document_auto','enhanceOnly':True,'pageResults':cached})
     assert r.status_code==200,r.text
     md=r.json()['markdown'];assert '$$' in md

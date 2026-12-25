@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import subprocess
 import sys
@@ -121,3 +122,20 @@ def test_fixture_uses_available_system_font(monkeypatch, tmp_path):
     monkeypatch.setattr(ocr_smoke, "CJK_FONTS", (str(font_file),))
     monkeypatch.setattr(ocr_smoke.ImageFont, "truetype", lambda path, size: (path, size))
     assert ocr_smoke.font(36, chinese=True) == (str(font_file), 36)
+
+
+def test_the_formula_and_chart_checks_notice_small_mistakes(monkeypatch):
+    # The script is started from its own folder.
+    monkeypatch.setitem(sys.modules, "ocr_smoke", ocr_smoke)
+    path = Path(__file__).resolve().parents[1] / "scripts/smoke-ovisocr3.py"
+    spec = importlib.util.spec_from_file_location("smoke_ovisocr3", path)
+    checks = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(checks)
+    for right in (r"$$E = mc^2$$", r"$$ E=m c^{2} $$", r"$$\\mathrm{E} = mc^{2}$$", "E = mc²"):
+        assert checks.is_expected_formula(right), right
+    for wrong in (r"$$E = mc$$", r"$$E = mc^3$$", r"$$F = mc^2$$"):
+        assert not checks.is_expected_formula(wrong), wrong
+    for right in ("| A | 10 | | B | 20 |", "| A | B | | 10 | 20 |"):
+        assert checks.has_expected_bars(right), right
+    for wrong in ("| A | 20 | | B | 10 |", "| A | B | | 20 | 10 |", "| A | 10 |", "| A | 100 | | B | 20 |"):
+        assert not checks.has_expected_bars(wrong), wrong

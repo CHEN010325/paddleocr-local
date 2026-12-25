@@ -3,7 +3,13 @@
 
 pytest==9.0.3
 pytest-cov==7.1.0
+pytest-timeout==2.4.0
+pytest-xdist==3.9.0
+# Make and read the PDF files of the tests.
+pypdf==7.4.2
+reportlab==4.4.9
 # Used by Starlette's TestClient. Production adapters still use httpx.
 httpx2==2.18.1
+PyYAML==6.0.3
 ruff==0.17.8
 pip-audit==2.10.1

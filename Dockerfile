@@ -11,8 +11,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY requirements-bootstrap.txt ./
 RUN python -m pip install --no-cache-dir --require-hashes -r requirements-bootstrap.txt
-COPY requirements.txt .
-RUN python -m pip install --no-cache-dir -r requirements.txt && python -m pip check
+COPY requirements-web.lock ./
+RUN python -m pip install --no-cache-dir --require-hashes --only-binary :all: -r requirements-web.lock \
+    && python -m pip check
 
 COPY server.py .
 COPY ocr_engines.py .
@@ -37,7 +38,7 @@ COPY Dockerfile.ovisocr3 ./
 COPY Dockerfile.ovisocr3-transformers ./
 COPY Dockerfile.hpd-parsing-adapter ./
 COPY Dockerfile.navidc-ocr ./
-COPY start-hpd-parsing.sh ./
+COPY requirements-hpd-adapter.lock start-hpd-parsing.sh ./
 COPY static/ ./static/
 
 # Embed non-secret build provenance so comparison reports can identify the
@@ -51,6 +52,6 @@ ENV PANDOCR_APP_VERSION=${PANDOCR_APP_VERSION} \
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD curl -f http://localhost:8000/ || exit 1
+    CMD curl -fsS http://localhost:8000/healthz || exit 1
 
 CMD ["python", "server.py"]

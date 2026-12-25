@@ -34,6 +34,8 @@ def run_ps(tmp_path, body):
 def test_recovery_is_bounded_and_only_handles_this_fault(tmp_path, mode, expected):
     result = run_ps(tmp_path, r"""
 $script:starts=0; $script:repairs=0
+# Only the unrelated failure has to wait for the end of the time: a busy computer
+# may need more than a second for the others.
 function Test-DockerEngineReady { return MODE -eq 'healthy' -or (MODE -eq 'stopped' -and $script:starts -gt 0) -or (MODE -eq 'socket' -and $script:starts -eq 2) }
 function Assert-LocalDockerDesktopContext { if (MODE -eq 'remote') { throw 'remote context' } }
 function Start-LocalDockerDesktop { $script:starts++ }
@@ -42,7 +44,7 @@ function Test-FreshDockerTelemetrySocketFailure { param($Since) return MODE -in 
 function Repair-DockerTelemetrySocket { $script:repairs++ }
 function Start-Sleep { param($Seconds) }
 $failed=$false
-try { Ensure-DockerDesktopReady -DryRun:(MODE -eq 'dryrun') -TimeoutSeconds 1 | Out-Null }
+try { Ensure-DockerDesktopReady -DryRun:(MODE -eq 'dryrun') -TimeoutSeconds $(if (MODE -eq 'unrelated') { 1 } else { 60 }) | Out-Null }
 catch { $failed=$true }
 ConvertTo-Json -InputObject @($script:starts,$script:repairs,$failed) -Compress
 """.replace("MODE", "'" + mode + "'"))

@@ -1,7 +1,9 @@
 # One pull request a month for each group. Security fixes do not wait for it.
 # Python packages are left out: the images install from requirements-*.lock, which
 # scripts/update-locks.sh writes, and the model environments need a real GPU or
-# Mac to be accepted. .github/workflows/audit.yml reports their vulnerabilities.
+# Mac to be accepted. The libraries of the page are left out too: their files in
+# static/vendor have to be updated with "npm run vendor:sync" in the same change.
+# .github/workflows/audit.yml reports the vulnerabilities of both.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -12,6 +14,8 @@ updates:
   - package-ecosystem: npm
     directory: /
     schedule: { interval: monthly }
+    allow:
+      - dependency-type: development
     groups:
       npm: { patterns: ["*"] }
   - package-ecosystem: docker
